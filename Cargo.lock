@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ff-jit"
+version = "0.1.0"
+dependencies = [
+ "ff-aarch64",
+]
+
+[[package]]
 name = "ff-launcher"
 version = "0.1.0"
 dependencies = [

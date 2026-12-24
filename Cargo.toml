@@ -9,6 +9,7 @@ members = [
     "crates/launcher",
     "crates/android-compat",
     "crates/aarch64",
+    "crates/jit",
 ]
 
 [workspace.package]
