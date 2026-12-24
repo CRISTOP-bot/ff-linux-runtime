@@ -30,14 +30,15 @@ usuario (base + splits). Nada de esta página afirma haber ejecutado el juego.
 | Requisito | Estado | Nota |
 |---|---|---|
 | Parser APK/ELF | Implementado | Este repo |
-| Traducción AArch64→x86_64 | Bloqueado | Imprescindible; es el proyecto dentro del proyecto |
-| Cargador ELF + relocalizaciones | Pendiente | Viable en Rust con `unsafe` acotado |
-| Bionic + libs del sistema | Pendiente | Superficie exacta según `DT_NEEDED`/símbolos del APK real |
+| Traducción AArch64→x86_64 | Experimental | Intérprete implementado y JIT por bloques integrado (`run-apk --jit`); los inicializadores corren en el intérprete y el JIT aún no es un camino de arranque completo |
+| Cargador ELF + relocalizaciones | Parcial | Cargador guest ET_DYN AArch64 con relocalizaciones y ejecución en el intérprete; falta carga multi-biblioteca `DT_NEEDED` completa y TLS/IRELATIVE |
+| Bridge Bionic llamable desde guest | Parcial | Heap, archivos con sandbox, log, reloj, errno, stdio, sockets, mmap, subconjunto libm/libz; superficie exacta validada solo contra el APK real (pendiente) |
+| Bionic + libs del sistema | Parcial | Subconjunto puro + puente guest implementados; la superficie exacta debe confirmarse con `DT_NEEDED`/símbolos del APK real |
 | ART/JNI/framework Android | Bloqueado | Sin esto la Activity y el arranque del motor no existen |
 | Google Play services/Firebase | Bloqueado | No se pueden reproducir ni falsificar localmente |
-| EGL/GLES→Mesa, ventana Wayland/X11 | Pendiente | Ruta realista en R5 |
+| EGL/GLES→Mesa, ventana Wayland/X11 | Parcial | Superficie gráfica grabadora (buffers/shaders/texturas/draw calls); sin ventana real ni renderizado Mesa todavía |
 | OpenSL ES/AAudio→PipeWire | Pendiente | Según dependencias reales |
-| Input teclado/ratón→táctil | Parcial | Núcleo listo; falta GUI y entrega al juego |
+| Input teclado/ratón→táctil | Parcial | Núcleo y modelo de editor listos; falta GUI y entrega de eventos al runtime |
 | Antitrampas/integridad | Bloqueado por diseño | No se evade; si el cliente rechaza el entorno, se respeta |
 
 ## Qué desbloquearía cada cosa
@@ -45,9 +46,12 @@ usuario (base + splits). Nada de esta página afirma haber ejecutado el juego.
 1. **APK legítimo completo** (base + split `arm64-v8a` + asset packs) del
    usuario: permite cerrar el Hito 1 con datos reales (motor, bibliotecas,
    símbolos, servicios, permisos, componentes).
-2. **Decisión sobre traducción de CPU**: sin traductor no hay ejecución en
-   x86_64, punto. Alternativa honesta: host ARM64 Linux, donde la capa
-   Bionic/JNI seguiría haciendo falta pero no el traductor.
+2. **Decisión sobre traducción de CPU**: ya tomada e implementada en su
+   primera forma (intérprete + JIT experimental). Lo que falta para un
+   arranque real es cerrar el camino completo (multi-biblioteca, TLS,
+   capa Java, gráficos y audio reales) validado contra el APK legítimo.
+   Alternativa honesta: host ARM64 Linux, donde la capa Bionic/JNI
+   seguiría haciendo falta pero no el traductor.
 3. **Autorización/tolerancia de Garena**: ver SECURITY.md. Sin ella, usar una
    cuenta real en un entorno no autorizado arriesga baneo permanente.
 
