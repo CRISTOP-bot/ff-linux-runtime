@@ -30,6 +30,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "ff-aarch64"
+version = "0.1.0"
+
+[[package]]
+name = "ff-android-compat"
+version = "0.1.0"
+
+[[package]]
 name = "ff-apk-parser"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +75,7 @@ dependencies = [
 name = "ff-runtime-core"
 version = "0.1.0"
 dependencies = [
+ "ff-aarch64",
  "ff-apk-parser",
  "ff-elf-loader",
 ]

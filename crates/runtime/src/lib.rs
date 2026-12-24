@@ -1,10 +1,18 @@
-//! Compatibility assessment core.
+//! Compatibility assessment core plus the AArch64 guest loader.
 //!
-//! Given an inspected APK and a host architecture, this crate states what
-//! would be required to run it and what currently blocks execution. It does
-//! not execute game code and never reports a capability that does not exist.
+//! Given an inspected APK and a host architecture, [`assess`] states what
+//! would be required to run it and what currently blocks execution; it
+//! never reports a capability that does not exist. The [`guest`] module
+//! is the execution side: it maps an AArch64 `ET_DYN` ELF into the
+//! interpreter, applies relocations and runs guest code.
 
 use std::collections::BTreeSet;
+
+pub mod guest;
+
+pub use guest::{
+    CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, SvcDecision, SymbolResolver,
+};
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
 use ff_elf_loader::{parse_elf, ElfInfo};

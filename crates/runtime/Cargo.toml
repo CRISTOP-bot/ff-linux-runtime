@@ -4,11 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Compatibility assessment core; no simulated execution"
+description = "Compatibility assessment plus AArch64 guest loader/interpreter execution"
 
 [dependencies]
 ff-apk-parser = { path = "../apk-parser" }
 ff-elf-loader = { path = "../elf-loader" }
+ff-aarch64 = { path = "../aarch64" }
 
 [lints]
 workspace = true
