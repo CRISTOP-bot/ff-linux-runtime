@@ -77,25 +77,25 @@ pub static JNI_FUNCTIONS: &[JniFunctionInfo] = &[
     jni("CallStaticObjectMethod", 114),
     jni("CallStaticVoidMethod", 141),
     jni("GetStaticFieldID", 144),
-    jni("NewString", 161),
-    jni("GetStringLength", 162),
-    jni("GetStringChars", 163),
-    jni("NewStringUTF", 165),
-    jni("GetStringUTFChars", 167),
-    jni("ReleaseStringUTFChars", 168),
-    jni("GetArrayLength", 169),
-    jni("NewObjectArray", 170),
-    jni("GetObjectArrayElement", 171),
-    jni("RegisterNatives", 213),
-    jni("UnregisterNatives", 214),
-    jni("MonitorEnter", 215),
-    jni("MonitorExit", 216),
-    jni("GetJavaVM", 217),
-    jni("GetDirectBufferAddress", 228),
-    jni("GetObjectRefType", 230),
+    jni("NewString", 163),
+    jni("GetStringLength", 164),
+    jni("GetStringChars", 165),
+    jni("NewStringUTF", 167),
+    jni("GetStringUTFChars", 169),
+    jni("ReleaseStringUTFChars", 170),
+    jni("GetArrayLength", 171),
+    jni("NewObjectArray", 172),
+    jni("GetObjectArrayElement", 173),
+    jni("RegisterNatives", 215),
+    jni("UnregisterNatives", 216),
+    jni("MonitorEnter", 217),
+    jni("MonitorExit", 218),
+    jni("GetJavaVM", 219),
+    jni("GetDirectBufferAddress", 230),
+    jni("GetObjectRefType", 232),
 ];
 
-pub const JNI_TABLE_SLOTS: usize = 231;
+pub const JNI_TABLE_SLOTS: usize = 233;
 
 /// Guest function table as optional opaque slots. All slots start empty;
 /// filling one requires a real guest-callable implementation.
@@ -356,7 +356,7 @@ mod tests {
         );
         assert_eq!(
             JniEnvTable::function_info("RegisterNatives").map(|f| f.index),
-            Some(213)
+            Some(215)
         );
         assert!(JNI_FUNCTIONS
             .iter()
