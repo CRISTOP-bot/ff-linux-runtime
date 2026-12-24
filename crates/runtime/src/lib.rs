@@ -440,7 +440,10 @@ mod tests {
         );
         // The Java/ART layer really is absent, so that blocker may (and
         // must) keep saying so; the game must never be reported runnable.
-        assert!(rendered.contains("ART/Java-layer compatibility"), "{rendered}");
+        assert!(
+            rendered.contains("ART/Java-layer compatibility"),
+            "{rendered}"
+        );
         assert!(!assess(&apk, "x86_64").can_execute);
     }
 
