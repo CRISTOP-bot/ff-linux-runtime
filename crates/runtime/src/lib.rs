@@ -15,7 +15,8 @@ pub use guest::{
     CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, SvcDecision, SymbolResolver,
 };
 pub use host::{
-    GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult, HostReturn,
+    GuestFiles, GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult,
+    HostReturn, ERRNO_ADDRESS,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
