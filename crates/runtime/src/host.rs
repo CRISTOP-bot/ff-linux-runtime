@@ -24,8 +24,20 @@
 //! code cannot corrupt allocator metadata. All allocations are
 //! 16-byte aligned.
 //!
-//! Honesty notes: `pthread_self` returns the fixed main-thread id `1`
-//! (there is one guest thread today); `__android_log_print` supports
+//! Threading is *cooperative and single-threaded*: `pthread_create`
+//! only enqueues a job; it runs when the current job calls
+//! `pthread_join`, `sched_yield` or `pthread_cond_wait` (yield
+//! points), executed by re-entering the interpreter from the bridge
+//! dispatch. There are no real host threads and no preemption: a job
+//! that waits without yielding (or spins) blocks everything, a mutex
+//! held by a job that is not running yields `EDEADLK` instead of
+//! blocking forever, and `futex` is not provided. `pthread_self`
+//! returns the running job's real id (main = [`MAIN_THREAD_ID`]).
+//! `dlopen` resolves already-loaded guest libraries registered via
+//! [`HostBridge::register_guest_library`] and known system library
+//! names (served by bridge stubs); it does not load new ELF files
+//! from disk, and `dlclose` is a documented no-op (libraries stay
+//! loaded). `__android_log_print` supports
 //! `%s %d %i %u %x %X %p %c %%` and the `l` length modifier, reading
 //! variadic args from `x3..x7` then the guest stack, per AAPCS64.
 //!
@@ -57,7 +69,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ff_aarch64::{Cpu, Memory, Permissions};
+use ff_aarch64::{Cpu, Interpreter, Memory, Permissions, StepOutcome, HALT_ADDRESS};
 use ff_android_compat::bionic::{LogBuffer, LogPriority};
 
 use crate::guest::{GuestError, GuestResult, SymbolResolver};
@@ -99,6 +111,11 @@ pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
 pub const ERANGE: i32 = 34;
 pub const ENOTEMPTY: i32 = 39;
+pub const EPERM: i32 = 1;
+pub const ESRCH: i32 = 3;
+pub const EBUSY: i32 = 16;
+pub const EDEADLK: i32 = 35;
+pub const ENOSYS: i32 = 38;
 
 const MAX_CSTRING: usize = 16 * 1024 * 1024;
 const COPY_CHUNK: usize = 64 * 1024;
@@ -175,9 +192,24 @@ pub struct HostContext<'a> {
     pub heap: &'a mut GuestHeap,
     pub log: &'a mut LogBuffer,
     pub files: &'a mut GuestFiles,
+    /// Cooperative-threading / dlopen / libc state of the bridge.
+    pub state: &'a mut BridgeState,
     monotonic_start: Instant,
     exit_code: &'a mut Option<i32>,
+    guest_call: &'a mut GuestCallFn<'a>,
 }
+
+/// Parts handed to the nested-guest-call machinery (internal).
+struct CallParts<'a> {
+    cpu: &'a mut Cpu,
+    memory: &'a mut Memory,
+    heap: &'a mut GuestHeap,
+    log: &'a mut LogBuffer,
+    files: &'a mut GuestFiles,
+    state: &'a mut BridgeState,
+}
+
+type GuestCallFn<'a> = dyn FnMut(u64, [u64; 8], CallParts<'_>) -> HostResult<u64> + 'a;
 
 impl HostContext<'_> {
     /// Argument register `x{index}` (0..=7 for AAPCS64 arguments).
@@ -190,6 +222,29 @@ impl HostContext<'_> {
     /// (guest `exit`/`abort` semantics).
     pub fn exit(&mut self, code: i32) {
         *self.exit_code = Some(code);
+    }
+
+    /// Call a guest function synchronously by re-entering the
+    /// interpreter (bridge `SVC`s inside it dispatch recursively).
+    /// The caller's CPU state is saved and restored; the nested call
+    /// gets a fresh heap-allocated stack. Foreign `SVC`s inside the
+    /// nested call are an explicit error (no user callback exists at
+    /// this depth), and guest `exit`/`abort` inside it stops the
+    /// whole process. This is what makes cooperative `pthread_join`,
+    /// `qsort` comparators and `pthread_once` real.
+    pub fn call_guest(&mut self, address: u64, args: [u64; 8]) -> HostResult<u64> {
+        (self.guest_call)(
+            address,
+            args,
+            CallParts {
+                cpu: self.cpu,
+                memory: self.memory,
+                heap: self.heap,
+                log: self.log,
+                files: self.files,
+                state: self.state,
+            },
+        )
     }
 
     /// Read a NUL-terminated guest string as bytes (without the NUL).
@@ -681,6 +736,103 @@ pub(crate) enum DispatchOutcome {
     Error { name: String, message: String },
 }
 
+/// Cooperative job (guest "thread") state. See module docs for the
+/// single-threaded cooperative model and its limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobState {
+    Queued,
+    Running,
+    Done(u64),
+    Joined,
+    DetachedQueued,
+    DetachedDone,
+}
+
+#[derive(Debug)]
+struct GuestJob {
+    id: u64,
+    start: u64,
+    arg: u64,
+    state: JobState,
+    specific: HashMap<u64, u64>,
+}
+
+#[derive(Debug, Clone)]
+enum DlHandle {
+    Global,
+    System,
+    Guest(usize),
+}
+
+/// Bridge state for cooperative threading, `dlopen`, `rand`, signal
+/// handler registry and other libc globals. Fields are private;
+/// handlers reach it through [`HostContext::state`].
+#[derive(Debug)]
+pub struct BridgeState {
+    jobs: Vec<GuestJob>,
+    next_thread_id: u64,
+    current_thread: u64,
+    thread_exit: Option<u64>,
+    process_exit: Option<i32>,
+    draining: bool,
+    next_key: u64,
+    key_destructors: HashMap<u64, u64>,
+    main_specific: HashMap<u64, u64>,
+    guest_libraries: Vec<(String, Vec<(String, u64)>)>,
+    dl_handles: Vec<DlHandle>,
+    dl_error: Option<String>,
+    dl_error_buffer: u64,
+    stub_by_name: HashMap<String, u64>,
+    rand_state: u64,
+    signal_handlers: HashMap<i32, u64>,
+}
+
+impl Default for BridgeState {
+    fn default() -> Self {
+        Self {
+            jobs: Vec::new(),
+            next_thread_id: MAIN_THREAD_ID + 1,
+            current_thread: MAIN_THREAD_ID,
+            thread_exit: None,
+            process_exit: None,
+            draining: false,
+            next_key: 1,
+            key_destructors: HashMap::new(),
+            main_specific: HashMap::new(),
+            guest_libraries: Vec::new(),
+            dl_handles: Vec::new(),
+            dl_error: None,
+            dl_error_buffer: 0,
+            stub_by_name: HashMap::new(),
+            // ANSI C example LCG seed; `srand` reseeds. Not cryptographic.
+            rand_state: 1,
+            signal_handlers: HashMap::new(),
+        }
+    }
+}
+
+impl BridgeState {
+    /// Id of the job currently executing (main = [`MAIN_THREAD_ID`]).
+    #[must_use]
+    pub fn current_thread(&self) -> u64 {
+        self.current_thread
+    }
+
+    /// Jobs created but not yet run to completion.
+    #[must_use]
+    pub fn pending_jobs(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    JobState::Queued | JobState::DetachedQueued | JobState::Running
+                )
+            })
+            .count()
+    }
+}
+
 /// Registry of host functions plus the guest heap and Android log they
 /// operate on. Attach to a process with
 /// [`GuestProcess::attach_bridge`](crate::guest::GuestProcess::attach_bridge)
@@ -692,6 +844,7 @@ pub struct HostBridge {
     heap: GuestHeap,
     log: LogBuffer,
     files: GuestFiles,
+    state: BridgeState,
     monotonic_start: Instant,
 }
 
@@ -733,6 +886,7 @@ impl HostBridge {
             heap: GuestHeap::new(HOST_HEAP_BASE, heap_size),
             log: LogBuffer::default(),
             files: GuestFiles::new(),
+            state: BridgeState::default(),
             monotonic_start: Instant::now(),
         }
     }
@@ -747,7 +901,10 @@ impl HostBridge {
     /// access/unlink/mkdir/rmdir/rename/stat/fstat/lstat/ftruncate/
     /// fsync/dup/dup2`, plus `64` aliases) sandboxed under the guest
     /// root, `__errno`, `getenv/setenv/unsetenv`, `getcwd/chdir` and
-    /// `sysconf`. `pipe` is deliberately not registered.
+    /// `sysconf`, cooperative `pthread_*` (module docs), `dlopen/dlsym`
+    /// over loaded libraries + stubs, and common libc (`snprintf`,
+    /// `strtol`, `rand`, `qsort`, ctype, string search...). `pipe` is
+    /// deliberately not registered.
     #[must_use]
     pub fn with_bionic_defaults() -> Self {
         let mut bridge = Self::new();
@@ -830,6 +987,99 @@ impl HostBridge {
             ("chdir", builtin_chdir),
             ("sysconf", builtin_sysconf),
             ("getpagesize", builtin_getpagesize),
+            // Cooperative pthread (see module docs for the model).
+            ("pthread_create", builtin_pthread_create),
+            ("pthread_join", builtin_pthread_join),
+            ("pthread_detach", builtin_pthread_detach),
+            ("pthread_exit", builtin_pthread_exit),
+            ("pthread_equal", builtin_pthread_equal),
+            ("pthread_mutex_init", builtin_pthread_mutex_init),
+            ("pthread_mutex_lock", builtin_pthread_mutex_lock),
+            ("pthread_mutex_trylock", builtin_pthread_mutex_trylock),
+            ("pthread_mutex_unlock", builtin_pthread_mutex_unlock),
+            ("pthread_mutex_destroy", builtin_pthread_mutex_destroy),
+            ("pthread_cond_init", builtin_pthread_cond_init),
+            ("pthread_cond_wait", builtin_pthread_cond_wait),
+            ("pthread_cond_signal", builtin_pthread_cond_signal),
+            ("pthread_cond_broadcast", builtin_pthread_cond_broadcast),
+            ("pthread_cond_destroy", builtin_pthread_cond_destroy),
+            ("pthread_key_create", builtin_pthread_key_create),
+            ("pthread_key_delete", builtin_pthread_key_delete),
+            ("pthread_setspecific", builtin_pthread_setspecific),
+            ("pthread_getspecific", builtin_pthread_getspecific),
+            ("pthread_once", builtin_pthread_once),
+            ("pthread_attr_init", builtin_pthread_attr_noop),
+            ("pthread_attr_destroy", builtin_pthread_attr_noop),
+            ("pthread_attr_setdetachstate", builtin_pthread_attr_noop),
+            ("pthread_attr_setstacksize", builtin_pthread_attr_noop),
+            ("pthread_attr_setguardsize", builtin_pthread_attr_noop),
+            (
+                "pthread_attr_getdetachstate",
+                builtin_pthread_attr_getdetachstate,
+            ),
+            ("pthread_kill", builtin_pthread_kill),
+            ("pthread_cancel", builtin_pthread_cancel),
+            // dlopen over already-loaded libraries + bridge stubs.
+            ("dlopen", builtin_dlopen),
+            ("dlsym", builtin_dlsym),
+            ("dlclose", builtin_dlclose),
+            ("dlerror", builtin_dlerror),
+            // More libc.
+            ("snprintf", builtin_snprintf),
+            ("vsnprintf", builtin_vsnprintf),
+            ("sprintf", builtin_sprintf),
+            ("vsprintf", builtin_vsprintf),
+            ("printf", builtin_printf),
+            ("vprintf", builtin_vprintf),
+            ("fprintf", builtin_fprintf),
+            ("atoi", builtin_atoi),
+            ("atol", builtin_atol),
+            ("atoll", builtin_atol),
+            ("strtol", builtin_strtol),
+            ("strtoll", builtin_strtol),
+            ("strtoul", builtin_strtoul),
+            ("strtoull", builtin_strtoul),
+            ("strtod", builtin_strtod),
+            ("strtof", builtin_strtod),
+            ("rand", builtin_rand),
+            ("srand", builtin_srand),
+            ("qsort", builtin_qsort),
+            ("bsearch", builtin_bsearch),
+            ("abs", builtin_abs),
+            ("labs", builtin_labs),
+            ("llabs", builtin_labs),
+            ("div", builtin_div),
+            ("ldiv", builtin_ldiv),
+            ("mblen", builtin_mblen),
+            ("isalpha", builtin_isalpha),
+            ("isdigit", builtin_isdigit),
+            ("isalnum", builtin_isalnum),
+            ("isspace", builtin_isspace),
+            ("isupper", builtin_isupper),
+            ("islower", builtin_islower),
+            ("isprint", builtin_isprint),
+            ("ispunct", builtin_ispunct),
+            ("isxdigit", builtin_isxdigit),
+            ("iscntrl", builtin_iscntrl),
+            ("isgraph", builtin_isgraph),
+            ("isblank", builtin_isblank),
+            ("tolower", builtin_tolower),
+            ("toupper", builtin_toupper),
+            ("strchr", builtin_strchr),
+            ("strrchr", builtin_strrchr),
+            ("strstr", builtin_strstr),
+            ("strcat", builtin_strcat),
+            ("strncat", builtin_strncat),
+            ("strncmp", builtin_strncmp),
+            ("strcasecmp", builtin_strcasecmp),
+            ("strncasecmp", builtin_strncasecmp),
+            ("memchr", builtin_memchr),
+            ("strerror_r", builtin_strerror_r),
+            ("strerror", builtin_strerror),
+            ("perror", builtin_perror),
+            ("signal", builtin_signal),
+            ("sigaction", builtin_sigaction),
+            ("raise", builtin_raise),
         ];
         for (name, handler) in builtins {
             // Fresh bridge: registration cannot fail.
@@ -851,6 +1101,9 @@ impl HostBridge {
         }
         let index = self.functions.len();
         self.by_name.insert(name.to_owned(), index);
+        self.state
+            .stub_by_name
+            .insert(name.to_owned(), stub_address(index));
         self.functions.push(HostFunction {
             name: name.to_owned(),
             handler,
@@ -916,6 +1169,22 @@ impl HostBridge {
         self.files.push_stdin(bytes);
     }
 
+    /// Cooperative-threading / dlopen state (diagnostics).
+    #[must_use]
+    pub fn state(&self) -> &BridgeState {
+        &self.state
+    }
+
+    /// Tell `dlopen`/`dlsym` about an already-loaded guest library:
+    /// its name (or `DT_SONAME`) and defined symbols with guest
+    /// addresses. The bridge cannot see the process's library list by
+    /// itself, so the loader side registers each library here;
+    /// unregistered guest libraries are honestly reported by
+    /// `dlerror` as not loaded instead of being fabricated.
+    pub fn register_guest_library(&mut self, name: &str, symbols: Vec<(String, u64)>) {
+        self.state.guest_libraries.push((name.to_owned(), symbols));
+    }
+
     /// A [`SymbolResolver`] for `GuestProcess::load`: registered names
     /// resolve to their stub addresses, everything else to `None`
     /// (which fails the load for strong imports, as it should).
@@ -953,48 +1222,207 @@ impl HostBridge {
     /// Run the handler selected by `x16`. The caller has already
     /// verified the `SVC` immediate is [`HOST_SVC_IMM`].
     pub(crate) fn dispatch(&mut self, cpu: &mut Cpu, memory: &mut Memory) -> DispatchOutcome {
-        let index = cpu.x[16] as usize;
         let Self {
             functions,
             heap,
             log,
             files,
+            state,
             monotonic_start,
             ..
         } = self;
-        let Some(function) = functions.get_mut(index) else {
-            return DispatchOutcome::Error {
-                name: format!("<bridge index {index}>"),
-                message: "no host function registered at this stub index".into(),
-            };
-        };
-        let mut exit_code = None;
-        let mut context = HostContext {
-            cpu,
-            memory,
+        let mut parts = BridgeParts {
             heap,
             log,
             files,
+            state,
             monotonic_start: *monotonic_start,
-            exit_code: &mut exit_code,
         };
-        match (function.handler)(&mut context) {
-            Ok(value) => {
-                context.cpu.x[0] = value.x0;
-                if let Some(x1) = value.x1 {
-                    context.cpu.x[1] = x1;
-                }
-                match exit_code {
-                    Some(code) => DispatchOutcome::Exited(code),
-                    None => DispatchOutcome::Continue,
+        dispatch_inner(functions, &mut parts, cpu, memory)
+    }
+}
+
+/// Mutable bridge parts shared by dispatch and nested guest calls.
+struct BridgeParts<'a> {
+    heap: &'a mut GuestHeap,
+    log: &'a mut LogBuffer,
+    files: &'a mut GuestFiles,
+    state: &'a mut BridgeState,
+    monotonic_start: Instant,
+}
+
+fn dispatch_inner(
+    functions: &mut Vec<HostFunction>,
+    parts: &mut BridgeParts<'_>,
+    cpu: &mut Cpu,
+    memory: &mut Memory,
+) -> DispatchOutcome {
+    let index = cpu.x[16] as usize;
+    let Some(function) = functions.get_mut(index) else {
+        return DispatchOutcome::Error {
+            name: format!("<bridge index {index}>"),
+            message: "no host function registered at this stub index".into(),
+        };
+    };
+    let name = function.name.clone();
+    // Take the handler out so it may re-enter guest code (which may
+    // dispatch other bridge functions) without aliasing `functions`.
+    let mut handler = std::mem::replace(
+        &mut function.handler,
+        Box::new(|_| {
+            Err(HostError::new(
+                "host function re-entered while already running",
+            ))
+        }),
+    );
+    let monotonic_start = parts.monotonic_start;
+    let mut guest_call = |address: u64, args: [u64; 8], call: CallParts<'_>| {
+        run_guest(functions, monotonic_start, address, args, call)
+    };
+    let mut exit_code = None;
+    let result = {
+        let mut context = HostContext {
+            cpu,
+            memory,
+            heap: parts.heap,
+            log: parts.log,
+            files: parts.files,
+            state: parts.state,
+            monotonic_start,
+            exit_code: &mut exit_code,
+            guest_call: &mut guest_call,
+        };
+        let result = handler(&mut context);
+        if let Ok(value) = &result {
+            context.cpu.x[0] = value.x0;
+            if let Some(x1) = value.x1 {
+                context.cpu.x[1] = x1;
+            }
+        }
+        result
+    };
+    if let Some(function) = functions.get_mut(index) {
+        function.handler = handler;
+    }
+    if let Some(code) = parts.state.process_exit.take() {
+        return DispatchOutcome::Exited(code);
+    }
+    match result {
+        Ok(_) => match exit_code {
+            Some(code) => DispatchOutcome::Exited(code),
+            None => DispatchOutcome::Continue,
+        },
+        Err(error) => DispatchOutcome::Error {
+            name,
+            message: error.message,
+        },
+    }
+}
+
+/// Execute guest code from inside a host handler. See
+/// [`HostContext::call_guest`] for the contract.
+fn run_guest(
+    functions: &mut Vec<HostFunction>,
+    monotonic_start: Instant,
+    address: u64,
+    args: [u64; 8],
+    parts: CallParts<'_>,
+) -> HostResult<u64> {
+    const NESTED_STACK_SIZE: usize = 256 * 1024;
+    const NESTED_INSTRUCTION_LIMIT: u64 = 200_000_000;
+    if address == 0 {
+        return Err(HostError::new("nested guest call to null address"));
+    }
+    let CallParts {
+        cpu,
+        memory,
+        heap,
+        log,
+        files,
+        state,
+    } = parts;
+    let Some(stack) = heap.alloc(NESTED_STACK_SIZE) else {
+        return Err(HostError::new(
+            "guest heap exhausted allocating nested-call stack",
+        ));
+    };
+    let saved_cpu = cpu.clone();
+    cpu.x[..8].copy_from_slice(&args);
+    cpu.x[30] = HALT_ADDRESS;
+    cpu.sp = (stack + NESTED_STACK_SIZE as u64) & !0xf;
+    cpu.pc = address;
+    cpu.halted = false;
+    let mut interpreter = Interpreter {
+        cpu: cpu.clone(),
+        memory: std::mem::take(memory),
+    };
+    let mut remaining = NESTED_INSTRUCTION_LIMIT;
+    let outcome = loop {
+        let run = interpreter.run(remaining.min(1_000_000));
+        remaining = remaining.saturating_sub(run.instructions);
+        match run.outcome {
+            StepOutcome::Halted => break Ok(interpreter.cpu.x[0]),
+            StepOutcome::TrapSvc { imm, .. } if imm == HOST_SVC_IMM => {
+                let mut bridge_parts = BridgeParts {
+                    heap: &mut *heap,
+                    log: &mut *log,
+                    files: &mut *files,
+                    state: &mut *state,
+                    monotonic_start,
+                };
+                match dispatch_inner(
+                    functions,
+                    &mut bridge_parts,
+                    &mut interpreter.cpu,
+                    &mut interpreter.memory,
+                ) {
+                    DispatchOutcome::Continue => {}
+                    DispatchOutcome::Exited(code) => {
+                        state.process_exit = Some(code);
+                        break Err(HostError::new(format!(
+                            "guest exit({code}) during nested guest call"
+                        )));
+                    }
+                    DispatchOutcome::Error { name, message } => {
+                        break Err(HostError::new(format!("{name}: {message}")));
+                    }
                 }
             }
-            Err(error) => DispatchOutcome::Error {
-                name: function.name.clone(),
-                message: error.message,
-            },
+            StepOutcome::TrapSvc { imm, pc } => {
+                break Err(HostError::new(format!(
+                    "foreign SVC #{imm} at {pc:#x} inside nested guest call \
+                     (no user SVC callback at this depth)"
+                )));
+            }
+            StepOutcome::Breakpoint { imm, pc } => {
+                break Err(HostError::new(format!(
+                    "BRK #{imm} at {pc:#x} inside nested guest call"
+                )));
+            }
+            StepOutcome::Unsupported { pc, encoding } => {
+                break Err(HostError::new(format!(
+                    "unsupported instruction {encoding:#010x} at {pc:#x} \
+                     inside nested guest call"
+                )));
+            }
+            StepOutcome::MemoryFault(error) => break Err(HostError::from(error)),
+            StepOutcome::Executed => {
+                if remaining == 0 {
+                    break Err(HostError::new(
+                        "nested guest call exceeded instruction limit",
+                    ));
+                }
+            }
         }
+    };
+    *memory = interpreter.memory;
+    *cpu = saved_cpu;
+    heap.free(stack);
+    // `pthread_exit` in the nested job: its retval wins over x0.
+    if let Some(retval) = state.thread_exit.take() {
+        return Ok(retval);
     }
+    outcome
 }
 
 const fn stub_address(index: usize) -> u64 {
@@ -1338,19 +1766,21 @@ fn builtin_getpid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 }
 
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
-fn builtin_gettid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    Ok(MAIN_THREAD_ID.into())
+fn builtin_gettid(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context.state.current_thread.into())
 }
 
-#[allow(clippy::unnecessary_wraps)] // uniform handler signature
-fn builtin_sched_yield(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+/// Cooperative yield point: runs every queued job to completion (in
+/// creation order) before returning. See module docs.
+fn builtin_sched_yield(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    drain_queue(context)?;
     std::thread::yield_now();
     Ok(0i64.into())
 }
 
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
-fn builtin_pthread_self(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    Ok(MAIN_THREAD_ID.into())
+fn builtin_pthread_self(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context.state.current_thread.into())
 }
 
 /// `__tls_get_addr({module, offset})`: the general-dynamic TLS model.
@@ -2072,6 +2502,1247 @@ fn builtin_getpagesize(_context: &mut HostContext<'_>) -> HostResult<HostReturn>
     Ok(4096i64.into())
 }
 
+// ---------------------------------------------------------------------------
+// Cooperative pthread. Model (see module docs): `pthread_create` only
+// enqueues; jobs run to completion at yield points (`pthread_join`,
+// `sched_yield`, `pthread_cond_wait`) by re-entering the interpreter.
+// No preemption, no real host threads. pthread functions return an
+// errno number directly, per POSIX.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn pthread_return(code: i32) -> HostResult<HostReturn> {
+    Ok(HostReturn::from(code))
+}
+
+/// Run one queued job to completion and return its retval.
+fn run_job(context: &mut HostContext<'_>, id: u64) -> HostResult<u64> {
+    let Some(job) = context.state.jobs.iter_mut().find(|job| job.id == id) else {
+        return Err(HostError::new(format!("pthread job {id} does not exist")));
+    };
+    match &job.state {
+        JobState::Done(retval) => return Ok(*retval),
+        JobState::Queued | JobState::DetachedQueued => {}
+        other => {
+            return Err(HostError::new(format!(
+                "pthread job {id} cannot run from state {other:?}"
+            )));
+        }
+    }
+    let (start, arg) = (job.start, job.arg);
+    let detached = matches!(job.state, JobState::DetachedQueued);
+    job.state = JobState::Running;
+    let previous = context.state.current_thread;
+    context.state.current_thread = id;
+    let result = context.call_guest(start, [arg, 0, 0, 0, 0, 0, 0, 0]);
+    context.state.current_thread = previous;
+    let retval = result?;
+    // Key destructors run in the finishing job's context, once, for
+    // non-null values (POSIX allows repeated rounds; one is honest
+    // here and documented).
+    let destructors: Vec<(u64, u64)> = {
+        let Some(job) = context.state.jobs.iter().find(|job| job.id == id) else {
+            return Ok(retval);
+        };
+        job.specific
+            .iter()
+            .filter(|(_, value)| **value != 0)
+            .filter_map(|(key, value)| {
+                context
+                    .state
+                    .key_destructors
+                    .get(key)
+                    .copied()
+                    .filter(|destructor| *destructor != 0)
+                    .map(|destructor| (destructor, *value))
+            })
+            .collect()
+    };
+    for (destructor, value) in destructors {
+        context.state.current_thread = id;
+        let _ = context.call_guest(destructor, [value, 0, 0, 0, 0, 0, 0, 0]);
+        context.state.current_thread = previous;
+    }
+    if let Some(job) = context.state.jobs.iter_mut().find(|job| job.id == id) {
+        // Detached (before or during the run) keeps no retval.
+        job.state = if detached || matches!(job.state, JobState::DetachedQueued) {
+            JobState::DetachedDone
+        } else {
+            JobState::Done(retval)
+        };
+    }
+    Ok(retval)
+}
+
+/// Yield point: run all queued jobs in creation order.
+fn drain_queue(context: &mut HostContext<'_>) -> HostResult<()> {
+    if context.state.draining {
+        return Ok(());
+    }
+    context.state.draining = true;
+    let result = (|| loop {
+        let Some(id) = context
+            .state
+            .jobs
+            .iter()
+            .find(|job| matches!(job.state, JobState::Queued | JobState::DetachedQueued))
+            .map(|job| job.id)
+        else {
+            return Ok(());
+        };
+        run_job(context, id)?;
+    })();
+    context.state.draining = false;
+    result
+}
+
+fn builtin_pthread_create(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let thread_ptr = context.arg(0);
+    // arg(1) attr: accepted and ignored (documented); stack size etc.
+    // do not apply to cooperative jobs.
+    let start = context.arg(2);
+    let arg = context.arg(3);
+    if thread_ptr == 0 || start == 0 {
+        return pthread_return(EINVAL);
+    }
+    let id = context.state.next_thread_id;
+    context.state.next_thread_id += 1;
+    context.state.jobs.push(GuestJob {
+        id,
+        start,
+        arg,
+        state: JobState::Queued,
+        specific: HashMap::new(),
+    });
+    context.memory.write_int(thread_ptr, 8, id)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_join(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let id = context.arg(0);
+    let retval_ptr = context.arg(1);
+    if id == context.state.current_thread {
+        return pthread_return(EDEADLK);
+    }
+    let Some(job) = context.state.jobs.iter().find(|job| job.id == id) else {
+        return pthread_return(ESRCH);
+    };
+    match job.state {
+        JobState::DetachedQueued | JobState::DetachedDone | JobState::Joined => {
+            return pthread_return(EINVAL);
+        }
+        JobState::Running => return pthread_return(EDEADLK),
+        JobState::Queued | JobState::Done(_) => {}
+    }
+    let retval = run_job(context, id)?;
+    if retval_ptr != 0 {
+        context.memory.write_int(retval_ptr, 8, retval)?;
+    }
+    if let Some(job) = context.state.jobs.iter_mut().find(|job| job.id == id) {
+        job.state = JobState::Joined;
+    }
+    pthread_return(0)
+}
+
+fn builtin_pthread_detach(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let id = context.arg(0);
+    if id == MAIN_THREAD_ID {
+        return pthread_return(EINVAL);
+    }
+    let Some(job) = context.state.jobs.iter_mut().find(|job| job.id == id) else {
+        return pthread_return(ESRCH);
+    };
+    job.state = match job.state {
+        JobState::Queued | JobState::Running => JobState::DetachedQueued,
+        JobState::Done(_) => JobState::DetachedDone,
+        JobState::DetachedQueued | JobState::DetachedDone => {
+            return pthread_return(EINVAL);
+        }
+        JobState::Joined => return pthread_return(EINVAL),
+    };
+    pthread_return(0)
+}
+
+/// Ends the current job with `retval`. Implemented by redirecting the
+/// guest PC to the halt sentinel; the nested-call machinery picks the
+/// retval up from bridge state. On the main thread this ends the
+/// current top-level call with that value (documented; there is no
+/// process left to keep alive cooperatively).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let retval = context.arg(0);
+    context.state.thread_exit = Some(retval);
+    context.cpu.pc = HALT_ADDRESS;
+    context.cpu.halted = true;
+    Ok(retval.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_equal(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(context.arg(0) == context.arg(1)).into())
+}
+
+// Mutexes: only the first guest word is used (0 = unlocked, else the
+// owning job id). Static `PTHREAD_MUTEX_INITIALIZER` (all zero) works.
+// Non-recursive: re-locking by the owner, or locking a mutex held by
+// a job that is not running, returns EDEADLK instead of blocking
+// forever in the cooperative model (documented deviation).
+fn mutex_owner(context: &HostContext<'_>, address: u64) -> HostResult<u64> {
+    if address == 0 {
+        return Err(HostError::new("pthread_mutex on null pointer"));
+    }
+    Ok(context.memory.read_int(address, 8)?)
+}
+
+fn builtin_pthread_mutex_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let address = context.arg(0);
+    if address == 0 {
+        return pthread_return(EINVAL);
+    }
+    // arg(1) attr ignored (only the default non-recursive type exists).
+    context.memory.write_int(address, 8, 0)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutex_lock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let address = context.arg(0);
+    let owner = mutex_owner(context, address)?;
+    if owner != 0 {
+        // Held by self (non-recursive) or by a non-running job: in a
+        // cooperative model waiting would deadlock the whole process.
+        return pthread_return(EDEADLK);
+    }
+    context
+        .memory
+        .write_int(address, 8, context.state.current_thread)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutex_trylock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let address = context.arg(0);
+    if mutex_owner(context, address)? != 0 {
+        return pthread_return(EBUSY);
+    }
+    context
+        .memory
+        .write_int(address, 8, context.state.current_thread)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutex_unlock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let address = context.arg(0);
+    if mutex_owner(context, address)? != context.state.current_thread {
+        return pthread_return(EPERM);
+    }
+    context.memory.write_int(address, 8, 0)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutex_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if mutex_owner(context, context.arg(0))? != 0 {
+        return pthread_return(EBUSY);
+    }
+    pthread_return(0)
+}
+
+fn builtin_pthread_cond_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return pthread_return(EINVAL);
+    }
+    context.memory.write_int(context.arg(0), 8, 0)?;
+    pthread_return(0)
+}
+
+/// Cooperative cond wait: unlock the mutex, run the job queue (the
+/// signaller, if queued, executes now), then re-acquire. There is no
+/// persistent waiter set; a signal with nobody waiting is lost, as in
+/// POSIX. If a job that ran took the mutex and kept it, EDEADLK.
+fn builtin_pthread_cond_wait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mutex = context.arg(1);
+    if mutex_owner(context, mutex)? != context.state.current_thread {
+        return pthread_return(EPERM);
+    }
+    context.memory.write_int(mutex, 8, 0)?;
+    drain_queue(context)?;
+    if mutex_owner(context, mutex)? != 0 {
+        return pthread_return(EDEADLK);
+    }
+    context
+        .memory
+        .write_int(mutex, 8, context.state.current_thread)?;
+    pthread_return(0)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_cond_signal(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // No persistent waiters in the cooperative model (see cond_wait).
+    pthread_return(0)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_cond_broadcast(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    pthread_return(0)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_cond_destroy(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    pthread_return(0)
+}
+
+fn builtin_pthread_key_create(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let key_ptr = context.arg(0);
+    if key_ptr == 0 {
+        return pthread_return(EINVAL);
+    }
+    let key = context.state.next_key;
+    context.state.next_key += 1;
+    context.state.key_destructors.insert(key, context.arg(1));
+    context.memory.write_int(key_ptr, 4, key)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_key_delete(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Values are dropped without running destructors, per POSIX.
+    context.state.key_destructors.remove(&context.arg(0));
+    pthread_return(0)
+}
+
+fn specific_map<'a>(context: &'a mut HostContext<'_>) -> &'a mut HashMap<u64, u64> {
+    let current = context.state.current_thread;
+    if current == MAIN_THREAD_ID {
+        return &mut context.state.main_specific;
+    }
+    if let Some(job) = context.state.jobs.iter_mut().find(|job| job.id == current) {
+        return &mut job.specific;
+    }
+    &mut context.state.main_specific
+}
+
+fn builtin_pthread_setspecific(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (key, value) = (context.arg(0), context.arg(1));
+    specific_map(context).insert(key, value);
+    pthread_return(0)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_getspecific(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let key = context.arg(0);
+    Ok(specific_map(context).get(&key).copied().unwrap_or(0).into())
+}
+
+/// `pthread_once`: guest word 0 = not run, 1 = done, 2 = running
+/// (re-entry returns EDEADLK instead of deadlocking cooperatively).
+fn builtin_pthread_once(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let once_ptr = context.arg(0);
+    let routine = context.arg(1);
+    if once_ptr == 0 || routine == 0 {
+        return pthread_return(EINVAL);
+    }
+    match context.memory.read_int(once_ptr, 4)? {
+        1 => pthread_return(0),
+        2 => pthread_return(EDEADLK),
+        _ => {
+            context.memory.write_int(once_ptr, 4, 2)?;
+            let result = context.call_guest(routine, [0; 8]);
+            match result {
+                Ok(_) => {
+                    context.memory.write_int(once_ptr, 4, 1)?;
+                    pthread_return(0)
+                }
+                Err(error) => {
+                    let _ = context.memory.write_int(once_ptr, 4, 0);
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_attr_noop(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Attributes are accepted and ignored: cooperative jobs have a
+    // fixed stack and detach state is tracked per job, not per attr.
+    pthread_return(0)
+}
+
+fn builtin_pthread_attr_getdetachstate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(1) != 0 {
+        context.memory.write_int(context.arg(1), 4, 0)?; // JOINABLE
+    }
+    pthread_return(0)
+}
+
+fn builtin_pthread_kill(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let id = context.arg(0);
+    if id == MAIN_THREAD_ID || context.state.jobs.iter().any(|job| job.id == id) {
+        // Registered, never delivered: no signal delivery exists.
+        pthread_return(0)
+    } else {
+        pthread_return(ESRCH)
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_cancel(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Cancellation points do not exist in the cooperative model.
+    pthread_return(ENOSYS)
+}
+
+// ---------------------------------------------------------------------------
+// dlopen/dlsym/dlclose/dlerror over already-loaded guest libraries
+// (registered via HostBridge::register_guest_library) and known system
+// libraries served by bridge stubs. No ELF is loaded from disk here.
+// ---------------------------------------------------------------------------
+
+const DL_HANDLE_BASE: u64 = 0xD100_0000;
+const SYSTEM_LIBRARIES: &[&str] = &[
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "liblog.so",
+    "libandroid.so",
+    "libEGL.so",
+    "libGLESv2.so",
+    "libGLESv3.so",
+    "libz.so",
+    "libstdc++.so",
+    "libOpenSLES.so",
+    "libaaudio.so",
+    "libjnigraphics.so",
+    "libnativewindow.so",
+    "libvulkan.so",
+];
+
+fn dl_new_handle(context: &mut HostContext<'_>, handle: DlHandle) -> u64 {
+    context.state.dl_handles.push(handle);
+    DL_HANDLE_BASE + context.state.dl_handles.len() as u64
+}
+
+fn dl_decode(context: &HostContext<'_>, handle: u64) -> Option<DlHandle> {
+    let index = handle.checked_sub(DL_HANDLE_BASE)? as usize;
+    if index == 0 {
+        return None;
+    }
+    context.state.dl_handles.get(index - 1).cloned()
+}
+
+fn builtin_dlopen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name_ptr = context.arg(0);
+    if name_ptr == 0 {
+        return Ok(dl_new_handle(context, DlHandle::Global).into());
+    }
+    let name = context.read_cstring_lossy(name_ptr)?;
+    let base = name.rsplit('/').next().unwrap_or(&name).to_owned();
+    if SYSTEM_LIBRARIES.contains(&base.as_str()) {
+        return Ok(dl_new_handle(context, DlHandle::System).into());
+    }
+    if let Some(index) = context
+        .state
+        .guest_libraries
+        .iter()
+        .position(|(lib_name, _)| lib_name == &name || lib_name == &base)
+    {
+        return Ok(dl_new_handle(context, DlHandle::Guest(index)).into());
+    }
+    context.state.dl_error = Some(format!(
+        "dlopen: {name}: library not loaded (dlopen does not load new \
+         ELF files in this runtime)"
+    ));
+    Ok(0u64.into())
+}
+
+fn builtin_dlsym(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let handle = context.arg(0);
+    let name = context.read_cstring_lossy(context.arg(1))?;
+    // RTLD_DEFAULT (NULL) and RTLD_NEXT ((void*)-1) search globally.
+    let decoded = if handle == 0 || handle == u64::MAX {
+        Some(DlHandle::Global)
+    } else {
+        dl_decode(context, handle)
+    };
+    let Some(decoded) = decoded else {
+        context.state.dl_error = Some("dlsym: invalid handle".to_owned());
+        return Ok(0u64.into());
+    };
+    let found = match decoded {
+        DlHandle::Guest(index) => context
+            .state
+            .guest_libraries
+            .get(index)
+            .and_then(|(_, symbols)| {
+                symbols
+                    .iter()
+                    .find(|(symbol, _)| symbol == &name)
+                    .map(|(_, address)| *address)
+            })
+            .or_else(|| context.state.stub_by_name.get(&name).copied()),
+        DlHandle::System => context.state.stub_by_name.get(&name).copied(),
+        DlHandle::Global => context
+            .state
+            .guest_libraries
+            .iter()
+            .find_map(|(_, symbols)| {
+                symbols
+                    .iter()
+                    .find(|(symbol, _)| symbol == &name)
+                    .map(|(_, address)| *address)
+            })
+            .or_else(|| context.state.stub_by_name.get(&name).copied()),
+    };
+    if let Some(address) = found {
+        Ok(address.into())
+    } else {
+        context.state.dl_error = Some(format!("dlsym: {name}: undefined symbol"));
+        Ok(0u64.into())
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_dlclose(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Honest no-op: loaded libraries are never unloaded in this
+    // runtime, so outstanding function pointers stay valid.
+    if dl_decode(context, context.arg(0)).is_none() {
+        context.state.dl_error = Some("dlclose: invalid handle".to_owned());
+        return Ok((-1i64).into());
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_dlerror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(message) = context.state.dl_error.take() else {
+        return Ok(0u64.into());
+    };
+    if context.state.dl_error_buffer == 0 {
+        let Some(buffer) = context.heap.alloc(512) else {
+            return Ok(0u64.into());
+        };
+        context.state.dl_error_buffer = buffer;
+    }
+    let buffer = context.state.dl_error_buffer;
+    let mut bytes = message.into_bytes();
+    bytes.truncate(511);
+    bytes.push(0);
+    context.write_bytes(buffer, &bytes)?;
+    Ok(buffer.into())
+}
+
+// ---------------------------------------------------------------------------
+// More libc: formatting, conversion, rand, qsort/bsearch (real guest
+// callbacks via nested calls), ctype, string search, strerror/perror,
+// signal registry (handlers recorded, never delivered).
+// ---------------------------------------------------------------------------
+
+/// Variadic args after `fixed` register arguments: x{fixed}..x7, then
+/// the guest stack (AAPCS64).
+fn varargs(context: &HostContext<'_>, fixed: usize) -> Vec<u64> {
+    let mut args: Vec<u64> = (fixed..8).map(|index| context.arg(index)).collect();
+    for slot in 0..16u64 {
+        args.push(
+            context
+                .memory
+                .read_int(context.cpu.sp + slot * 8, 8)
+                .unwrap_or(0),
+        );
+    }
+    args
+}
+
+/// AAPCS64 `va_list` is a pointer to
+/// `{ void *stack; void *gr_top; void *vr_top; int gr_offs; int vr_offs; }`.
+/// Integer/pointer args come from `gr_top + gr_offs` while negative,
+/// then from `stack`. (FP args in vr area are not read: the formatter
+/// does not support `%f` yet and emits it literally.)
+fn va_list_args(context: &HostContext<'_>, va_list: u64) -> HostResult<Vec<u64>> {
+    if va_list == 0 {
+        return Err(HostError::new("null va_list"));
+    }
+    let stack = context.memory.read_int(va_list, 8)?;
+    let gr_top = context.memory.read_int(va_list + 8, 8)?;
+    let gr_offs = context.memory.read_int(va_list + 24, 4)? as u32 as i32;
+    let mut args = Vec::new();
+    let mut offset = i64::from(gr_offs);
+    while offset < 0 && args.len() < 8 {
+        let address = gr_top.wrapping_add(offset as u64);
+        args.push(context.memory.read_int(address, 8).unwrap_or(0));
+        offset += 8;
+    }
+    for slot in 0..16u64 {
+        args.push(context.memory.read_int(stack + slot * 8, 8).unwrap_or(0));
+    }
+    Ok(args)
+}
+
+fn write_formatted(
+    context: &mut HostContext<'_>,
+    buffer: u64,
+    size: usize,
+    text: &str,
+) -> HostResult<HostReturn> {
+    if buffer != 0 && size > 0 {
+        let bytes = text.as_bytes();
+        let count = bytes.len().min(size - 1);
+        context.write_bytes(buffer, &bytes[..count])?;
+        context.write_bytes(buffer + count as u64, &[0])?;
+    }
+    // snprintf returns the length that would have been written.
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+fn builtin_snprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(2))?;
+    let args = varargs(context, 3);
+    let text = format_guest(context, &format, &args)?;
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    write_formatted(context, context.arg(0), size, &text)
+}
+
+fn builtin_vsnprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(2))?;
+    let args = va_list_args(context, context.arg(3))?;
+    let text = format_guest(context, &format, &args)?;
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    write_formatted(context, context.arg(0), size, &text)
+}
+
+fn builtin_sprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = varargs(context, 2);
+    let text = format_guest(context, &format, &args)?;
+    write_formatted(context, context.arg(0), usize::MAX, &text)
+}
+
+fn builtin_vsprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = va_list_args(context, context.arg(2))?;
+    let text = format_guest(context, &format, &args)?;
+    write_formatted(context, context.arg(0), usize::MAX, &text)
+}
+
+fn builtin_printf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(0))?;
+    let args = varargs(context, 1);
+    let text = format_guest(context, &format, &args)?;
+    context.files.stdout.extend_from_slice(text.as_bytes());
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+fn builtin_vprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(0))?;
+    let args = va_list_args(context, context.arg(1))?;
+    let text = format_guest(context, &format, &args)?;
+    context.files.stdout.extend_from_slice(text.as_bytes());
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+/// `fprintf` only understands the captured stdout/stderr streams,
+/// identified by the sentinel values 1 and 2 (the same numbers as the
+/// guest fds). Real `FILE*` objects do not exist yet; anything else
+/// is an explicit error instead of a fabricated stream.
+fn builtin_fprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = context.arg(0);
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = varargs(context, 2);
+    let text = format_guest(context, &format, &args)?;
+    match stream {
+        1 => context.files.stdout.extend_from_slice(text.as_bytes()),
+        2 => context.files.stderr.extend_from_slice(text.as_bytes()),
+        other => {
+            return Err(HostError::new(format!(
+                "fprintf to unknown FILE* {other:#x} (only stdout=1/stderr=2 sentinels exist)"
+            )));
+        }
+    }
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+/// Parse a C integer prefix; returns (value, bytes consumed).
+fn parse_c_int(bytes: &[u8], base_arg: u64, unsigned: bool) -> (u128, usize, bool) {
+    let mut index = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let mut base = u32::try_from(base_arg).unwrap_or(0);
+    if base == 0 {
+        base = if bytes.get(index) == Some(&b'0')
+            && matches!(bytes.get(index + 1), Some(b'x' | b'X'))
+        {
+            16
+        } else if bytes.get(index) == Some(&b'0') {
+            8
+        } else {
+            10
+        };
+    }
+    if base == 16
+        && bytes.get(index) == Some(&b'0')
+        && matches!(bytes.get(index + 1), Some(b'x' | b'X'))
+    {
+        index += 2;
+    }
+    let start_digits = index;
+    let mut value: u128 = 0;
+    while index < bytes.len() {
+        let Some(digit) = (bytes[index] as char).to_digit(base) else {
+            break;
+        };
+        value = value
+            .saturating_mul(u128::from(base))
+            .saturating_add(u128::from(digit));
+        index += 1;
+    }
+    if index == start_digits {
+        return (0, 0, false);
+    }
+    let _ = unsigned; // sign handling is the caller's
+    (value, index, negative)
+}
+
+fn write_endptr(context: &mut HostContext<'_>, endptr: u64, start: u64, consumed: usize) {
+    if endptr != 0 {
+        let _ = context.memory.write_int(endptr, 8, start + consumed as u64);
+    }
+}
+
+fn builtin_atoi(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    let (value, _, negative) = parse_c_int(&bytes, 10, false);
+    let signed = if negative {
+        (value as i64).wrapping_neg()
+    } else {
+        value as i64
+    };
+    Ok(i64::from(signed as i32).into())
+}
+
+fn builtin_atol(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    let (value, _, negative) = parse_c_int(&bytes, 10, false);
+    let signed = if negative {
+        (value as i64).wrapping_neg()
+    } else {
+        value as i64
+    };
+    Ok(signed.into())
+}
+
+fn builtin_strtol(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let bytes = context.read_cstring(start)?;
+    let (value, consumed, negative) = parse_c_int(&bytes, context.arg(2), false);
+    write_endptr(context, context.arg(1), start, consumed);
+    if consumed == 0 {
+        return Ok(0i64.into());
+    }
+    // Saturate like strtol on overflow.
+    let limit = if negative {
+        (i64::MAX as u128) + 1
+    } else {
+        i64::MAX as u128
+    };
+    if value > limit {
+        context.set_errno(ERANGE);
+        return Ok(if negative { i64::MIN } else { i64::MAX }.into());
+    }
+    let signed = if negative {
+        (value as i64).wrapping_neg()
+    } else {
+        value as i64
+    };
+    Ok(signed.into())
+}
+
+fn builtin_strtoul(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let bytes = context.read_cstring(start)?;
+    let (value, consumed, negative) = parse_c_int(&bytes, context.arg(2), true);
+    write_endptr(context, context.arg(1), start, consumed);
+    if consumed == 0 {
+        return Ok(0u64.into());
+    }
+    if value > u128::from(u64::MAX) {
+        context.set_errno(ERANGE);
+        return Ok(u64::MAX.into());
+    }
+    let value = value as u64;
+    Ok(if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    }
+    .into())
+}
+
+fn builtin_strtod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let bytes = context.read_cstring(start)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim_start();
+    let leading = text.len() - trimmed.len();
+    // Longest prefix Rust's parser accepts (decimal + exponent, inf/nan).
+    let mut best: Option<(f64, usize)> = None;
+    for end in 1..=trimmed.len() {
+        if !trimmed.is_char_boundary(end) {
+            continue;
+        }
+        if let Ok(value) = trimmed[..end].parse::<f64>() {
+            best = Some((value, end));
+        }
+    }
+    if let Some((value, consumed)) = best {
+        write_endptr(context, context.arg(1), start, leading + consumed);
+        Ok(value.to_bits().into())
+    } else {
+        write_endptr(context, context.arg(1), start, 0);
+        Ok(0f64.to_bits().into())
+    }
+}
+
+/// ANSI C example LCG: `state = state*1103515245 + 12345`, returns
+/// bits 16..30. Deterministic, documented, not cryptographic and not
+/// glibc/Bionic's exact sequence.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_rand(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.rand_state = context
+        .state
+        .rand_state
+        .wrapping_mul(1_103_515_245)
+        .wrapping_add(12_345);
+    Ok(i64::from(((context.state.rand_state >> 16) & 0x7fff) as i32).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_srand(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.rand_state = context.arg(0) & 0xffff_ffff;
+    Ok(0u64.into())
+}
+
+/// Real qsort: elements stay in guest memory; the comparator is guest
+/// code invoked through nested calls. Insertion sort (stable, simple,
+/// O(n^2) — documented; guest arrays here are small).
+fn builtin_qsort(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let base = context.arg(0);
+    let count = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let size = usize::try_from(context.arg(2)).unwrap_or(0);
+    let compare = context.arg(3);
+    if count > 1 && (base == 0 || size == 0 || compare == 0) {
+        return Err(HostError::new("qsort with null base/size/comparator"));
+    }
+    let element = |index: usize| base + (index * size) as u64;
+    for i in 1..count {
+        let mut j = i;
+        while j > 0 {
+            let order =
+                context.call_guest(compare, [element(j - 1), element(j), 0, 0, 0, 0, 0, 0])?;
+            // Comparator returns `int` in w0 (zero-extended in x0).
+            if i64::from(order as u32 as i32) <= 0 {
+                break;
+            }
+            let a = context.read_bytes(element(j - 1), size)?;
+            let b = context.read_bytes(element(j), size)?;
+            context.write_bytes(element(j - 1), &b)?;
+            context.write_bytes(element(j), &a)?;
+            j -= 1;
+        }
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_bsearch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let key = context.arg(0);
+    let base = context.arg(1);
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let size = usize::try_from(context.arg(3)).unwrap_or(0);
+    let compare = context.arg(4);
+    if count > 0 && (key == 0 || base == 0 || size == 0 || compare == 0) {
+        return Err(HostError::new("bsearch with null key/base/size/comparator"));
+    }
+    let (mut low, mut high) = (0usize, count);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let element = base + (mid * size) as u64;
+        let order =
+            i64::from(context.call_guest(compare, [key, element, 0, 0, 0, 0, 0, 0])? as u32 as i32);
+        match order.cmp(&0) {
+            std::cmp::Ordering::Equal => return Ok(element.into()),
+            std::cmp::Ordering::Less => high = mid,
+            std::cmp::Ordering::Greater => low = mid + 1,
+        }
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_abs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(i64::from((context.arg(0) as i32).wrapping_abs()).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_labs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok((context.arg(0) as i64).wrapping_abs().into())
+}
+
+/// `div` returns a struct of two ints in x0/x1 (AAPCS64 HFA-like
+/// composite of two 4-byte members travels in x0 packed, x1 unused in
+/// practice for div_t: quot in low 32, rem in high 32).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_div(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let numer = context.arg(0) as i32;
+    let denom = context.arg(1) as i32;
+    if denom == 0 {
+        return Err(HostError::new("div by zero (guest would SIGFPE)"));
+    }
+    let quot = u64::from(numer.wrapping_div(denom) as u32);
+    let rem = u64::from(numer.wrapping_rem(denom) as u32);
+    Ok((quot | (rem << 32)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_ldiv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let numer = context.arg(0) as i64;
+    let denom = context.arg(1) as i64;
+    if denom == 0 {
+        return Err(HostError::new("ldiv by zero (guest would SIGFPE)"));
+    }
+    Ok(HostReturn {
+        x0: numer.wrapping_div(denom) as u64,
+        x1: Some(numer.wrapping_rem(denom) as u64),
+    })
+}
+
+/// ASCII/UTF-8-ish mblen: 0 for NUL, 1 for ASCII, UTF-8 lead-byte
+/// length otherwise, -1 for an invalid lead byte. No locale state.
+fn builtin_mblen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let pointer = context.arg(0);
+    if pointer == 0 {
+        return Ok(0i64.into());
+    }
+    let byte = context.read_bytes(pointer, 1)?[0];
+    let length = match byte {
+        0 => 0,
+        0x01..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => -1,
+    };
+    Ok(i64::from(length).into())
+}
+
+macro_rules! ctype_builtin {
+    ($name:ident, $check:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = context.arg(0) as i32;
+            let result = (0..=255).contains(&value) && ($check)(value as u8);
+            Ok(i64::from(i32::from(result)).into())
+        }
+    };
+}
+
+// ASCII ctype table (C locale). EOF (-1) is false for every class.
+ctype_builtin!(builtin_isalpha, |b: u8| b.is_ascii_alphabetic());
+ctype_builtin!(builtin_isdigit, |b: u8| b.is_ascii_digit());
+ctype_builtin!(builtin_isalnum, |b: u8| b.is_ascii_alphanumeric());
+ctype_builtin!(builtin_isspace, |b: u8| b.is_ascii_whitespace());
+ctype_builtin!(builtin_isupper, |b: u8| b.is_ascii_uppercase());
+ctype_builtin!(builtin_islower, |b: u8| b.is_ascii_lowercase());
+ctype_builtin!(builtin_isprint, |b: u8| b.is_ascii_graphic() || b == b' ');
+ctype_builtin!(builtin_ispunct, |b: u8| b.is_ascii_punctuation());
+ctype_builtin!(builtin_isxdigit, |b: u8| b.is_ascii_hexdigit());
+ctype_builtin!(builtin_iscntrl, |b: u8| b.is_ascii_control());
+ctype_builtin!(builtin_isgraph, |b: u8| b.is_ascii_graphic());
+ctype_builtin!(builtin_isblank, |b: u8| b == b' ' || b == b'\t');
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_tolower(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = context.arg(0) as i32;
+    let result = if (0..=255).contains(&value) {
+        i32::from((value as u8).to_ascii_lowercase())
+    } else {
+        value
+    };
+    Ok(i64::from(result).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_toupper(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = context.arg(0) as i32;
+    let result = if (0..=255).contains(&value) {
+        i32::from((value as u8).to_ascii_uppercase())
+    } else {
+        value
+    };
+    Ok(i64::from(result).into())
+}
+
+fn builtin_strchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let wanted = context.arg(1) as u8;
+    let bytes = context.read_cstring(start)?;
+    if wanted == 0 {
+        return Ok((start + bytes.len() as u64).into());
+    }
+    match bytes.iter().position(|byte| *byte == wanted) {
+        Some(index) => Ok((start + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_strrchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let wanted = context.arg(1) as u8;
+    let bytes = context.read_cstring(start)?;
+    if wanted == 0 {
+        return Ok((start + bytes.len() as u64).into());
+    }
+    match bytes.iter().rposition(|byte| *byte == wanted) {
+        Some(index) => Ok((start + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_strstr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let haystack = context.read_cstring(start)?;
+    let needle = context.read_cstring(context.arg(1))?;
+    if needle.is_empty() {
+        return Ok(start.into());
+    }
+    match haystack
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+    {
+        Some(index) => Ok((start + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_strcat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dest = context.arg(0);
+    let existing = context.read_cstring(dest)?;
+    let mut addition = context.read_cstring(context.arg(1))?;
+    addition.push(0);
+    context.write_bytes(dest + existing.len() as u64, &addition)?;
+    Ok(dest.into())
+}
+
+fn builtin_strncat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dest = context.arg(0);
+    let existing = context.read_cstring(dest)?;
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let mut addition = context.read_cstring(context.arg(1))?;
+    addition.truncate(limit);
+    addition.push(0);
+    context.write_bytes(dest + existing.len() as u64, &addition)?;
+    Ok(dest.into())
+}
+
+fn compare_bytes(a: &[u8], b: &[u8], limit: usize, fold_case: bool) -> i64 {
+    for index in 0..limit {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        let (left, right) = if fold_case {
+            (left.to_ascii_lowercase(), right.to_ascii_lowercase())
+        } else {
+            (left, right)
+        };
+        if left != right {
+            return i64::from(left) - i64::from(right);
+        }
+        if left == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
+fn builtin_strncmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let a = context.read_cstring(context.arg(0))?;
+    let b = context.read_cstring(context.arg(1))?;
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    Ok(compare_bytes(&a, &b, limit, false).into())
+}
+
+fn builtin_strcasecmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let a = context.read_cstring(context.arg(0))?;
+    let b = context.read_cstring(context.arg(1))?;
+    Ok(compare_bytes(&a, &b, usize::MAX, true).into())
+}
+
+fn builtin_strncasecmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let a = context.read_cstring(context.arg(0))?;
+    let b = context.read_cstring(context.arg(1))?;
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    Ok(compare_bytes(&a, &b, limit, true).into())
+}
+
+fn builtin_memchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let wanted = context.arg(1) as u8;
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let bytes = context.read_bytes(start, count)?;
+    match bytes.iter().position(|byte| *byte == wanted) {
+        Some(index) => Ok((start + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn errno_message(errno: i32) -> String {
+    // Common messages; unknown numbers get the glibc-style fallback.
+    let message = match errno {
+        0 => "Success",
+        EPERM => "Operation not permitted",
+        ENOENT => "No such file or directory",
+        ESRCH => "No such process",
+        EIO => "Input/output error",
+        EBADF => "Bad file descriptor",
+        EACCES => "Permission denied",
+        EEXIST => "File exists",
+        ENOTDIR => "Not a directory",
+        EISDIR => "Is a directory",
+        EINVAL => "Invalid argument",
+        ENOSPC => "No space left on device",
+        ESPIPE => "Illegal seek",
+        ERANGE => "Numerical result out of range",
+        ENOTEMPTY => "Directory not empty",
+        EBUSY => "Device or resource busy",
+        EDEADLK => "Resource deadlock avoided",
+        ENOSYS => "Function not implemented",
+        12 => "Cannot allocate memory",
+        11 => "Resource temporarily unavailable",
+        4 => "Interrupted system call",
+        32 => "Broken pipe",
+        104 => "Connection reset by peer",
+        110 => "Connection timed out",
+        _ => return format!("Unknown error {errno}"),
+    };
+    message.to_owned()
+}
+
+fn builtin_strerror_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let message = errno_message(context.arg(0) as i32);
+    let buffer = context.arg(1);
+    let size = usize::try_from(context.arg(2)).unwrap_or(0);
+    if buffer == 0 || size == 0 {
+        return Ok(i64::from(EINVAL).into());
+    }
+    let bytes = message.as_bytes();
+    if bytes.len() + 1 > size {
+        let count = size - 1;
+        context.write_bytes(buffer, &bytes[..count])?;
+        context.write_bytes(buffer + count as u64, &[0])?;
+        return Ok(i64::from(ERANGE).into());
+    }
+    context.write_bytes(buffer, bytes)?;
+    context.write_bytes(buffer + bytes.len() as u64, &[0])?;
+    Ok(0i64.into())
+}
+
+/// `strerror` returns a pointer to a bridge-owned guest buffer
+/// (reused, like the C static buffer it models).
+fn builtin_strerror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let message = errno_message(context.arg(0) as i32);
+    if context.state.dl_error_buffer == 0 {
+        let Some(buffer) = context.heap.alloc(512) else {
+            return Ok(0u64.into());
+        };
+        context.state.dl_error_buffer = buffer;
+    }
+    let buffer = context.state.dl_error_buffer;
+    let mut bytes = message.into_bytes();
+    bytes.truncate(511);
+    bytes.push(0);
+    context.write_bytes(buffer, &bytes)?;
+    Ok(buffer.into())
+}
+
+fn builtin_perror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let prefix = if context.arg(0) == 0 {
+        String::new()
+    } else {
+        context.read_cstring_lossy(context.arg(0))?
+    };
+    let message = errno_message(context.errno());
+    let line = if prefix.is_empty() {
+        format!("{message}\n")
+    } else {
+        format!("{prefix}: {message}\n")
+    };
+    context.files.stderr.extend_from_slice(line.as_bytes());
+    Ok(0u64.into())
+}
+
+/// Signal handlers are recorded, never delivered (no async signal
+/// machinery exists). Returns the previous handler (0 = SIG_DFL).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_signal(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let signum = context.arg(0) as i32;
+    let handler = context.arg(1);
+    let previous = context
+        .state
+        .signal_handlers
+        .insert(signum, handler)
+        .unwrap_or(0);
+    Ok(previous.into())
+}
+
+/// `sigaction`: records `sa_handler` (first word of the guest struct)
+/// and writes the previous one into `oldact` when given. Masks/flags
+/// are not modeled; delivery does not exist (see `signal`).
+fn builtin_sigaction(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let signum = context.arg(0) as i32;
+    let act = context.arg(1);
+    let oldact = context.arg(2);
+    let previous = context
+        .state
+        .signal_handlers
+        .get(&signum)
+        .copied()
+        .unwrap_or(0);
+    if oldact != 0 {
+        context.write_bytes(oldact, &[0u8; 152])?;
+        context.memory.write_int(oldact, 8, previous)?;
+    }
+    if act != 0 {
+        let handler = context.memory.read_int(act, 8)?;
+        context.state.signal_handlers.insert(signum, handler);
+    }
+    Ok(0i64.into())
+}
+
+/// `raise` with a registered handler invokes it synchronously as a
+/// nested guest call (documented deviation: real delivery is async);
+/// with SIG_DFL for fatal signals it stops the process like the
+/// default action; SIG_IGN (1) is a no-op.
+fn builtin_raise(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let signum = context.arg(0) as i32;
+    let handler = context
+        .state
+        .signal_handlers
+        .get(&signum)
+        .copied()
+        .unwrap_or(0);
+    match handler {
+        0 => {
+            // SIG_DFL: fatal for the usual termination signals.
+            if matches!(signum, 2 | 6 | 8 | 11 | 15) {
+                context.exit(128 + signum);
+            }
+            Ok(0i64.into())
+        }
+        1 => Ok(0i64.into()), // SIG_IGN
+        address => {
+            context.call_guest(address, [signum as u64, 0, 0, 0, 0, 0, 0, 0])?;
+            Ok(0i64.into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2098,6 +3769,14 @@ mod tests {
     const OPEN_MISSING: u64 = 0x300;
     const WRITE_STDOUT: u64 = 0x360;
     const OPEN_ARG: u64 = 0x3a0;
+    // worker_add1: add x0, x0, #1; ret
+    const WORKER_ADD1: u64 = 0x400;
+    // cmp_int: ldr w0,[x0]; ldr w1,[x1]; sub w0,w0,w1; ret
+    const CMP_INT: u64 = 0x420;
+    // worker_exit77: pthread_exit((void*)77) via GOT[0]; return 99
+    const WORKER_EXIT77: u64 = 0x440;
+    // once_init: *(u32*)(base+0x13b0) += 1; ret
+    const ONCE_INIT: u64 = 0x480;
 
     fn put_u16(buf: &mut [u8], at: usize, value: u16) {
         buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -2205,6 +3884,28 @@ mod tests {
             &[0xB000_0010, 0xF940_0210, 0xD61F_0200],
         );
 
+        code(&mut buf, WORKER_ADD1, &[0x9100_0400, 0xD65F_03C0]);
+        code(
+            &mut buf,
+            CMP_INT,
+            &[0xB940_0000, 0xB940_0021, 0x4B01_0000, 0xD65F_03C0],
+        );
+        let mut insns = vec![0xA9BF_7BF3, 0xD280_09A0]; // stp; movz x0,#77
+        insns.extend(call_got(0)); // pthread_exit
+        insns.extend([0xD280_0C60, 0xA8C1_7BF3, 0xD65F_03C0]);
+        code(&mut buf, WORKER_EXIT77, &insns);
+        code(
+            &mut buf,
+            ONCE_INIT,
+            &[
+                0xB000_0000, // adrp x0, 0x1000
+                0x910E_C000, // add x0, x0, #0x3b0
+                0xB940_0001, // ldr w1, [x0]
+                0x1100_0421, // add w1, w1, #1
+                0xB900_0001, // str w1, [x0]
+                0xD65F_03C0, // ret
+            ],
+        );
         // file_roundtrip: open(path, O_WRONLY|O_CREAT|O_TRUNC, 0o644);
         //   write(fd, content, 11); close(fd); fd = open(path, O_RDONLY);
         //   read(fd, 0x13a0 buffer, 64); return read count.
@@ -2724,5 +4425,416 @@ mod tests {
         assert_eq!(heap.free_bytes(), 4096);
         assert!(heap.alloc(4096).is_some());
         assert!(heap.alloc(16).is_none());
+    }
+    fn stub_call(process: &mut GuestProcess, name: &str, args: [u64; 8]) -> u64 {
+        let address = process
+            .bridge()
+            .expect("bridge")
+            .stub_address(name)
+            .unwrap_or_else(|| panic!("{name} registered"));
+        match process.call(address, args, 1_000_000) {
+            CallOutcome::Returned(value) => value,
+            other => panic!("{name} stub call failed: {other:?}"),
+        }
+    }
+
+    fn write_guest(process: &mut GuestProcess, address: u64, bytes: &[u8]) {
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(address, bytes)
+            .expect("write guest memory");
+    }
+
+    fn read_guest(process: &GuestProcess, address: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        process
+            .interpreter()
+            .memory
+            .read_bytes(address, &mut out)
+            .expect("read guest memory");
+        out
+    }
+
+    fn load_minimal() -> GuestProcess {
+        let elf = build_elf(&["malloc"]);
+        GuestProcess::load_with_bridge(&elf, HostBridge::with_bionic_defaults_and_heap(1024 * 1024))
+            .expect("guest ELF loads")
+    }
+
+    #[test]
+    fn cooperative_pthread_create_join_and_exit() {
+        let elf = build_elf(&["pthread_exit"]);
+        let mut process = GuestProcess::load_with_bridge(
+            &elf,
+            HostBridge::with_bionic_defaults_and_heap(1024 * 1024),
+        )
+        .expect("loads");
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        // create worker_add1(41); not run until join (cooperative).
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_create",
+                [scratch, 0, base + WORKER_ADD1, 41, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let thread = process.read_u64(scratch).unwrap();
+        assert!(thread > MAIN_THREAD_ID);
+        assert_eq!(process.bridge().unwrap().state().pending_jobs(), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_join",
+                [thread, scratch + 8, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.read_u64(scratch + 8).unwrap(), 42);
+        // Double join and self-join are errors, not hangs.
+        assert_eq!(
+            stub_call(&mut process, "pthread_join", [thread, 0, 0, 0, 0, 0, 0, 0]),
+            EINVAL as u64
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_join",
+                [MAIN_THREAD_ID, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EDEADLK as u64
+        );
+        // pthread_exit retval reaches join.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_create",
+                [scratch, 0, base + WORKER_EXIT77, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let thread = process.read_u64(scratch).unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_join",
+                [thread, scratch + 8, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.read_u64(scratch + 8).unwrap(), 77);
+        // Detached job runs at sched_yield.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_create",
+                [scratch, 0, base + WORKER_ADD1, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let thread = process.read_u64(scratch).unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_detach",
+                [thread, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(stub_call(&mut process, "sched_yield", [0; 8]), 0);
+        assert_eq!(process.bridge().unwrap().state().pending_jobs(), 0);
+        assert_eq!(
+            stub_call(&mut process, "pthread_self", [0; 8]),
+            MAIN_THREAD_ID
+        );
+    }
+
+    #[test]
+    fn pthread_mutex_once_and_specific() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        let mutex = scratch;
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_init",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_lock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // Non-recursive re-lock: EDEADLK, trylock: EBUSY.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_lock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EDEADLK as u64
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_trylock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EBUSY as u64
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_unlock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_unlock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EPERM as u64
+        );
+        // pthread_once runs the guest init exactly once.
+        let once = scratch + 16;
+        write_guest(&mut process, once, &[0; 8]);
+        write_guest(&mut process, base + 0x13b0, &[0; 8]);
+        for _ in 0..3 {
+            assert_eq!(
+                stub_call(
+                    &mut process,
+                    "pthread_once",
+                    [once, base + ONCE_INIT, 0, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+        assert_eq!(process.read_u64(base + 0x13b0).unwrap() as u32, 1);
+        // Key/specific roundtrip on the main job.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_key_create",
+                [scratch + 24, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let key = u64::from(process.read_u64(scratch + 24).unwrap() as u32);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_setspecific",
+                [key, 0x1234, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_getspecific",
+                [key, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0x1234
+        );
+    }
+
+    #[test]
+    fn dlopen_dlsym_over_guest_and_system_libraries() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        process
+            .bridge_mut()
+            .unwrap()
+            .register_guest_library("libfoo.so", vec![("worker".to_owned(), base + WORKER_ADD1)]);
+        write_guest(&mut process, scratch, b"libfoo.so\0");
+        write_guest(&mut process, scratch + 32, b"worker\0");
+        write_guest(&mut process, scratch + 64, b"libmissing.so\0");
+        write_guest(&mut process, scratch + 96, b"malloc\0");
+        write_guest(&mut process, scratch + 128, b"libc.so\0");
+        let handle = stub_call(&mut process, "dlopen", [scratch, 2, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(handle, 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "dlsym",
+                [handle, scratch + 32, 0, 0, 0, 0, 0, 0]
+            ),
+            base + WORKER_ADD1
+        );
+        // System library symbols resolve to bridge stubs.
+        let libc = stub_call(&mut process, "dlopen", [scratch + 128, 2, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(libc, 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "dlsym",
+                [libc, scratch + 96, 0, 0, 0, 0, 0, 0]
+            ),
+            process.bridge().unwrap().stub_address("malloc").unwrap()
+        );
+        // Unknown library: NULL + dlerror message, then cleared.
+        assert_eq!(
+            stub_call(&mut process, "dlopen", [scratch + 64, 2, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        let error = stub_call(&mut process, "dlerror", [0; 8]);
+        assert_ne!(error, 0);
+        let message = read_guest(&process, error, 64);
+        assert!(String::from_utf8_lossy(&message).contains("libmissing.so"));
+        assert_eq!(stub_call(&mut process, "dlerror", [0; 8]), 0);
+        assert_eq!(
+            stub_call(&mut process, "dlclose", [handle, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+
+    #[test]
+    fn libc_formatting_conversion_rand_and_search() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        write_guest(&mut process, scratch + 128, b"n=%d s=%s\0");
+        write_guest(&mut process, scratch + 160, b"ok\0");
+        // snprintf truncates but returns the full length.
+        let length = stub_call(
+            &mut process,
+            "snprintf",
+            [scratch, 8, scratch + 128, 42, scratch + 160, 0, 0, 0],
+        );
+        assert_eq!(length, 9); // "n=42 s=ok"
+        assert_eq!(&read_guest(&process, scratch, 8), b"n=42 s=\0");
+        // strtol with endptr, atoi, strtod.
+        write_guest(&mut process, scratch + 192, b"  -123abc\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "strtol",
+                [scratch + 192, scratch + 224, 10, 0, 0, 0, 0, 0]
+            ),
+            (-123i64) as u64
+        );
+        assert_eq!(process.read_u64(scratch + 224).unwrap(), scratch + 192 + 6);
+        write_guest(&mut process, scratch + 192, b"3.5x\0");
+        let bits = stub_call(
+            &mut process,
+            "strtod",
+            [scratch + 192, scratch + 224, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(f64::from_bits(bits), 3.5);
+        // Deterministic documented LCG.
+        stub_call(&mut process, "srand", [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stub_call(&mut process, "rand", [0; 8]), 16838);
+        // ctype + string search.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "isalpha",
+                [u64::from(b'Q'), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "isdigit",
+                [u64::from(b'Q'), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "tolower",
+                [u64::from(b'Q'), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::from(b'q')
+        );
+        write_guest(&mut process, scratch + 192, b"hello world\0");
+        write_guest(&mut process, scratch + 224, b"wor\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "strstr",
+                [scratch + 192, scratch + 224, 0, 0, 0, 0, 0, 0]
+            ),
+            scratch + 192 + 6
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "strrchr",
+                [scratch + 192, u64::from(b'l'), 0, 0, 0, 0, 0, 0]
+            ),
+            scratch + 192 + 9
+        );
+        // strerror_r + perror to captured stderr.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "strerror_r",
+                [ENOENT as u64, scratch, 64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(
+            String::from_utf8_lossy(&read_guest(&process, scratch, 32)).starts_with("No such file")
+        );
+    }
+
+    #[test]
+    fn qsort_and_bsearch_with_guest_comparator() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        let values: [i32; 6] = [5, -1, 42, 7, 7, 0];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        write_guest(&mut process, scratch, &bytes);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "qsort",
+                [scratch, 6, 4, base + CMP_INT, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let sorted = read_guest(&process, scratch, 24);
+        let mut got = Vec::new();
+        for chunk in sorted.chunks_exact(4) {
+            got.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        assert_eq!(got, vec![-1, 0, 5, 7, 7, 42]);
+        write_guest(&mut process, scratch + 64, &42i32.to_le_bytes());
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "bsearch",
+                [scratch + 64, scratch, 6, 4, base + CMP_INT, 0, 0, 0]
+            ),
+            scratch + 20
+        );
+        write_guest(&mut process, scratch + 64, &99i32.to_le_bytes());
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "bsearch",
+                [scratch + 64, scratch, 6, 4, base + CMP_INT, 0, 0, 0]
+            ),
+            0
+        );
     }
 }
