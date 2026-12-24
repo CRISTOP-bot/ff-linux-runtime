@@ -1,13 +1,15 @@
 //! `ff-runtime` command-line front-end.
 //!
-//! Commands that exist today are inspection, diagnostics and profile tools.
-//! There is intentionally no `run` command that pretends to launch the game:
-//! execution is blocked on instruction translation and the Android
-//! compatibility layer, and the CLI says so instead of simulating success.
+//! Commands: inspection, diagnostics, profile tools, the APK boot
+//! pipeline (`run-apk`: splits -> guest loader -> Bionic/JNI/graphics
+//! bridges -> `JNI_OnLoad`, with an honest report) and an interpreter
+//! benchmark. `run-apk` never claims the game is running; exit code 0
+//! means only that the main library's `JNI_OnLoad` returned a valid
+//! JNI version.
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -16,7 +18,7 @@ use ff_diagnostics::{host_report, process_snapshot, FrameStats};
 use ff_elf_loader::{parse_elf, plan_load};
 use ff_input::profiles::InputProfile;
 use ff_input::serialization::{load_profile, profile_to_toml, save_profile};
-use ff_runtime_core::assess;
+use ff_runtime_core::{assess, bench_cpu, run_apk, RunOptions};
 
 fn usage() -> &'static str {
     "ff-runtime — Linux runtime research for Garena Free Fire (Rust)\n\
@@ -28,11 +30,17 @@ fn usage() -> &'static str {
      \x20 ff-runtime profile-default [output.toml]\n\
      \x20 ff-runtime profile-check <profile.toml>\n\
      \x20 ff-runtime telemetry <frame-times-ms.txt>\n\
+     \x20 ff-runtime run-apk <base.apk> [split.apk ...] [--data-dir <dir>]\n\
+     \x20     [--max-instructions N]\n\
+     \x20 ff-runtime bench-cpu [instructions]\n\
      \n\
-     There is no working `run` command yet: the AArch64 interpreter, guest\n\
-     ELF loader and Bionic host bridge exist and are tested, but JNI/ART,\n\
-     graphics/audio and a legitimate game APK are still missing, and this\n\
-     tool will not simulate launching the game.\n"
+     run-apk loads the arm64-v8a libraries from the splits into the\n\
+     AArch64 interpreter with the Bionic/JNI/graphics bridges attached,\n\
+     runs initializers and JNI_OnLoad, and reports exactly how far it\n\
+     got. Exit code 0 means only that the main library's JNI_OnLoad\n\
+     returned a valid JNI version; the game itself does not run yet\n\
+     (no Java/Activity layer, real rendering or audio), and this tool\n\
+     will not simulate otherwise.\n"
 }
 
 fn main() -> ExitCode {
@@ -42,31 +50,33 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let result = match command {
+    let result: Result<ExitCode, String> = match command {
         "diagnose" => {
             cmd_diagnose();
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        "inspect" => cmd_inspect(args.get(1)),
-        "elf" => cmd_elf(args.get(1)),
-        "profile-default" => cmd_profile_default(args.get(1)),
-        "profile-check" => cmd_profile_check(args.get(1)),
-        "telemetry" => cmd_telemetry(args.get(1)),
+        "inspect" => cmd_inspect(args.get(1)).map(|()| ExitCode::SUCCESS),
+        "elf" => cmd_elf(args.get(1)).map(|()| ExitCode::SUCCESS),
+        "profile-default" => cmd_profile_default(args.get(1)).map(|()| ExitCode::SUCCESS),
+        "profile-check" => cmd_profile_check(args.get(1)).map(|()| ExitCode::SUCCESS),
+        "telemetry" => cmd_telemetry(args.get(1)).map(|()| ExitCode::SUCCESS),
+        "run-apk" => cmd_run_apk(&args[1..]),
+        "bench-cpu" => cmd_bench_cpu(args.get(1)),
         "run" => Err(
-            "execution is not implemented: ARM->x86_64 instruction translation and the \
-             Android/Bionic/JNI compatibility layer are still blocked milestones. \
-             Run `ff-runtime inspect <game.apk>` for the exact blockers."
+            "there is no `run` command: use `ff-runtime run-apk <base.apk> [split.apk ...]` \
+             for the boot pipeline (load + JNI_OnLoad with an honest report). \
+             The game itself does not run yet."
                 .to_owned(),
         ),
         "help" | "--help" | "-h" => {
             print!("{}", usage());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown command: {other}\n\n{}", usage())),
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");
             ExitCode::FAILURE
@@ -205,4 +215,56 @@ fn cmd_telemetry(path: Option<&String>) -> Result<(), String> {
     println!("0.1% low FPS: {:.2}", summary.point_one_percent_low_fps);
     println!("Worst frame: {:.3} ms", summary.worst_frame_ms);
     Ok(())
+}
+
+fn cmd_run_apk(args: &[String]) -> Result<ExitCode, String> {
+    let mut options = RunOptions::default();
+    let mut apk_paths: Vec<&String> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                let dir = iter.next().ok_or("--data-dir needs a directory")?;
+                options.data_dir = Some(PathBuf::from(dir));
+            }
+            "--max-instructions" => {
+                let value = iter.next().ok_or("--max-instructions needs a number")?;
+                options.max_instructions = value
+                    .parse()
+                    .map_err(|_| format!("invalid --max-instructions value: {value}"))?;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown run-apk option: {other}"));
+            }
+            _ => apk_paths.push(arg),
+        }
+    }
+    if apk_paths.is_empty() {
+        return Err(
+            "usage: ff-runtime run-apk <base.apk> [split.apk ...] [--data-dir <dir>] \
+             [--max-instructions N]"
+                .to_owned(),
+        );
+    }
+    let mut apk_bytes = Vec::with_capacity(apk_paths.len());
+    for path in apk_paths {
+        apk_bytes.push(fs::read(path).map_err(|e| format!("reading {path}: {e}"))?);
+    }
+    let report = run_apk(apk_bytes, &options);
+    print!("{}", report.render());
+    Ok(ExitCode::from(report.exit_code()))
+}
+
+fn cmd_bench_cpu(arg: Option<&String>) -> Result<ExitCode, String> {
+    let instructions: u64 = match arg {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("invalid instruction count: {value}"))?,
+        None => 30_000_000,
+    };
+    if instructions == 0 {
+        return Err("instruction count must be positive".to_owned());
+    }
+    print!("{}", bench_cpu(instructions).render());
+    Ok(ExitCode::SUCCESS)
 }

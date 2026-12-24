@@ -12,6 +12,7 @@ pub mod graphics;
 pub mod guest;
 pub mod host;
 pub mod jni_bridge;
+pub mod pipeline;
 
 pub use graphics::{
     AttribState, BufferInfo, DrawCall, FramebufferInfo, GraphicsBridge, GraphicsError,
@@ -31,6 +32,10 @@ pub use host::{
 pub use jni_bridge::{
     JniBridge, JniError, JniResult, RegisteredNative, JNI_ENV_ADDRESS, JNI_INVOKE_TABLE_SLOTS,
     JNI_TABLE_SLOTS, JNI_VM_ADDRESS,
+};
+pub use pipeline::{
+    bench_cpu, is_valid_jni_version, run_apk, BenchReport, JniOnLoadResult, PipelineReport,
+    RunOptions, DEFAULT_MAX_INSTRUCTIONS,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
