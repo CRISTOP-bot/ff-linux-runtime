@@ -22,3 +22,16 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --release -p ff-launcher
+      - name: Package binary
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p dist/ff-linux-runtime
+          cp target/release/ff-runtime setup.sh README.md COMPATIBILITY.md SECURITY.md dist/ff-linux-runtime/
+          chmod +x dist/ff-linux-runtime/setup.sh
+          tar -czf ff-runtime-linux-x86_64.tar.gz -C dist ff-linux-runtime
+      - name: Upload binary artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ff-runtime-linux-x86_64
+          path: ff-runtime-linux-x86_64.tar.gz
