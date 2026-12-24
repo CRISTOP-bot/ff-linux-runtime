@@ -7,7 +7,8 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
 - [ ] Inspeccionar APK legítimo del usuario (base + splits) con
       `ff-runtime inspect` y registrar motor, bibliotecas, dependencias,
       permisos, componentes y servicios.
-- [ ] Decisión documentada: traductor AArch64→x86_64 sí/no, alcance y coste.
+- [x] Decisión: sí al traductor AArch64→x86_64 (orden del usuario
+      2026-12-24); primero intérprete semántico, después JIT.
 
 ## Hito 2 — Arquitectura y documentación
 - [x] README, ARCHITECTURE, COMPATIBILITY, ROADMAP, PERFORMANCE, SECURITY.
@@ -16,18 +17,25 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
 ## Hito 3 — Parser APK funcional
 - [x] ZIP/ZIP64, extracción con CRC, manifiesto binario, DEX, ABI, seguridad
       de rutas. Tests unitarios.
-- [ ] Soporte de conjunto de splits (base + config + asset packs) como una
-      sola unidad lógica.
+- [x] Soporte de conjunto de splits como unidad lógica (`ApkSet`): base,
+      splits, ABIs unidas, duplicados y warnings de versión.
 - [ ] Verificación de firma APK (v2/v3) para rechazar copias alteradas.
 
 ## Hito 4 — Análisis y carga de ELF
 - [x] Parser ELF, dependencias, plan de carga y bloqueos. Tests.
-- [ ] Símbolos dinámicos y relocalizaciones (solo lectura/análisis).
+- [x] Símbolos dinámicos y relocalizaciones (análisis): importados,
+      exportados, REL/RELA/PLT, nombres `R_AARCH64_*`.
 - [ ] Mapeo real de un ELF de prueba propio same-arch en un proceso hijo.
 
 ## Hito 5 — Interfaces de compatibilidad
-- [ ] Traductor de CPU con binarios de prueba propios (si se aprueba).
-- [ ] Bionic mínimo según superficie real del APK.
+- [x] Intérprete AArch64 seguro con tests y encodings verificados contra
+      clang (subconjunto entero; falta FP/SIMD, atómicas y el JIT).
+- [ ] Cargador guest: mapear ELF AArch64, aplicar relocalizaciones y
+      ejecutar código propio en el intérprete.
+- [ ] JIT AArch64→x86_64 con caché de bloques (rendimiento).
+- [x] Registro de superficie Bionic/JNI/syscalls con estados honestos y
+      subconjunto puro implementado (log, propiedades, strerror...).
+- [ ] Bionic completo según superficie real del APK.
 - [ ] JNI/framework mínimo según arranque real del motor.
 
 ## Hito 6 — Gráficos y audio

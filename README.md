@@ -7,8 +7,12 @@ sin Waydroid y sin máquinas virtuales.
 ## Estado real (2026-12-24)
 
 **El juego todavía no se puede ejecutar.** Este repositorio contiene la base
-verificable: parser APK, análisis ELF, diagnóstico del host, telemetría de
-frames y el núcleo del sistema de controles personalizable. No hay comando
+verificable: parser APK (incluido conjunto de splits), análisis ELF con
+símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro (base
+semántica del futuro traductor JIT), registro de compatibilidad
+Android/Bionic/JNI/syscalls con un subconjunto puro implementado,
+diagnóstico del host, telemetría de frames y el núcleo del sistema de
+controles personalizable. 46 tests verdes y clippy limpio. No hay comando
 `run` funcional y el CLI lo dice explícitamente en vez de simularlo.
 
 El bloqueo central es físico, no de voluntad: las variantes Android actuales
