@@ -73,6 +73,22 @@
 //! nothing is played to a device until a PipeWire/ALSA backend lands;
 //! we do not pretend it sounds. `libz` is real: CRC32/Adler32 plus
 //! DEFLATE via `flate2` (already a workspace dependency).
+//!
+//! C++ ABI (`__cxa_*`): `__cxa_atexit`/`atexit`/`on_exit` destructors
+//! really run, in reverse registration order, on guest `exit` (not on
+//! `_exit`); `__cxa_finalize(dso)` runs that DSO's destructors (all of
+//! them for a null `dso`). `__dso_handle` and `__stack_chk_guard` are
+//! data symbols resolving to guest cells next to the `errno` cell; the
+//! canary is a per-process nonzero value with a zero low byte, and
+//! `__stack_chk_fail` aborts with a recorded message instead of
+//! returning into corrupted code. `operator new/delete` run on the
+//! guest heap, `__cxa_guard_*` implement single-threaded local-static
+//! guards, and exception allocation/`begin_catch`/`end_catch` keep a
+//! documented minimal model — but there is no unwinder: `__cxa_throw`,
+//! `__cxa_rethrow` and `_Unwind_*` are explicit recorded errors, never
+//! a faked catch. System properties are a configurable map
+//! ([`HostBridge::set_system_property`]) with model defaults, not a
+//! spoofed device identity.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -112,6 +128,12 @@ pub const ABORT_EXIT_CODE: i32 = 134;
 /// guest thread today, so a single process-wide cell is honest; real
 /// per-thread TLS replaces it when threading lands.
 pub const ERRNO_ADDRESS: u64 = HOST_STUB_BASE + MAX_HOST_FUNCTIONS as u64 * HOST_STUB_SIZE;
+/// Guest cell the `__dso_handle` data symbol resolves to. Its value is
+/// its own address; identity is all `__cxa_atexit` needs.
+pub const DSO_HANDLE_ADDRESS: u64 = ERRNO_ADDRESS + 0x10;
+/// Guest cell the `__stack_chk_guard` data symbol resolves to, holding
+/// the per-process stack canary (nonzero, zero low byte).
+pub const STACK_CHK_GUARD_ADDRESS: u64 = ERRNO_ADDRESS + 0x18;
 
 // Linux/Android errno values used by the file/environment builtins.
 pub const ENOENT: i32 = 2;
@@ -121,6 +143,8 @@ pub const EACCES: i32 = 13;
 pub const EEXIST: i32 = 17;
 pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
+pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
 pub const EINVAL: i32 = 22;
 pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
@@ -779,6 +803,35 @@ enum DlHandle {
     Guest(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtexitKind {
+    /// `__cxa_atexit(func, arg, dso)`: call `func(arg)`.
+    Cxa,
+    /// `atexit(func)`: call `func()`.
+    Plain,
+    /// `on_exit(func, arg)`: call `func(status, arg)`.
+    OnExit,
+    /// `at_quick_exit(func)`: only run by `quick_exit`.
+    Quick,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AtexitEntry {
+    func: u64,
+    arg: u64,
+    dso: u64,
+    kind: AtexitKind,
+}
+
+/// Minimal C++ exception model: allocation and catch bookkeeping are
+/// real, unwinding is not (see module docs).
+#[derive(Debug, Clone, Copy)]
+struct ExceptionState {
+    object: u64,
+    type_info: u64,
+    destructor: u64,
+}
+
 /// Bridge state for cooperative threading, `dlopen`, `rand`, signal
 /// handler registry and other libc globals. Fields are private;
 /// handlers reach it through [`HostContext::state`].
@@ -801,6 +854,17 @@ pub struct BridgeState {
     rand_state: u64,
     signal_handlers: HashMap<i32, u64>,
     android: AndroidState,
+    atexit_handlers: Vec<AtexitEntry>,
+    thread_atexit_handlers: Vec<AtexitEntry>,
+    abort_message: Option<String>,
+    system_properties: HashMap<String, String>,
+    property_handles: HashMap<u64, String>,
+    property_handle_by_name: HashMap<String, u64>,
+    semaphores: HashMap<u64, i32>,
+    pthread_attrs: HashMap<u64, [u64; 4]>,
+    current_exception: Option<ExceptionState>,
+    uncaught_exceptions: u64,
+    prctl_name: Option<String>,
 }
 
 impl Default for BridgeState {
@@ -824,6 +888,26 @@ impl Default for BridgeState {
             rand_state: 1,
             signal_handlers: HashMap::new(),
             android: AndroidState::default(),
+            atexit_handlers: Vec::new(),
+            thread_atexit_handlers: Vec::new(),
+            abort_message: None,
+            // Model defaults: the API surface this runtime claims and
+            // the guest ABI. No device identity is fabricated.
+            system_properties: HashMap::from([
+                ("ro.build.version.sdk".to_owned(), "34".to_owned()),
+                ("ro.product.cpu.abi".to_owned(), "arm64-v8a".to_owned()),
+                (
+                    "ro.product.cpu.abilist".to_owned(),
+                    "arm64-v8a,armeabi-v7a,armeabi".to_owned(),
+                ),
+            ]),
+            property_handles: HashMap::new(),
+            property_handle_by_name: HashMap::new(),
+            semaphores: HashMap::new(),
+            pthread_attrs: HashMap::new(),
+            current_exception: None,
+            uncaught_exceptions: 0,
+            prctl_name: None,
         }
     }
 }
@@ -833,6 +917,19 @@ impl BridgeState {
     #[must_use]
     pub fn current_thread(&self) -> u64 {
         self.current_thread
+    }
+
+    /// Destructors registered with `__cxa_atexit`/`atexit`/`on_exit`
+    /// and not yet run.
+    #[must_use]
+    pub fn pending_atexit(&self) -> usize {
+        self.atexit_handlers.len()
+    }
+
+    /// Last message passed to `android_set_abort_message`, if any.
+    #[must_use]
+    pub fn abort_message(&self) -> Option<&str> {
+        self.abort_message.as_deref()
     }
 
     /// Jobs created but not yet run to completion.
@@ -959,8 +1056,8 @@ impl HostBridge {
             ("__android_log_write", builtin_android_log_write),
             ("abort", builtin_abort),
             ("exit", builtin_exit),
-            ("_exit", builtin_exit),
-            ("_Exit", builtin_exit),
+            ("_exit", builtin_exit_immediate),
+            ("_Exit", builtin_exit_immediate),
             ("clock_gettime", builtin_clock_gettime),
             ("getpid", builtin_getpid),
             ("gettid", builtin_gettid),
@@ -1027,15 +1124,24 @@ impl HostBridge {
             ("pthread_setspecific", builtin_pthread_setspecific),
             ("pthread_getspecific", builtin_pthread_getspecific),
             ("pthread_once", builtin_pthread_once),
-            ("pthread_attr_init", builtin_pthread_attr_noop),
-            ("pthread_attr_destroy", builtin_pthread_attr_noop),
-            ("pthread_attr_setdetachstate", builtin_pthread_attr_noop),
-            ("pthread_attr_setstacksize", builtin_pthread_attr_noop),
-            ("pthread_attr_setguardsize", builtin_pthread_attr_noop),
+            ("pthread_attr_init", builtin_pthread_attr_init),
+            ("pthread_attr_destroy", builtin_pthread_attr_destroy),
+            ("pthread_attr_setdetachstate", builtin_pthread_attr_set0),
+            ("pthread_attr_setstacksize", builtin_pthread_attr_set1),
+            ("pthread_attr_setguardsize", builtin_pthread_attr_set2),
+            ("pthread_attr_setscope", builtin_pthread_attr_set3),
+            ("pthread_attr_getdetachstate", builtin_pthread_attr_get0),
+            ("pthread_attr_getstacksize", builtin_pthread_attr_get1),
+            ("pthread_attr_getguardsize", builtin_pthread_attr_get2),
+            ("pthread_attr_getscope", builtin_pthread_attr_get3),
+            ("pthread_attr_setstackaddr", builtin_pthread_attr_noop),
             (
-                "pthread_attr_getdetachstate",
-                builtin_pthread_attr_getdetachstate,
+                "pthread_attr_getstackaddr",
+                builtin_pthread_attr_getstackaddr,
             ),
+            ("pthread_attr_setinheritsched", builtin_pthread_attr_noop),
+            ("pthread_attr_setschedpolicy", builtin_pthread_attr_noop),
+            ("pthread_attr_setschedparam", builtin_pthread_attr_noop),
             ("pthread_kill", builtin_pthread_kill),
             ("pthread_cancel", builtin_pthread_cancel),
             // dlopen over already-loaded libraries + bridge stubs.
@@ -1099,6 +1205,70 @@ impl HostBridge {
             ("signal", builtin_signal),
             ("sigaction", builtin_sigaction),
             ("raise", builtin_raise),
+            // C++ ABI / process teardown (module docs).
+            ("__cxa_atexit", builtin_cxa_atexit),
+            ("__cxa_finalize", builtin_cxa_finalize),
+            ("__cxa_thread_atexit_impl", builtin_cxa_thread_atexit),
+            ("atexit", builtin_atexit),
+            ("on_exit", builtin_on_exit),
+            ("at_quick_exit", builtin_at_quick_exit),
+            ("quick_exit", builtin_quick_exit),
+            ("__stack_chk_fail", builtin_stack_chk_fail),
+            ("__stack_chk_fail_local", builtin_stack_chk_fail),
+            ("__cxa_pure_virtual", builtin_cxa_pure_virtual),
+            ("__cxa_deleted_virtual", builtin_cxa_pure_virtual),
+            ("__cxa_allocate_exception", builtin_cxa_allocate_exception),
+            ("__cxa_free_exception", builtin_cxa_free_exception),
+            ("__cxa_throw", builtin_cxa_throw),
+            ("__cxa_rethrow", builtin_cxa_rethrow),
+            ("__cxa_begin_catch", builtin_cxa_begin_catch),
+            ("__cxa_end_catch", builtin_cxa_end_catch),
+            ("__cxa_get_exception_ptr", builtin_cxa_get_exception_ptr),
+            ("__cxa_uncaught_exceptions", builtin_cxa_uncaught),
+            ("__cxa_current_exception_type", builtin_cxa_current_type),
+            ("_Unwind_Resume", builtin_unwind_unsupported),
+            ("_Unwind_RaiseException", builtin_unwind_unsupported),
+            ("_Unwind_DeleteException", builtin_unwind_delete),
+            ("__gxx_personality_v0", builtin_gxx_personality),
+            ("__cxa_guard_acquire", builtin_cxa_guard_acquire),
+            ("__cxa_guard_release", builtin_cxa_guard_release),
+            ("__cxa_guard_abort", builtin_cxa_guard_abort),
+            ("_Znwm", builtin_operator_new),
+            ("_Znam", builtin_operator_new),
+            ("_ZnwmRKSt9nothrow_t", builtin_operator_new_nothrow),
+            ("_ZnamRKSt9nothrow_t", builtin_operator_new_nothrow),
+            ("_ZnwmSt11align_val_t", builtin_operator_new_aligned),
+            ("_ZnamSt11align_val_t", builtin_operator_new_aligned),
+            ("_ZdlPv", builtin_operator_delete),
+            ("_ZdaPv", builtin_operator_delete),
+            ("_ZdlPvm", builtin_operator_delete),
+            ("_ZdaPvm", builtin_operator_delete),
+            ("_ZdlPvSt11align_val_t", builtin_operator_delete_aligned),
+            ("_ZdaPvSt11align_val_t", builtin_operator_delete_aligned),
+            ("_ZdlPvmSt11align_val_t", builtin_operator_delete_aligned),
+            ("_ZdaPvmSt11align_val_t", builtin_operator_delete_aligned),
+            // Android / Linux miscellany probed at startup.
+            ("__system_property_get", builtin_system_property_get),
+            ("__system_property_find", builtin_system_property_find),
+            ("__system_property_read", builtin_system_property_read),
+            ("__android_log_vprint", builtin_android_log_vprint),
+            ("__android_log_assert", builtin_android_log_assert),
+            (
+                "android_set_abort_message",
+                builtin_android_set_abort_message,
+            ),
+            ("getauxval", builtin_getauxval),
+            ("prctl", builtin_prctl),
+            ("mallopt", builtin_mallopt),
+            ("malloc_trim", builtin_malloc_trim),
+            ("malloc_usable_size", builtin_malloc_usable_size),
+            ("sem_init", builtin_sem_init),
+            ("sem_destroy", builtin_sem_destroy),
+            ("sem_post", builtin_sem_post),
+            ("sem_wait", builtin_sem_wait),
+            ("sem_trywait", builtin_sem_trywait),
+            ("sem_timedwait", builtin_sem_trywait),
+            ("sem_getvalue", builtin_sem_getvalue),
             // libandroid: assets / configuration / looper / input.
             ("AAssetManager_fromJava", builtin_asset_manager_from_java),
             ("AAssetManager_open", builtin_asset_manager_open),
@@ -1356,6 +1526,14 @@ impl HostBridge {
             // Fresh bridge: registration cannot fail.
             let _ = self.register(name, Box::new(*handler));
         }
+        // Data symbols resolve to guest cells, not stubs (see
+        // DSO_HANDLE_ADDRESS / STACK_CHK_GUARD_ADDRESS).
+        self.state
+            .stub_by_name
+            .insert("__dso_handle".to_owned(), DSO_HANDLE_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("__stack_chk_guard".to_owned(), STACK_CHK_GUARD_ADDRESS);
     }
 
     /// Register `handler` under `name`; returns its guest stub address.
@@ -1382,10 +1560,26 @@ impl HostBridge {
         Ok(stub_address(index))
     }
 
-    /// Guest stub address for a registered name, if any.
+    /// Guest address for a registered name, if any: the stub slot for
+    /// functions, the guest cell for data symbols (`__dso_handle`,
+    /// `__stack_chk_guard`).
     #[must_use]
     pub fn stub_address(&self, name: &str) -> Option<u64> {
-        self.by_name.get(name).map(|index| stub_address(*index))
+        self.state.stub_by_name.get(name).copied()
+    }
+
+    /// Set a system property served by `__system_property_get/find`.
+    /// This is runtime configuration (API level, ABI), not a spoofed
+    /// device identity.
+    pub fn set_system_property(&mut self, name: &str, value: &str) {
+        self.state
+            .system_properties
+            .insert(name.to_owned(), value.to_owned());
+    }
+
+    #[must_use]
+    pub fn system_property(&self, name: &str) -> Option<&str> {
+        self.state.system_properties.get(name).map(String::as_str)
     }
 
     #[must_use]
@@ -1621,9 +1815,31 @@ impl HostBridge {
         memory
             .map(HOST_HEAP_BASE, self.heap.size(), Permissions::RW)
             .map_err(GuestError::Memory)?;
-        // errno cell page right after the stub page.
+        // errno cell page right after the stub page; the __dso_handle
+        // and __stack_chk_guard cells share it.
         memory
             .map(ERRNO_ADDRESS, 4096, Permissions::RW)
+            .map_err(GuestError::Memory)?;
+        memory
+            .write_int(DSO_HANDLE_ADDRESS, 8, DSO_HANDLE_ADDRESS)
+            .map_err(GuestError::Memory)?;
+        // Per-process canary: nonzero, zero low byte (Bionic style, so
+        // a string overwrite stops at the NUL). Not cryptographic.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
+        let canary =
+            (nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15) & !0xff;
+        memory
+            .write_int(
+                STACK_CHK_GUARD_ADDRESS,
+                8,
+                if canary == 0 {
+                    0x9e37_79b9_7f4a_7c00
+                } else {
+                    canary
+                },
+            )
             .map_err(GuestError::Memory)?;
         Ok(())
     }
@@ -2126,15 +2342,80 @@ fn format_guest(context: &HostContext<'_>, format: &str, args: &[u64]) -> HostRe
     Ok(out)
 }
 
-#[allow(clippy::unnecessary_wraps)] // uniform handler signature
-fn builtin_abort(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+/// Record an abort in the Android log (with the
+/// `android_set_abort_message` text when set) and stop the process.
+/// Destructors do not run on abort, per C semantics.
+fn guest_abort(context: &mut HostContext<'_>, reason: &str) -> HostReturn {
+    let message = match &context.state.abort_message {
+        Some(text) => format!("{reason}: {text}"),
+        None => reason.to_owned(),
+    };
+    context
+        .log
+        .android_log_print(LogPriority::Fatal, "ff-runtime", &message);
     context.exit(ABORT_EXIT_CODE);
-    Ok(0u64.into())
+    HostReturn::from(0u64)
 }
 
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_abort(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(guest_abort(context, "guest abort()"))
+}
+
+/// Run registered destructors in reverse order. `dso` filters to one
+/// DSO (`None` = all, the `exit` path); `quick` selects the
+/// `at_quick_exit` list instead of the normal one. Entries registered
+/// by a running destructor are picked up by the loop, as in libc.
+/// A destructor calling `exit`/`abort` stops the process via
+/// `state.process_exit`, which dispatch honours over the error.
+fn run_atexit_handlers(
+    context: &mut HostContext<'_>,
+    dso: Option<u64>,
+    status: i32,
+    quick: bool,
+) -> HostResult<()> {
+    loop {
+        let index = context.state.atexit_handlers.iter().rposition(|entry| {
+            (entry.kind == AtexitKind::Quick) == quick && dso.map_or(true, |want| entry.dso == want)
+        });
+        let Some(index) = index else { return Ok(()) };
+        let entry = context.state.atexit_handlers.remove(index);
+        let args = match entry.kind {
+            AtexitKind::Cxa | AtexitKind::Quick => [entry.arg, 0, 0, 0, 0, 0, 0, 0],
+            AtexitKind::Plain => [0; 8],
+            AtexitKind::OnExit => [i64::from(status) as u64, entry.arg, 0, 0, 0, 0, 0, 0],
+        };
+        // at_quick_exit handlers take no argument either.
+        let args = if entry.kind == AtexitKind::Quick {
+            [0; 8]
+        } else {
+            args
+        };
+        context.call_guest(entry.func, args)?;
+    }
+}
+
+/// `exit(status)`: run `__cxa_atexit`/`atexit`/`on_exit` destructors
+/// in reverse registration order, then stop with `status`.
 fn builtin_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let status = context.arg(0) as i32;
+    run_atexit_handlers(context, None, status, false)?;
+    context.exit(status);
+    Ok(0u64.into())
+}
+
+/// `_exit`/`_Exit`: stop immediately, no destructors.
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_exit_immediate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     context.exit(context.arg(0) as i32);
+    Ok(0u64.into())
+}
+
+/// `quick_exit(status)`: run only `at_quick_exit` handlers.
+fn builtin_quick_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let status = context.arg(0) as i32;
+    run_atexit_handlers(context, None, status, true)?;
+    context.exit(status);
     Ok(0u64.into())
 }
 
@@ -2230,6 +2511,659 @@ fn builtin_tls_get_addr(context: &mut HostContext<'_>) -> HostResult<HostReturn>
         )));
     }
     Ok(block.wrapping_add(offset as u64).into())
+}
+
+// ---------------------------------------------------------------------------
+// C++ ABI, system properties and startup miscellany. See module docs
+// for the exception model: allocation/catch bookkeeping is real,
+// unwinding is an explicit error, never a faked catch.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn register_atexit(
+    context: &mut HostContext<'_>,
+    func: u64,
+    arg: u64,
+    dso: u64,
+    kind: AtexitKind,
+) -> HostResult<HostReturn> {
+    if func == 0 {
+        return Ok(HostReturn::from(-1i64));
+    }
+    context.state.atexit_handlers.push(AtexitEntry {
+        func,
+        arg,
+        dso,
+        kind,
+    });
+    Ok(0i64.into())
+}
+
+fn builtin_cxa_atexit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    register_atexit(
+        context,
+        context.arg(0),
+        context.arg(1),
+        context.arg(2),
+        AtexitKind::Cxa,
+    )
+}
+
+fn builtin_atexit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    register_atexit(context, context.arg(0), 0, 0, AtexitKind::Plain)
+}
+
+fn builtin_on_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    register_atexit(
+        context,
+        context.arg(0),
+        context.arg(1),
+        0,
+        AtexitKind::OnExit,
+    )
+}
+
+fn builtin_at_quick_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    register_atexit(context, context.arg(0), 0, 0, AtexitKind::Quick)
+}
+
+/// `__cxa_finalize(dso)`: run destructors registered for `dso` in
+/// reverse order; a null `dso` runs all of them.
+fn builtin_cxa_finalize(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dso = context.arg(0);
+    run_atexit_handlers(context, if dso == 0 { None } else { Some(dso) }, 0, false)?;
+    Ok(0u64.into())
+}
+
+/// `__cxa_thread_atexit_impl(func, obj, dso)`: thread-local destructor,
+/// run when the guest thread exits (`pthread_exit` / job completion
+/// drain in `run_job`).
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_thread_atexit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return Ok(HostReturn::from(-1i64));
+    }
+    context.state.thread_atexit_handlers.push(AtexitEntry {
+        func: context.arg(0),
+        arg: context.arg(1),
+        dso: context.arg(2),
+        kind: AtexitKind::Cxa,
+    });
+    Ok(0i64.into())
+}
+
+/// Run and clear thread-local destructors, reverse order.
+fn run_thread_atexit_handlers(context: &mut HostContext<'_>) -> HostResult<()> {
+    while let Some(entry) = context.state.thread_atexit_handlers.pop() {
+        context.call_guest(entry.func, [entry.arg, 0, 0, 0, 0, 0, 0, 0])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_stack_chk_fail(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(guest_abort(
+        context,
+        "__stack_chk_fail: stack canary corrupted, refusing to return into corrupted code",
+    ))
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_pure_virtual(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(guest_abort(
+        context,
+        "__cxa_pure_virtual: pure virtual function called",
+    ))
+}
+
+// --- operator new/delete on the guest heap -------------------------------
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn operator_new(context: &mut HostContext<'_>, size: u64, nothrow: bool) -> HostResult<HostReturn> {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    match context.heap.alloc(size.max(1)) {
+        Some(address) => Ok(address.into()),
+        None if nothrow => Ok(0u64.into()),
+        // Throwing std::bad_alloc needs the unwinder we do not have;
+        // aborting with a recorded message is the honest failure.
+        None => Ok(guest_abort(
+            context,
+            "operator new: guest heap exhausted (std::bad_alloc cannot be thrown without an unwinder)",
+        )),
+    }
+}
+
+fn builtin_operator_new(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    operator_new(context, context.arg(0), false)
+}
+
+fn builtin_operator_new_nothrow(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    operator_new(context, context.arg(0), true)
+}
+
+/// Aligned `operator new(size, align_val_t)`: the heap is 16-byte
+/// aligned; larger alignments over-allocate and stash the heap base
+/// in the word before the returned pointer for the aligned delete.
+fn builtin_operator_new_aligned(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let size = usize::try_from(context.arg(0)).unwrap_or(usize::MAX);
+    let align = usize::try_from(context.arg(1)).unwrap_or(16).max(16);
+    if !align.is_power_of_two() {
+        return Err(HostError::new(format!(
+            "operator new: alignment {align} is not a power of two"
+        )));
+    }
+    if align <= 16 {
+        return operator_new(context, context.arg(0), false);
+    }
+    let Some(total) = size.checked_add(align).and_then(|t| t.checked_add(16)) else {
+        return Ok(guest_abort(context, "operator new: size overflow"));
+    };
+    let Some(base) = context.heap.alloc(total) else {
+        return Ok(guest_abort(context, "operator new: guest heap exhausted"));
+    };
+    let aligned = (base + 16 + align as u64 - 1) & !(align as u64 - 1);
+    context.memory.write_int(aligned - 8, 8, base)?;
+    Ok(aligned.into())
+}
+
+fn operator_delete(context: &mut HostContext<'_>, pointer: u64) -> HostResult<HostReturn> {
+    if pointer != 0 && !context.heap.free(pointer) {
+        return Err(HostError::new(format!(
+            "operator delete of pointer {pointer:#x} not owned by the guest heap (double-delete?)"
+        )));
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_operator_delete(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    operator_delete(context, context.arg(0))
+}
+
+fn builtin_operator_delete_aligned(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let pointer = context.arg(0);
+    let align = usize::try_from(context.arg(1)).unwrap_or(16);
+    // Sized aligned delete passes (ptr, size, align).
+    let align = if align > 4096 {
+        usize::try_from(context.arg(2)).unwrap_or(16)
+    } else {
+        align
+    };
+    if pointer == 0 || align <= 16 {
+        return operator_delete(context, pointer);
+    }
+    let base = context.memory.read_int(pointer - 8, 8)?;
+    operator_delete(context, base)
+}
+
+// --- local-static guards (single-threaded, so exact) ---------------------
+
+fn guard_byte(context: &HostContext<'_>, guard: u64) -> HostResult<u8> {
+    Ok(context.memory.read_int(guard, 1)? as u8)
+}
+
+fn set_guard_byte(context: &mut HostContext<'_>, guard: u64, value: u8) -> HostResult<()> {
+    context.memory.write_int(guard, 1, u64::from(value))?;
+    Ok(())
+}
+
+/// Itanium guard layout: byte 0 = initialized, byte 1 = in progress.
+/// Returns 1 when the caller must initialize, 0 when already done.
+/// Recursive initialization on the only thread is an explicit error
+/// instead of the deadlock a real runtime would hit.
+fn builtin_cxa_guard_acquire(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let guard = context.arg(0);
+    if guard == 0 {
+        return Err(HostError::new("__cxa_guard_acquire on null guard"));
+    }
+    if guard_byte(context, guard)? != 0 {
+        return Ok(0i64.into());
+    }
+    if context.memory.read_int(guard + 1, 1)? != 0 {
+        return Err(HostError::new(
+            "__cxa_guard_acquire: recursive initialization of a local static",
+        ));
+    }
+    context.memory.write_int(guard + 1, 1, 1)?;
+    Ok(1i64.into())
+}
+
+fn builtin_cxa_guard_release(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let guard = context.arg(0);
+    context.memory.write_int(guard + 1, 1, 0)?;
+    set_guard_byte(context, guard, 1)?;
+    Ok(0u64.into())
+}
+
+fn builtin_cxa_guard_abort(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let guard = context.arg(0);
+    context.memory.write_int(guard + 1, 1, 0)?;
+    set_guard_byte(context, guard, 0)?;
+    Ok(0u64.into())
+}
+
+// --- exceptions: allocation/catch model, no unwinder ---------------------
+
+const EXCEPTION_HEADER: u64 = 16;
+
+fn builtin_cxa_allocate_exception(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let size = usize::try_from(context.arg(0)).unwrap_or(usize::MAX);
+    let Some(base) = context
+        .heap
+        .alloc(size.saturating_add(EXCEPTION_HEADER as usize))
+    else {
+        return Ok(guest_abort(
+            context,
+            "__cxa_allocate_exception: guest heap exhausted",
+        ));
+    };
+    context.memory.write_int(base, 8, size as u64)?;
+    Ok((base + EXCEPTION_HEADER).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_free_exception(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let object = context.arg(0);
+    if object != 0 {
+        context.heap.free(object - EXCEPTION_HEADER);
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_cxa_throw(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (object, type_info, destructor) = (context.arg(0), context.arg(1), context.arg(2));
+    context.state.current_exception = Some(ExceptionState {
+        object,
+        type_info,
+        destructor,
+    });
+    context.state.uncaught_exceptions += 1;
+    context.log.android_log_print(
+        LogPriority::Fatal,
+        "ff-runtime",
+        &format!(
+            "__cxa_throw(object={object:#x}, type={type_info:#x}): no C++ unwinder in this runtime yet"
+        ),
+    );
+    Err(HostError::new(
+        "__cxa_throw: C++ exception unwinding is not implemented; refusing to fake a catch",
+    ))
+}
+
+fn builtin_cxa_rethrow(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.state.current_exception.is_none() {
+        return Ok(guest_abort(
+            context,
+            "__cxa_rethrow with no active exception (std::terminate)",
+        ));
+    }
+    Err(HostError::new(
+        "__cxa_rethrow: C++ exception unwinding is not implemented; refusing to fake a catch",
+    ))
+}
+
+fn builtin_cxa_begin_catch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.current_exception {
+        Some(exception) => Ok(exception.object.into()),
+        None => Err(HostError::new("__cxa_begin_catch with no active exception")),
+    }
+}
+
+fn builtin_cxa_end_catch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if let Some(exception) = context.state.current_exception.take() {
+        if exception.destructor != 0 {
+            context.call_guest(
+                exception.destructor,
+                [exception.object, 0, 0, 0, 0, 0, 0, 0],
+            )?;
+        }
+        if exception.object != 0 {
+            context.heap.free(exception.object - EXCEPTION_HEADER);
+        }
+        context.state.uncaught_exceptions = context.state.uncaught_exceptions.saturating_sub(1);
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_get_exception_ptr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context
+        .state
+        .current_exception
+        .map_or(0, |exception| exception.object)
+        .into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_uncaught(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context.state.uncaught_exceptions.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_cxa_current_type(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context
+        .state
+        .current_exception
+        .map_or(0, |exception| exception.type_info)
+        .into())
+}
+
+fn builtin_unwind_unsupported(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = context;
+    Err(HostError::new(
+        "_Unwind_*: stack unwinding is not implemented in this runtime; refusing to fake it",
+    ))
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_unwind_delete(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into())
+}
+
+/// Personality routine stub: `_URC_CONTINUE_UNWIND` (8). It is only
+/// reachable if guest code calls it directly; real unwinding goes
+/// through `__cxa_throw`, which errors explicitly.
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_gxx_personality(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(8i64.into())
+}
+
+// --- system properties ----------------------------------------------------
+
+const PROP_VALUE_MAX: usize = 92;
+
+fn write_property_value(
+    context: &mut HostContext<'_>,
+    buffer: u64,
+    value: &str,
+) -> HostResult<usize> {
+    if buffer == 0 {
+        return Ok(0);
+    }
+    let bytes = value.as_bytes();
+    let len = bytes.len().min(PROP_VALUE_MAX - 1);
+    context.write_bytes(buffer, &bytes[..len])?;
+    context.write_bytes(buffer + len as u64, &[0])?;
+    Ok(len)
+}
+
+fn builtin_system_property_get(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = context.read_cstring_lossy(context.arg(0))?;
+    let value = context
+        .state
+        .system_properties
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
+    let len = write_property_value(context, context.arg(1), &value)?;
+    Ok(len.into())
+}
+
+/// Returns an opaque `prop_info*` (a guest heap cell whose identity we
+/// remember), or null when the property is not set.
+fn builtin_system_property_find(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = context.read_cstring_lossy(context.arg(0))?;
+    if !context.state.system_properties.contains_key(&name) {
+        return Ok(0u64.into());
+    }
+    if let Some(handle) = context.state.property_handle_by_name.get(&name) {
+        return Ok((*handle).into());
+    }
+    let Some(handle) = context.heap.alloc(128) else {
+        return Ok(0u64.into());
+    };
+    // prop_info-ish layout: serial at 0, value at 4, name after value.
+    let value = context.state.system_properties[&name].clone();
+    write_property_value(context, handle + 4, &value)?;
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.truncate(31);
+    name_bytes.push(0);
+    context.write_bytes(handle + 96, &name_bytes)?;
+    context.state.property_handles.insert(handle, name.clone());
+    context.state.property_handle_by_name.insert(name, handle);
+    Ok(handle.into())
+}
+
+fn builtin_system_property_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let handle = context.arg(0);
+    let Some(name) = context.state.property_handles.get(&handle).cloned() else {
+        return Ok(0i64.into());
+    };
+    if context.arg(1) != 0 {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        context.write_bytes(context.arg(1), &name_bytes)?;
+    }
+    let value = context
+        .state
+        .system_properties
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
+    let len = write_property_value(context, context.arg(2), &value)?;
+    Ok(len.into())
+}
+
+// --- log / abort message / auxv / prctl / malloc tuning / semaphores ------
+
+/// `__android_log_vprint(prio, tag, fmt, va_list)`: AAPCS64 `va_list`
+/// is `{ void *stack; void *gr_top; void *vr_top; int gr_offs;
+/// int vr_offs; }`; integer arguments live at `gr_top + gr_offs`
+/// (negative offset) and then on the stack.
+fn builtin_android_log_vprint(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let priority = LogPriority::from_i32(context.arg(0) as i32).unwrap_or(LogPriority::Info);
+    let tag = context.read_cstring_lossy(context.arg(1))?;
+    let format = context.read_cstring_lossy(context.arg(2))?;
+    let va = context.arg(3);
+    let mut args = Vec::new();
+    if va != 0 {
+        let stack = context.memory.read_int(va, 8)?;
+        let gr_top = context.memory.read_int(va + 8, 8)?;
+        let gr_offs = context.memory.read_int(va + 24, 4)? as u32 as i32;
+        let mut offset = i64::from(gr_offs);
+        while offset < 0 && args.len() < 8 {
+            let at = (gr_top as i64 + offset) as u64;
+            args.push(context.memory.read_int(at, 8).unwrap_or(0));
+            offset += 8;
+        }
+        let mut slot = 0u64;
+        while args.len() < 16 && stack != 0 {
+            args.push(context.memory.read_int(stack + slot * 8, 8).unwrap_or(0));
+            slot += 1;
+        }
+    }
+    let message = format_guest(context, &format, &args)?;
+    Ok(context
+        .log
+        .android_log_print(priority, &tag, &message)
+        .into())
+}
+
+fn builtin_android_log_assert(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let condition = if context.arg(0) == 0 {
+        String::new()
+    } else {
+        context.read_cstring_lossy(context.arg(0))?
+    };
+    let tag = if context.arg(1) == 0 {
+        "assert".to_owned()
+    } else {
+        context.read_cstring_lossy(context.arg(1))?
+    };
+    let format = if context.arg(2) == 0 {
+        String::new()
+    } else {
+        context.read_cstring_lossy(context.arg(2))?
+    };
+    let args: Vec<u64> = (3..8).map(|index| context.arg(index)).collect();
+    let message = format_guest(context, &format, &args)?;
+    context.log.android_log_print(
+        LogPriority::Fatal,
+        &tag,
+        &format!("assertion failed ({condition}): {message}"),
+    );
+    Ok(guest_abort(context, "__android_log_assert"))
+}
+
+fn builtin_android_set_abort_message(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let message = if context.arg(0) == 0 {
+        None
+    } else {
+        Some(context.read_cstring_lossy(context.arg(0))?)
+    };
+    if let Some(text) = &message {
+        context
+            .log
+            .android_log_print(LogPriority::Fatal, "ff-runtime", text);
+    }
+    context.state.abort_message = message;
+    Ok(0u64.into())
+}
+
+/// `getauxval`: only values this runtime can state honestly.
+/// `AT_PAGESZ` is the guest page size we map with; `AT_HWCAP` reports
+/// the baseline AArch64 features the interpreter implements (FP,
+/// ASIMD, CRC32, atomics, half-precision) — no PAC/SVE/crypto claims.
+fn builtin_getauxval(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const AT_PAGESZ: u64 = 6;
+    const AT_HWCAP: u64 = 16;
+    const AT_HWCAP2: u64 = 26;
+    const AT_CLKTCK: u64 = 17;
+    // HWCAP_FP | HWCAP_ASIMD | HWCAP_CRC32 | HWCAP_ATOMICS |
+    // HWCAP_FPHP | HWCAP_ASIMDHP
+    const HWCAP: u64 = (1 << 0) | (1 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
+    match context.arg(0) {
+        AT_PAGESZ => Ok(4096u64.into()),
+        AT_HWCAP => Ok(HWCAP.into()),
+        AT_HWCAP2 => Ok(0u64.into()),
+        AT_CLKTCK => Ok(100u64.into()),
+        _ => context.fail(ENOENT),
+    }
+}
+
+/// `prctl`: `PR_SET_NAME` is recorded, `PR_GET_NAME` reads it back;
+/// everything else is `EINVAL`, not a faked success.
+fn builtin_prctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    match context.arg(0) {
+        PR_SET_NAME => {
+            context.state.prctl_name = Some(context.read_cstring_lossy(context.arg(1))?);
+            Ok(0i64.into())
+        }
+        PR_GET_NAME => {
+            let name = context
+                .state
+                .prctl_name
+                .clone()
+                .unwrap_or_else(|| "ff-runtime".to_owned());
+            let mut bytes = name.into_bytes();
+            bytes.truncate(15);
+            bytes.push(0);
+            context.write_bytes(context.arg(1), &bytes)?;
+            Ok(0i64.into())
+        }
+        _ => context.fail(EINVAL),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_mallopt(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Accepted and ignored: the free-list heap has no tunables to set.
+    // Returns 1 (success) like Bionic for known parameters.
+    Ok(1i64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_malloc_trim(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Nothing to return to the OS: the heap region is fixed. 0 = no
+    // memory released, which is the truth.
+    Ok(0i64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_malloc_usable_size(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context
+        .heap
+        .allocation_size(context.arg(0))
+        .unwrap_or(0)
+        .into())
+}
+
+// Semaphores keyed by guest address. The cooperative model cannot
+// block: `sem_wait` on a zero semaphore drains queued jobs (the only
+// possible posters) and retries once, then fails with EAGAIN instead
+// of deadlocking the process.
+fn builtin_sem_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EINVAL);
+    }
+    let value = context.arg(2) as u32 as i32;
+    if value < 0 {
+        return context.fail(EINVAL);
+    }
+    context.state.semaphores.insert(context.arg(0), value);
+    Ok(0i64.into())
+}
+
+fn builtin_sem_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.state.semaphores.remove(&context.arg(0)).is_some() {
+        Ok(0i64.into())
+    } else {
+        context.fail(EINVAL)
+    }
+}
+
+fn builtin_sem_post(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.semaphores.get_mut(&context.arg(0)) {
+        Some(value) => {
+            *value = value.saturating_add(1);
+            Ok(0i64.into())
+        }
+        None => context.fail(EINVAL),
+    }
+}
+
+fn sem_try_acquire(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.semaphores.get_mut(&context.arg(0)) {
+        Some(value) if *value > 0 => {
+            *value -= 1;
+            Ok(0i64.into())
+        }
+        Some(_) => context.fail(EAGAIN),
+        None => context.fail(EINVAL),
+    }
+}
+
+fn builtin_sem_trywait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    sem_try_acquire(context)
+}
+
+fn builtin_sem_wait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if matches!(
+        context.state.semaphores.get(&context.arg(0)),
+        Some(value) if *value > 0
+    ) {
+        return sem_try_acquire(context);
+    }
+    if !context.state.semaphores.contains_key(&context.arg(0)) {
+        return context.fail(EINVAL);
+    }
+    drain_queue(context)?;
+    sem_try_acquire(context)
+}
+
+fn builtin_sem_getvalue(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.semaphores.get(&context.arg(0)) {
+        Some(value) => {
+            if context.arg(1) != 0 {
+                context
+                    .memory
+                    .write_int(context.arg(1), 4, u64::from(*value as u32))?;
+            }
+            Ok(0i64.into())
+        }
+        None => context.fail(EINVAL),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3080,6 +4014,7 @@ fn builtin_pthread_detach(context: &mut HostContext<'_>) -> HostResult<HostRetur
 #[allow(clippy::unnecessary_wraps)]
 fn builtin_pthread_exit(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let retval = context.arg(0);
+    run_thread_atexit_handlers(context)?;
     context.state.thread_exit = Some(retval);
     context.cpu.pc = HALT_ADDRESS;
     context.cpu.halted = true;
@@ -3267,16 +4202,70 @@ fn builtin_pthread_once(context: &mut HostContext<'_>) -> HostResult<HostReturn>
     }
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn builtin_pthread_attr_noop(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    // Attributes are accepted and ignored: cooperative jobs have a
-    // fixed stack and detach state is tracked per job, not per attr.
+// pthread_attr values are stored host-side keyed by the guest attr
+// address (detachstate, stacksize, guardsize, scope) and read back by
+// the getters. Cooperative jobs still run with a fixed stack; the
+// values are configuration, honoured where the model allows.
+fn pthread_attr_slot<'a>(context: &'a mut HostContext<'_>) -> &'a mut [u64; 4] {
+    let address = context.arg(0);
+    context
+        .state
+        .pthread_attrs
+        .entry(address)
+        .or_insert([0, 8 * 1024 * 1024, 4096, 0])
+}
+
+fn builtin_pthread_attr_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return pthread_return(EINVAL);
+    }
+    context
+        .state
+        .pthread_attrs
+        .insert(context.arg(0), [0, 8 * 1024 * 1024, 4096, 0]);
     pthread_return(0)
 }
 
-fn builtin_pthread_attr_getdetachstate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_pthread_attr_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.pthread_attrs.remove(&context.arg(0));
+    pthread_return(0)
+}
+
+macro_rules! pthread_attr_accessors {
+    ($set:ident, $get:ident, $slot:expr, $size:expr) => {
+        fn $set(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            if context.arg(0) == 0 {
+                return pthread_return(EINVAL);
+            }
+            pthread_attr_slot(context)[$slot] = context.arg(1);
+            pthread_return(0)
+        }
+        fn $get(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            if context.arg(0) == 0 || context.arg(1) == 0 {
+                return pthread_return(EINVAL);
+            }
+            let value = pthread_attr_slot(context)[$slot];
+            context.memory.write_int(context.arg(1), $size, value)?;
+            pthread_return(0)
+        }
+    };
+}
+pthread_attr_accessors!(builtin_pthread_attr_set0, builtin_pthread_attr_get0, 0, 4);
+pthread_attr_accessors!(builtin_pthread_attr_set1, builtin_pthread_attr_get1, 1, 8);
+pthread_attr_accessors!(builtin_pthread_attr_set2, builtin_pthread_attr_get2, 2, 8);
+pthread_attr_accessors!(builtin_pthread_attr_set3, builtin_pthread_attr_get3, 3, 4);
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_attr_noop(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Scheduling attributes are accepted and ignored: there is one
+    // cooperative scheduler and no priorities to apply.
+    pthread_return(0)
+}
+
+fn builtin_pthread_attr_getstackaddr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     if context.arg(1) != 0 {
-        context.memory.write_int(context.arg(1), 4, 0)?; // JOINABLE
+        // No caller-supplied stack in the cooperative model.
+        context.memory.write_int(context.arg(1), 8, 0)?;
     }
     pthread_return(0)
 }
@@ -6551,6 +7540,9 @@ mod tests {
     const WORKER_EXIT77: u64 = 0x440;
     // once_init: *(u32*)(base+0x13b0) += 1; ret
     const ONCE_INIT: u64 = 0x480;
+    // record_arg: buffer[*(u32*)(base+0x13b0)++] = (u8)x0, buffer at
+    // base+0x13b8; ret. Destructor-order probe.
+    const RECORD_ARG: u64 = 0x4c0;
 
     fn put_u16(buf: &mut [u8], at: usize, value: u16) {
         buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -6677,6 +7669,20 @@ mod tests {
                 0xB940_0001, // ldr w1, [x0]
                 0x1100_0421, // add w1, w1, #1
                 0xB900_0001, // str w1, [x0]
+                0xD65F_03C0, // ret
+            ],
+        );
+        code(
+            &mut buf,
+            RECORD_ARG,
+            &[
+                0xB000_0001, // adrp x1, 0x1000
+                0x910E_C021, // add x1, x1, #0x3b0 (counter)
+                0xB940_0022, // ldr w2, [x1]
+                0x9100_2023, // add x3, x1, #8 (buffer)
+                0x3822_6860, // strb w0, [x3, x2]
+                0x1100_0442, // add w2, w2, #1
+                0xB900_0022, // str w2, [x1]
                 0xD65F_03C0, // ret
             ],
         );
@@ -8246,5 +9252,250 @@ mod tests {
             stub_call(&mut process, "inflateEnd", [stream, 0, 0, 0, 0, 0, 0, 0]),
             0
         );
+    }
+    #[test]
+    fn cxa_atexit_destructors_run_in_reverse_order_on_exit() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let dso = process
+            .bridge()
+            .unwrap()
+            .stub_address("__dso_handle")
+            .expect("__dso_handle resolves");
+        assert_eq!(dso, DSO_HANDLE_ADDRESS);
+        for arg in [1u64, 2, 3] {
+            assert_eq!(
+                stub_call(
+                    &mut process,
+                    "__cxa_atexit",
+                    [base + RECORD_ARG, arg, dso, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+        assert_eq!(process.bridge().unwrap().state().pending_atexit(), 3);
+        let exit = process.bridge().unwrap().stub_address("exit").unwrap();
+        assert_eq!(
+            process.call(exit, [5, 0, 0, 0, 0, 0, 0, 0], 100_000),
+            CallOutcome::Exited(5)
+        );
+        // Reverse registration order: 3, 2, 1.
+        assert_eq!(read_guest(&process, base + 0x13b8, 3), vec![3, 2, 1]);
+        assert_eq!(process.bridge().unwrap().state().pending_atexit(), 0);
+    }
+
+    #[test]
+    fn cxa_finalize_runs_only_that_dso_and_exit_immediate_skips() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let dso_a = DSO_HANDLE_ADDRESS;
+        let dso_b = DSO_HANDLE_ADDRESS + 0x100;
+        for (arg, dso) in [(1u64, dso_a), (2, dso_b), (3, dso_a)] {
+            stub_call(
+                &mut process,
+                "__cxa_atexit",
+                [base + RECORD_ARG, arg, dso, 0, 0, 0, 0, 0],
+            );
+        }
+        stub_call(&mut process, "__cxa_finalize", [dso_a, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(read_guest(&process, base + 0x13b8, 2), vec![3, 1]);
+        assert_eq!(process.bridge().unwrap().state().pending_atexit(), 1);
+        // _exit does not run the remaining destructor.
+        let exit = process.bridge().unwrap().stub_address("_exit").unwrap();
+        assert_eq!(
+            process.call(exit, [9, 0, 0, 0, 0, 0, 0, 0], 100_000),
+            CallOutcome::Exited(9)
+        );
+        assert_eq!(process.bridge().unwrap().state().pending_atexit(), 1);
+    }
+
+    #[test]
+    fn stack_chk_fail_aborts_with_recorded_message() {
+        let mut process = load_minimal();
+        let guard = process
+            .bridge()
+            .unwrap()
+            .stub_address("__stack_chk_guard")
+            .expect("__stack_chk_guard resolves");
+        assert_eq!(guard, STACK_CHK_GUARD_ADDRESS);
+        let canary = process.read_u64(guard).unwrap();
+        assert_ne!(canary, 0);
+        assert_eq!(canary & 0xff, 0);
+        let fail = process
+            .bridge()
+            .unwrap()
+            .stub_address("__stack_chk_fail")
+            .unwrap();
+        assert_eq!(
+            process.call(fail, [0; 8], 100_000),
+            CallOutcome::Exited(ABORT_EXIT_CODE)
+        );
+        let entries = process.bridge().unwrap().log().entries();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.render().contains("__stack_chk_fail")));
+    }
+
+    #[test]
+    fn operator_new_delete_and_aligned_variants() {
+        let mut process = load_minimal();
+        let ptr = stub_call(&mut process, "_Znwm", [64, 0, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(ptr, 0);
+        assert_eq!(ptr % 16, 0);
+        write_guest(&mut process, ptr, b"object");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "malloc_usable_size",
+                [ptr, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            64
+        );
+        stub_call(&mut process, "_ZdlPv", [ptr, 0, 0, 0, 0, 0, 0, 0]);
+        // Aligned new honours the alignment; aligned delete frees it.
+        let aligned = stub_call(
+            &mut process,
+            "_ZnwmSt11align_val_t",
+            [32, 256, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(aligned % 256, 0);
+        stub_call(
+            &mut process,
+            "_ZdlPvSt11align_val_t",
+            [aligned, 256, 0, 0, 0, 0, 0, 0],
+        );
+        // nothrow new on an impossible size returns null, not abort.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "_ZnwmRKSt9nothrow_t",
+                [u64::MAX, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn cxa_guard_static_initialization() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let guard = base + 0x1200;
+        write_guest(&mut process, guard, &[0u8; 8]);
+        // First acquire: caller must initialize.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__cxa_guard_acquire",
+                [guard, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        stub_call(
+            &mut process,
+            "__cxa_guard_release",
+            [guard, 0, 0, 0, 0, 0, 0, 0],
+        );
+        // Second acquire: already initialized.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__cxa_guard_acquire",
+                [guard, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // Abort resets an in-progress guard so init can retry.
+        write_guest(&mut process, guard, &[0u8; 8]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__cxa_guard_acquire",
+                [guard, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        stub_call(
+            &mut process,
+            "__cxa_guard_abort",
+            [guard, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__cxa_guard_acquire",
+                [guard, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn system_properties_semaphores_and_auxval() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        write_guest(&mut process, scratch, b"ro.build.version.sdk\0");
+        let len = stub_call(
+            &mut process,
+            "__system_property_get",
+            [scratch, scratch + 64, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(len, 2);
+        assert_eq!(read_guest(&process, scratch + 64, 3), b"34\0");
+        let handle = stub_call(
+            &mut process,
+            "__system_property_find",
+            [scratch, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(handle, 0);
+        write_guest(&mut process, scratch, b"ro.nope.missing\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__system_property_find",
+                [scratch, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // getauxval(AT_PAGESZ) and an unknown type failing honestly.
+        assert_eq!(
+            stub_call(&mut process, "getauxval", [6, 0, 0, 0, 0, 0, 0, 0]),
+            4096
+        );
+        assert_eq!(
+            stub_call(&mut process, "getauxval", [999, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // Semaphore round-trip; trywait on zero is EAGAIN.
+        let sem = scratch + 256;
+        assert_eq!(
+            stub_call(&mut process, "sem_init", [sem, 0, 1, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "sem_wait", [sem, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "sem_trywait", [sem, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            EAGAIN
+        );
+        assert_eq!(
+            stub_call(&mut process, "sem_post", [sem, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "sem_getvalue",
+                [sem, scratch + 512, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.read_u64(scratch + 512).unwrap() as u32, 1);
     }
 }
