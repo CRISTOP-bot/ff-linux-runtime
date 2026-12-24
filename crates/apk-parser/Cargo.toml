@@ -1,0 +1,13 @@
+[package]
+name = "ff-apk-parser"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Safe, read-only APK/ZIP, binary AndroidManifest and DEX header inspection"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints]
+workspace = true

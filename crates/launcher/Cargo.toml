@@ -1,0 +1,21 @@
+[package]
+name = "ff-launcher"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line launcher and inspection front-end"
+
+[[bin]]
+name = "ff-runtime"
+path = "src/main.rs"
+
+[dependencies]
+ff-apk-parser = { path = "../apk-parser" }
+ff-diagnostics = { path = "../diagnostics" }
+ff-elf-loader = { path = "../elf-loader" }
+ff-input = { path = "../input" }
+ff-runtime-core = { path = "../runtime" }
+
+[lints]
+workspace = true

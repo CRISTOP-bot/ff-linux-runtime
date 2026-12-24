@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apk-parser",
+    "crates/elf-loader",
+    "crates/diagnostics",
+    "crates/input",
+    "crates/runtime",
+    "crates/launcher",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that are noise for this codebase (binary-format parsers and
+# report rendering); everything else from pedantic stays on.
+format_push_string = "allow"
+missing_errors_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
