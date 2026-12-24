@@ -517,9 +517,9 @@ impl ApkSet {
         }
         let reference_index = report.base_index.unwrap_or(0);
         if let Some(manifest) = &reports[reference_index].manifest {
-            report.package = manifest.package.clone();
-            report.version_code = manifest.version_code.clone();
-            report.version_name = manifest.version_name.clone();
+            report.package.clone_from(&manifest.package);
+            report.version_code.clone_from(&manifest.version_code);
+            report.version_name.clone_from(&manifest.version_name);
             report.base_manifest = Some(manifest.clone());
         }
 
@@ -1081,7 +1081,7 @@ mod tests {
     /// `<manifest>` element carrying the given string attributes.
     fn binary_manifest(attrs: &[(&str, &str)]) -> Vec<u8> {
         let mut strings: Vec<String> = vec!["manifest".to_owned()];
-        let mut index_of = |value: &str, strings: &mut Vec<String>| -> u32 {
+        let index_of = |value: &str, strings: &mut Vec<String>| -> u32 {
             if let Some(pos) = strings.iter().position(|s| s == value) {
                 pos as u32
             } else {

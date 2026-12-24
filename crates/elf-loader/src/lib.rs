@@ -643,7 +643,7 @@ fn parse_dynamic(
             2 => info.jmprel_size = value,
             20 => info.pltrel_type = Some(value),
             0x6fff_fff9 => info.relacount = Some(value),
-            0x6fff_ffa => info.relcount = Some(value),
+            0x06ff_fffa => info.relcount = Some(value),
             4 => info.hash_address = Some(value),
             0x6fff_ef65 => info.gnu_hash_address = Some(value),
             25 => info.init_array_address = Some(value),
@@ -799,8 +799,9 @@ fn parse_relocations(
     info: &DynamicInfo,
     symbols: &[DynamicSymbol],
 ) -> Vec<Relocation> {
+    type RelocTable = (Option<u64>, u64, Option<u64>, RelocationSource, bool);
     let _ = bytes;
-    let mut tables: Vec<(Option<u64>, u64, Option<u64>, RelocationSource, bool)> = vec![
+    let mut tables: Vec<RelocTable> = vec![
         (
             info.rel_address,
             info.rel_size,
