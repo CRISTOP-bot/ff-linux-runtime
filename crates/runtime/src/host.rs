@@ -1875,6 +1875,15 @@ impl HostBridge {
             .collect()
     }
 
+    /// Every resolvable symbol name: host functions plus data symbols
+    /// (`__sF`, `__dso_handle`, `__stack_chk_guard`, stdio pointers).
+    /// The loader must use this, not `function_names`, or data-symbol
+    /// imports stay unresolved.
+    #[must_use]
+    pub fn symbol_names(&self) -> Vec<&str> {
+        self.state.stub_by_name.keys().map(String::as_str).collect()
+    }
+
     #[must_use]
     pub fn heap(&self) -> &GuestHeap {
         &self.heap

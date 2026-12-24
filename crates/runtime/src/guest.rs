@@ -1608,7 +1608,7 @@ fn load_impl(
     // Host symbol table snapshot for relocation resolution.
     let host_symbols: std::collections::HashMap<String, u64> = match &process.bridge {
         Some(bridge) => bridge
-            .function_names()
+            .symbol_names()
             .into_iter()
             .filter_map(|name| {
                 bridge
