@@ -742,6 +742,7 @@ impl HostBridge {
     /// `strlen/strcmp/strcpy/strncpy/strdup`,
     /// `__android_log_print/__android_log_write`, `abort/exit/_exit`,
     /// `clock_gettime`, `getpid/gettid`, `sched_yield`, `pthread_self`,
+    /// `__tls_get_addr` (general-dynamic TLS via the guest DTV),
     /// file I/O (`open/openat/close/read/write/lseek/pread/pwrite/
     /// access/unlink/mkdir/rmdir/rename/stat/fstat/lstat/ftruncate/
     /// fsync/dup/dup2`, plus `64` aliases) sandboxed under the guest
@@ -789,6 +790,7 @@ impl HostBridge {
             ("gettid", builtin_gettid),
             ("sched_yield", builtin_sched_yield),
             ("pthread_self", builtin_pthread_self),
+            ("__tls_get_addr", builtin_tls_get_addr),
             ("__errno", builtin_errno),
             ("open", builtin_open),
             ("open64", builtin_open),
@@ -1349,6 +1351,46 @@ fn builtin_sched_yield(_context: &mut HostContext<'_>) -> HostResult<HostReturn>
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
 fn builtin_pthread_self(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(MAIN_THREAD_ID.into())
+}
+
+/// `__tls_get_addr({module, offset})`: the general-dynamic TLS model.
+/// The argument points at a two-word descriptor the loader filled with
+/// `R_AARCH64_TLS_DTPMOD64` / `R_AARCH64_TLS_DTPREL64`. The DTV pointer
+/// lives in the first TCB word at `TPIDR_EL0`; `DTV[0]` is the module
+/// count and `DTV[module]` the base of that module's TLS block for the
+/// current (only) thread. Layout is set up by the guest loader; an
+/// out-of-range module or unallocated block is an explicit host error,
+/// never a fabricated address.
+fn builtin_tls_get_addr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let descriptor = context.arg(0);
+    if descriptor == 0 {
+        return Err(HostError::new("__tls_get_addr called with null descriptor"));
+    }
+    let module = context.memory.read_int(descriptor, 8)?;
+    let offset = context.memory.read_int(descriptor + 8, 8)? as i64;
+    let tpidr = context.cpu.tpidr_el0;
+    if tpidr == 0 {
+        return Err(HostError::new(
+            "__tls_get_addr before TLS setup (TPIDR_EL0 is null)",
+        ));
+    }
+    let dtv = context.memory.read_int(tpidr, 8)?;
+    if dtv == 0 {
+        return Err(HostError::new("__tls_get_addr with null DTV in TCB"));
+    }
+    let count = context.memory.read_int(dtv, 8)?;
+    if module == 0 || module > count {
+        return Err(HostError::new(format!(
+            "__tls_get_addr module {module} out of range (DTV holds {count})"
+        )));
+    }
+    let block = context.memory.read_int(dtv + module * 8, 8)?;
+    if block == 0 {
+        return Err(HostError::new(format!(
+            "__tls_get_addr module {module} has no TLS block allocated"
+        )));
+    }
+    Ok(block.wrapping_add(offset as u64).into())
 }
 
 // ---------------------------------------------------------------------------

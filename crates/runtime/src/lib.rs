@@ -12,7 +12,9 @@ pub mod guest;
 pub mod host;
 
 pub use guest::{
-    CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, SvcDecision, SymbolResolver,
+    CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, LoadedLibrary, SvcDecision,
+    SymbolResolver, DEFAULT_LOAD_BASE, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, TLSDESC_BASE,
+    TLS_BASE,
 };
 pub use host::{
     GuestFiles, GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult,
