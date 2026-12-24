@@ -36,6 +36,20 @@
 //!   with a budget counter checked on the back edge so `run` stays
 //!   bounded. Forward branches and calls exit to the dispatcher, which
 //!   compiles the target block on demand.
+//! - FP registers: the most-used guest `v0..v31` in a block (up to 14)
+//!   are pinned to `xmm0..xmm13`, loaded in the prologue and stored back
+//!   on every exit; `xmm14`/`xmm15` are scratch. Unpinned FP registers
+//!   are accessed through the state struct. Scalar S/D results zero the
+//!   upper bits exactly as the architecture requires.
+//! - Host stubs: the caller registers stub address ranges with
+//!   [`Jit::register_stub_range`]. When execution reaches a stub pc
+//!   (branch/call/return target or block entry), `run` stops with
+//!   [`JitOutcome::HostStub`] and `cpu.pc` set to the stub address;
+//!   `x30` holds the return address for calls. The caller dispatches
+//!   the host function, then resumes by setting `cpu.pc = cpu.x[30]`
+//!   (restoring the caller's own `x30` as a real return would) and
+//!   calling `run` again. Stub code itself is never compiled or
+//!   interpreted.
 //!
 //! # Translated subset
 //!
@@ -43,9 +57,15 @@
 //! register (32/64, with/without flags), AND/ORR/EOR/ANDS register and
 //! bitmask immediate, MADD/MSUB (incl. MUL), UBFM (incl. LSL/LSR/UXT
 //! aliases), SBFM ASR/SXT aliases, EXTR, CMP/CMN, B/BL/BR/BLR/RET,
-//! B.cond, CBZ/CBNZ, TBZ/TBNZ, LDR/STR unsigned immediate (8/16/32/64,
-//! signed loads included). Everything else (FP/SIMD, SVC, atomics,
-//! pairs, ...) falls back to the interpreter instruction by instruction.
+//! B.cond, CBZ/CBNZ, TBZ/TBNZ, LDR/STR unsigned immediate, unscaled,
+//! pre/post-index and register-offset (8/16/32/64, signed loads
+//! included), LDP/STP/LDPSW and FP S/D/Q pairs, scalar FP
+//! FMOV (register/GPR/immediate), FADD/FSUB/FMUL/FDIV, FCMP,
+//! FCVT S<->D, SCVTF/UCVTF, FCVTZS/FCVTZU (saturating), FMADD/FMSUB/
+//! FNMADD/FNMSUB (host FMA required, else fallback), LDR/STR S/D/Q
+//! (all addressing modes), CSEL/CSINC/CSINV/CSNEG, UDIV/SDIV.
+//! Everything else (NEON, SVC, atomics, ...) falls back to the
+//! interpreter instruction by instruction.
 //!
 //! Only x86_64 Linux executes native code; elsewhere [`Jit::run`]
 //! returns [`JitOutcome::UnsupportedPlatform`].
@@ -68,6 +88,10 @@ pub enum JitOutcome {
     MemoryFault { pc: u64 },
     /// Instruction budget exhausted with the guest still runnable.
     LimitReached,
+    /// Execution reached a caller-registered host stub address.
+    /// `cpu.pc` is the stub address; dispatch the host function and
+    /// resume at `cpu.x[30]` (see crate docs).
+    HostStub { pc: u64 },
     /// JIT execution is only implemented on x86_64 Linux.
     UnsupportedPlatform,
 }
@@ -88,6 +112,7 @@ pub struct Stats {
     pub blocks_executed: u64,
     pub fallbacks: u64,
     pub instructions: u64,
+    pub stub_exits: u64,
 }
 
 const MAX_BLOCK_INSNS: usize = 64;
@@ -99,18 +124,19 @@ const MAX_BLOCK_INSNS: usize = 64;
 #[repr(C)]
 #[derive(Clone)]
 struct JitState {
-    x: [u64; 31],  // 0
-    sp: u64,       // 248
-    pc: u64,       // 256
-    nzcv: u32,     // 264
-    _pad: u32,     // 268
-    next_pc: u64,  // 272
-    reason: u32,   // 280
-    _pad2: u32,    // 284
-    executed: u64, // 288
-    counter: i64,  // 296
-    ram_bias: u64, // 304
-    tmp: [u8; 8],  // 312
+    x: [u64; 31],      // 0
+    sp: u64,           // 248
+    pc: u64,           // 256
+    nzcv: u32,         // 264
+    _pad: u32,         // 268
+    next_pc: u64,      // 272
+    reason: u32,       // 280
+    _pad2: u32,        // 284
+    executed: u64,     // 288
+    counter: i64,      // 296
+    ram_bias: u64,     // 304
+    tmp: [u8; 8],      // 312
+    v: [[u64; 2]; 32], // 320
 }
 const OFF_X: i32 = 0;
 const OFF_SP: i32 = 248;
@@ -121,6 +147,7 @@ const OFF_EXECUTED: i32 = 288;
 const OFF_COUNTER: i32 = 296;
 const OFF_RAM_BIAS: i32 = 304;
 const OFF_TMP: i32 = 312;
+const OFF_V: i32 = 320;
 
 const REASON_NEXT_PC: u32 = 0;
 const REASON_FAULT: u32 = 1;
@@ -141,10 +168,14 @@ impl JitState {
             counter: 0,
             ram_bias: 0,
             tmp: [0; 8],
+            v: [[0; 2]; 32],
         }
     }
     fn load_cpu(&mut self, cpu: &Cpu) {
         self.x = cpu.x;
+        for (dst, src) in self.v.iter_mut().zip(cpu.v.iter()) {
+            *dst = [*src as u64, (*src >> 64) as u64];
+        }
         self.sp = cpu.sp;
         self.pc = cpu.pc;
         // Packed NZCV for generated code: N=bit0, Z=bit8, C=bit16, V=bit24
@@ -156,6 +187,9 @@ impl JitState {
     }
     fn store_cpu(&self, cpu: &mut Cpu) {
         cpu.x = self.x;
+        for (dst, src) in cpu.v.iter_mut().zip(self.v.iter()) {
+            *dst = u128::from(src[0]) | (u128::from(src[1]) << 64);
+        }
         cpu.sp = self.sp;
         cpu.nzcv = Nzcv {
             n: self.nzcv & 1 == 1,
@@ -174,6 +208,7 @@ pub struct Jit {
     state: Box<JitState>,
     cache: HashMap<u64, Block>,
     stats: Stats,
+    stub_ranges: Vec<(u64, u64)>,
 }
 
 struct Block {
@@ -194,6 +229,7 @@ impl Jit {
             state: Box::new(JitState::new()),
             cache: HashMap::new(),
             stats: Stats::default(),
+            stub_ranges: Vec::new(),
         }
     }
 
@@ -234,6 +270,21 @@ impl Jit {
     /// or after rewriting RAM that contains code).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+    }
+    /// Register a host stub address range `[start, end)`. Reaching any
+    /// pc inside it stops `run` with [`JitOutcome::HostStub`] before
+    /// the stub bytes are fetched, compiled or interpreted.
+    pub fn register_stub_range(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.stub_ranges.push((start, end));
+        }
+    }
+    pub fn clear_stub_ranges(&mut self) {
+        self.stub_ranges.clear();
+    }
+    #[must_use]
+    pub fn is_stub(&self, pc: u64) -> bool {
+        self.stub_ranges.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
     }
 
     fn fetch(&self, pc: u64) -> Option<u32> {
@@ -277,6 +328,13 @@ impl Jit {
                 };
             }
             let pc = self.cpu.pc;
+            if self.is_stub(pc) {
+                self.stats.stub_exits += 1;
+                return RunResult {
+                    outcome: JitOutcome::HostStub { pc },
+                    instructions: done,
+                };
+            }
             if self.fetch(pc).is_none() {
                 return RunResult {
                     outcome: JitOutcome::MemoryFault { pc },
@@ -477,7 +535,131 @@ fn is_supported(insn: u32) -> bool {
         // opc 11 = sign-extend to 32 bits, only for size < 3.
         return !(opc == 3 && size == 3);
     }
+    // LDP/STP/LDPSW integer pair and FP S/D/Q pair.
+    if insn & 0x3e00_0000 == 0x2800_0000 || insn & 0x3e00_0000 == 0x2c00_0000 {
+        let opc = insn >> 30 & 3;
+        let mode = insn >> 23 & 3;
+        let load = insn >> 22 & 1 == 1;
+        if mode == 0 || opc == 3 {
+            return false;
+        }
+        // Integer opc 01 is LDPSW (load only); FP opc 00/01/10 = S/D/Q.
+        return insn & 0x3e00_0000 == 0x2c00_0000 || opc != 1 || load;
+    }
+    // LDR/STR unscaled, pre/post-index, register-offset (integer).
+    if insn & 0x3f00_0000 == 0x3800_0000 {
+        // LSE atomics share this space; they stay on the interpreter.
+        if insn & 0x3f20_0c00 == 0x3820_0000 {
+            return false;
+        }
+        let size = insn >> 30 & 3;
+        let opc = insn >> 22 & 3;
+        if opc == 3 && size == 3 {
+            return false;
+        }
+        return if insn >> 21 & 1 == 1 {
+            insn >> 10 & 3 == 0b10 // register offset
+        } else {
+            insn >> 10 & 3 != 0b10 // unscaled/post/pre
+        };
+    }
+    // FP LDR/STR unsigned immediate and indexed forms (B/H/S/D/Q).
+    if insn & 0x3f00_0000 == 0x3d00_0000 || insn & 0x3f00_0000 == 0x3c00_0000 {
+        if fp_ls_bytes(insn).is_none() {
+            return false;
+        }
+        if insn & 0x3f00_0000 == 0x3d00_0000 {
+            return true;
+        }
+        return if insn >> 21 & 1 == 1 {
+            insn >> 10 & 3 == 0b10
+        } else {
+            insn >> 10 & 3 != 0b10
+        };
+    }
+    // Scalar FP.
+    if insn & 0x7f00_0000 == 0x1e00_0000 {
+        return is_supported_fp(insn);
+    }
+    // Fused multiply-add (needs host FMA; checked at compile time on
+    // x86_64, never supported elsewhere because run() refuses there).
+    if insn & 0x7f00_0000 == 0x1f00_0000 {
+        return insn >> 31 == 0 && insn >> 22 & 3 <= 1 && host_has_fma();
+    }
+    // CSEL/CSINC/CSINV/CSNEG.
+    if insn & 0x1fe0_0000 == 0x1a80_0000 {
+        return insn >> 10 & 3 <= 1;
+    }
+    // UDIV/SDIV.
+    if insn & 0x7fe0_0000 == 0x1ac0_0000 {
+        return insn >> 29 & 1 == 0 && matches!(insn >> 10 & 0x3f, 2 | 3);
+    }
     is_branch(insn)
+}
+
+/// FP load/store transfer size in bytes, or None for reserved forms.
+fn fp_ls_bytes(insn: u32) -> Option<u32> {
+    let size = insn >> 30 & 3;
+    match insn >> 22 & 3 {
+        0 | 1 => Some(1 << size),
+        2 | 3 if size == 0 => Some(16),
+        _ => None,
+    }
+}
+
+fn host_has_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn is_supported_fp(insn: u32) -> bool {
+    let sf = insn >> 31 == 1;
+    let ftype = insn >> 22 & 3;
+    if ftype > 1 {
+        return false; // half / top-half forms stay interpreted
+    }
+    let is_double = ftype == 1;
+    if insn & 0x0000_fc00 == 0 {
+        // Conversions and FMOV GPR<->FP.
+        if insn >> 21 & 1 == 0 {
+            return false;
+        }
+        let rmode = insn >> 19 & 3;
+        let opcode = insn >> 16 & 7;
+        return match opcode {
+            0 | 1 => rmode == 3,                    // FCVTZS / FCVTZU
+            2 | 3 => rmode == 0,                    // SCVTF / UCVTF
+            6 | 7 => rmode == 0 && sf == is_double, // FMOV GPR<->FP
+            _ => false,
+        };
+    }
+    if sf || insn >> 21 & 1 == 0 {
+        return false;
+    }
+    if insn >> 10 & 7 == 0b100 {
+        return true; // FMOV immediate
+    }
+    match insn >> 10 & 3 {
+        0b10 => insn >> 12 & 0xf <= 3, // FMUL/FDIV/FADD/FSUB
+        0b00 if insn >> 10 & 0x1f == 0b1_0000 => {
+            // One-source: FMOV register, FCVT S<->D.
+            let rmode = insn >> 19 & 3;
+            let opcode = insn >> 15 & 0xf;
+            rmode == 0
+                && (opcode == 0 || (ftype == 0 && opcode == 5) || (ftype == 1 && opcode == 4))
+        }
+        0b00 if insn >> 10 & 0xf == 0b1000 => {
+            // FCMP/FCMPE register or against zero.
+            insn & 0xc007 == 0
+        }
+        _ => false,
+    }
 }
 
 /// AArch64 `DecodeBitMasks`: returns the replicated bitmask immediate.
@@ -882,6 +1064,136 @@ mod x86 {
             }
             self.guest_mem(dst, index, disp);
         }
+        // -- SSE / FP ---------------------------------------------------
+        fn sse_prefix(&mut self, prefix: u8) {
+            if prefix != 0 {
+                self.b(prefix);
+            }
+        }
+        /// SSE reg,reg: prefix 0/0x66/0xf2/0xf3, opcode after 0x0f.
+        pub fn sse_rr(&mut self, prefix: u8, opcode: u8, dst: u8, src: u8) {
+            self.sse_prefix(prefix);
+            self.rex(false, dst, 0, src);
+            self.b(0x0f);
+            self.b(opcode);
+            self.modrm(3, dst, src);
+        }
+        /// SSE load xmm, [state+disp].
+        pub fn sse_load_state(&mut self, prefix: u8, opcode: u8, dst: u8, disp: i32) {
+            self.sse_prefix(prefix);
+            self.rex(false, dst, 0, STATE_REG);
+            self.b(0x0f);
+            self.b(opcode);
+            self.state_mem(dst, disp);
+        }
+        /// SSE store [state+disp], xmm.
+        pub fn sse_store_state(&mut self, prefix: u8, opcode: u8, disp: i32, src: u8) {
+            self.sse_prefix(prefix);
+            self.rex(false, src, 0, STATE_REG);
+            self.b(0x0f);
+            self.b(opcode);
+            self.state_mem(src, disp);
+        }
+        /// SSE load xmm, [r14 + index + disp].
+        pub fn sse_load_guest(&mut self, prefix: u8, opcode: u8, dst: u8, index: u8, disp: i32) {
+            self.sse_prefix(prefix);
+            self.rex(false, dst, index, RAM_BIAS_REG);
+            self.b(0x0f);
+            self.b(opcode);
+            self.guest_mem(dst, index, disp);
+        }
+        /// SSE store [r14 + index + disp], xmm.
+        pub fn sse_store_guest(&mut self, prefix: u8, opcode: u8, index: u8, disp: i32, src: u8) {
+            self.sse_prefix(prefix);
+            self.rex(false, src, index, RAM_BIAS_REG);
+            self.b(0x0f);
+            self.b(opcode);
+            self.guest_mem(src, index, disp);
+        }
+        /// movd/movq xmm, gpr (66 [REX.W] 0f 6e).
+        pub fn mov_xmm_gpr(&mut self, dst: u8, src: u8, w: bool) {
+            self.b(0x66);
+            self.rex(w, dst, 0, src);
+            self.b(0x0f);
+            self.b(0x6e);
+            self.modrm(3, dst, src);
+        }
+        /// movd/movq gpr, xmm (66 [REX.W] 0f 7e).
+        pub fn mov_gpr_xmm(&mut self, dst: u8, src: u8, w: bool) {
+            self.b(0x66);
+            self.rex(w, src, 0, dst);
+            self.b(0x0f);
+            self.b(0x7e);
+            self.modrm(3, src, dst);
+        }
+        /// cvtsi2ss/sd xmm, gpr.
+        pub fn cvtsi2fp(&mut self, double: bool, dst: u8, src: u8, w: bool) {
+            self.b(if double { 0xf2 } else { 0xf3 });
+            self.rex(w, dst, 0, src);
+            self.b(0x0f);
+            self.b(0x2a);
+            self.modrm(3, dst, src);
+        }
+        /// cvttss2si/cvttsd2si gpr, xmm.
+        pub fn cvttfp2si(&mut self, double: bool, dst: u8, src: u8, w: bool) {
+            self.b(if double { 0xf2 } else { 0xf3 });
+            self.rex(w, dst, 0, src);
+            self.b(0x0f);
+            self.b(0x2c);
+            self.modrm(3, dst, src);
+        }
+        /// VFMADD231/FNMSUB231 family: dst = +/- src2*src3 +/- dst.
+        /// opcode: b9 madd, bb fmsub, bd fnmadd, bf fnmsub.
+        pub fn fma231(&mut self, opcode: u8, double: bool, dst: u8, src2: u8, src3: u8) {
+            self.b(0xc4);
+            let r = u8::from(dst < 8) << 7;
+            let bbit = u8::from(src3 < 8) << 5;
+            self.b(r | 0x40 | bbit | 0x02); // X=1, mmmmm=00010 (0f38)
+            self.b((u8::from(double) << 7) | ((!src2 & 0xf) << 3) | 0x01);
+            self.b(opcode);
+            self.modrm(3, dst, src3);
+        }
+        /// FMA231 with src3 from [state+disp].
+        pub fn fma231_mem(&mut self, opcode: u8, double: bool, dst: u8, src2: u8, disp: i32) {
+            self.b(0xc4);
+            let r = u8::from(dst < 8) << 7;
+            self.b(r | 0x40 | 0x02); // X=1, B=0 (state base r15), mmmmm=00010
+            self.b((u8::from(double) << 7) | ((!src2 & 0xf) << 3) | 0x01);
+            self.b(opcode);
+            self.state_mem(dst, disp);
+        }
+        /// movzx r32, byte [state+disp].
+        pub fn load_state8_zx(&mut self, dst: u8, disp: i32) {
+            self.rex(false, dst, 0, STATE_REG);
+            self.b(0x0f);
+            self.b(0xb6);
+            self.state_mem(dst, disp);
+        }
+        /// cmovcc dst, src.
+        pub fn cmov_rr(&mut self, cc: u8, dst: u8, src: u8, w: bool) {
+            self.rex(w, dst, 0, src);
+            self.b(0x0f);
+            self.b(0x40 | cc);
+            self.modrm(3, dst, src);
+        }
+        /// cqo (w) / cdq (!w): sign-extend rax/eax into rdx/edx.
+        pub fn sign_extend_rax(&mut self, w: bool) {
+            if w {
+                self.b(0x48);
+            }
+            self.b(0x99);
+        }
+        /// div/idiv src (digit 6/7), quotient in rax/eax.
+        pub fn div_r(&mut self, digit: u8, src: u8, w: bool) {
+            self.rex(w, 0, 0, src);
+            self.b(0xf7);
+            self.modrm(3, digit, src);
+        }
+        /// cmp dst, imm32 (sign-extended for 64-bit).
+        pub fn cmp_ri(&mut self, dst: u8, imm: i32, w: bool) {
+            self.alu_ri(7, dst, imm, w);
+        }
+
         /// Store low `size` bytes of src.
         pub fn store_guest(&mut self, index: u8, disp: i32, src: u8, size: u32) {
             match size {
@@ -923,8 +1235,9 @@ mod compiler {
         SCRATCH2, STATE_REG,
     };
     use super::{
-        decode_bitmask, OFF_COUNTER, OFF_EXECUTED, OFF_NEXT_PC, OFF_NZCV, OFF_RAM_BIAS, OFF_REASON,
-        OFF_SP, OFF_TMP, OFF_X, REASON_BUDGET, REASON_FAULT, REASON_NEXT_PC,
+        decode_bitmask, fp_ls_bytes, OFF_COUNTER, OFF_EXECUTED, OFF_NEXT_PC, OFF_NZCV,
+        OFF_RAM_BIAS, OFF_REASON, OFF_SP, OFF_TMP, OFF_V, OFF_X, REASON_BUDGET, REASON_FAULT,
+        REASON_NEXT_PC,
     };
     use std::collections::HashMap;
 
@@ -943,7 +1256,8 @@ mod compiler {
 
     struct Compiler {
         e: Emitter,
-        alloc: [Option<u8>; 32], // guest 0..30, 31 = sp
+        alloc: [Option<u8>; 32],   // guest 0..30, 31 = sp
+        v_alloc: [Option<u8>; 32], // guest v0..31 -> xmm0..13
         pc_to_index: HashMap<u64, usize>,
         index_labels: Vec<u32>,
         epilogue: u32,
@@ -972,6 +1286,28 @@ mod compiler {
         for (slot, &guest) in order.iter().take(POOL.len()).enumerate() {
             alloc[guest as usize] = Some(POOL[slot]);
         }
+        // FP allocation: most-mentioned v registers to xmm0..13
+        // (xmm14/15 are scratch). Mention counting is approximate:
+        // every FP-form instruction contributes its register fields.
+        let mut v_freq = [0u32; 32];
+        for &(_, insn) in insns {
+            if is_fp_form(insn) {
+                for field in [
+                    insn & 0x1f,
+                    insn >> 5 & 0x1f,
+                    insn >> 10 & 0x1f,
+                    insn >> 16 & 0x1f,
+                ] {
+                    v_freq[field as usize] += 1;
+                }
+            }
+        }
+        let mut v_order: Vec<u32> = (0..32).filter(|&r| v_freq[r as usize] > 0).collect();
+        v_order.sort_by_key(|&r| std::cmp::Reverse(v_freq[r as usize]));
+        let mut v_alloc = [None; 32];
+        for (slot, &guest) in v_order.iter().take(14).enumerate() {
+            v_alloc[guest as usize] = Some(slot as u8);
+        }
 
         let mut e = Emitter::new();
         let index_labels: Vec<u32> = insns.iter().map(|_| e.new_label()).collect();
@@ -979,6 +1315,7 @@ mod compiler {
         let mut c = Compiler {
             e,
             alloc,
+            v_alloc,
             pc_to_index: insns
                 .iter()
                 .enumerate()
@@ -1033,12 +1370,25 @@ mod compiler {
                     self.e.load_state(x86, Self::state_off(guest));
                 }
             }
+            for guest in 0..32u32 {
+                if let Some(xmm) = self.v_alloc[guest as usize] {
+                    // movdqu xmm, [state + OFF_V + guest*16]
+                    self.e
+                        .sse_load_state(0xf3, 0x6f, xmm, OFF_V + guest as i32 * 16);
+                }
+            }
         }
         fn epilogue(&mut self) {
             self.e.place(self.epilogue);
             for guest in 0..32u32 {
                 if let Some(x86) = self.alloc[guest as usize] {
                     self.e.store_state(Self::state_off(guest), x86);
+                }
+            }
+            for guest in 0..32u32 {
+                if let Some(xmm) = self.v_alloc[guest as usize] {
+                    self.e
+                        .sse_store_state(0xf3, 0x7f, OFF_V + guest as i32 * 16, xmm);
                 }
             }
             self.e.store_state32(OFF_NZCV, NZCV_REG);
@@ -1279,8 +1629,23 @@ mod compiler {
         /// (which could exit with stale NZCV).
         fn segment_sets_flags_first(&self, start: usize) -> bool {
             for &(_, insn) in &self.insns[start..] {
-                if super::is_branch(insn) || insn & 0x3f00_0000 == 0x3900_0000 {
+                if super::is_branch(insn)
+                    || insn & 0x3f00_0000 == 0x3900_0000
+                    || insn & 0x3f00_0000 == 0x3800_0000
+                    || insn & 0x3e00_0000 == 0x2800_0000
+                    || insn & 0x3e00_0000 == 0x2c00_0000
+                    || insn & 0x3f00_0000 == 0x3d00_0000
+                    || insn & 0x3f00_0000 == 0x3c00_0000
+                    || insn & 0x1fe0_0000 == 0x1a80_0000
+                {
                     return false;
+                }
+                // FCMP materializes NZCV itself, overwriting the old.
+                if insn & 0x7f00_0000 == 0x1e00_0000
+                    && insn >> 10 & 0xf == 0b1000
+                    && insn & 0x0000_fc00 != 0
+                {
+                    return true;
                 }
                 let add_sub_imm = insn & 0x1f80_0000 == 0x1100_0000;
                 let add_sub_reg = insn & 0x1f20_0000 == 0x0b00_0000;
@@ -1615,9 +1980,41 @@ mod compiler {
                 self.store_back(Operand::Reg(rd));
                 return;
             }
-            // LDR/STR unsigned immediate.
-            if insn & 0x3f00_0000 == 0x3900_0000 {
-                self.load_store(insn, pc, index);
+            // LDR/STR unsigned immediate / indexed, integer and FP.
+            if insn & 0x3f00_0000 == 0x3900_0000 || insn & 0x3f00_0000 == 0x3800_0000 {
+                self.mem_single(insn, pc, index, false);
+                return;
+            }
+            if insn & 0x3f00_0000 == 0x3d00_0000 || insn & 0x3f00_0000 == 0x3c00_0000 {
+                self.mem_single(insn, pc, index, true);
+                return;
+            }
+            // LDP/STP pairs, integer and FP.
+            if insn & 0x3e00_0000 == 0x2800_0000 {
+                self.mem_pair(insn, pc, index, false);
+                return;
+            }
+            if insn & 0x3e00_0000 == 0x2c00_0000 {
+                self.mem_pair(insn, pc, index, true);
+                return;
+            }
+            // Scalar FP and fused multiply-add.
+            if insn & 0x7f00_0000 == 0x1e00_0000 {
+                self.fp_scalar(insn);
+                return;
+            }
+            if insn & 0x7f00_0000 == 0x1f00_0000 {
+                self.fp_fused(insn);
+                return;
+            }
+            // CSEL family.
+            if insn & 0x1fe0_0000 == 0x1a80_0000 {
+                self.csel(insn);
+                return;
+            }
+            // UDIV/SDIV.
+            if insn & 0x7fe0_0000 == 0x1ac0_0000 {
+                self.div(insn);
                 return;
             }
             // B/BL.
@@ -1707,43 +2104,19 @@ mod compiler {
             self.exit_to(pc, REASON_NEXT_PC, index as u64);
         }
 
-        fn load_store(&mut self, insn: u32, pc: u64, index: usize) {
-            let size_bits = insn >> 30 & 3;
-            let opc = insn >> 22 & 3;
-            let imm = u64::from(insn >> 10 & 0xfff) << size_bits;
-            let rn = insn >> 5 & 0x1f;
-            let rt = insn & 0x1f;
-            let size = 1u32 << size_bits;
-            let is_load = opc != 0;
-            let signed = opc >= 2;
-            // Address into SCRATCH1, range check via SCRATCH2.
-            let rn_op = if rn == 31 {
-                Operand::Sp
-            } else {
-                Operand::Reg(rn)
-            };
-            self.load_operand(SCRATCH1, rn_op, true);
-            if imm != 0 {
-                if let Ok(imm32) = i32::try_from(imm) {
-                    self.e.alu_ri(0, SCRATCH1, imm32, true);
-                } else {
-                    self.e.mov_ri64(SCRATCH2, imm);
-                    self.e.alu_rr(0x01, SCRATCH1, SCRATCH2, true);
-                }
-            }
+        /// Range-check address in SCRATCH1 for `total` bytes; fault
+        /// exits at `pc` before anything is committed.
+        fn range_check(&mut self, total: u32, pc: u64, index: usize) {
             self.e.mov_rr(SCRATCH2, SCRATCH1, true);
             if let Ok(base32) = i32::try_from(self.ram_base) {
                 self.e.alu_ri(5, SCRATCH2, base32, true);
             } else {
-                // sub scratch2, ram_base via imm64 in a third register:
-                // reuse NZCV_REG is not allowed (flags), so push/pop rax
-                // is also unsafe (may hold a guest reg). Use the stack.
                 self.e.push(SCRATCH1);
                 self.e.mov_ri64(SCRATCH1, self.ram_base);
                 self.e.alu_rr(0x29, SCRATCH2, SCRATCH1, true);
                 self.e.pop(SCRATCH1);
             }
-            let limit = self.ram_len.saturating_sub(u64::from(size));
+            let limit = self.ram_len.saturating_sub(u64::from(total));
             if let Ok(limit32) = i32::try_from(limit) {
                 self.e.alu_ri(7, SCRATCH2, limit32, true); // cmp
             } else {
@@ -1754,14 +2127,173 @@ mod compiler {
             }
             // ja (cc=7) fault: offset > limit, unsigned.
             self.exit_if(0x7, pc, REASON_FAULT, index as u64);
-            if is_load {
-                let dst = self.dst_reg(Operand::Reg(rt));
-                // Signed load to 32 bits (opc 3) then zero-extends.
-                self.e.load_guest(dst, SCRATCH1, 0, size, signed);
-                if opc == 3 {
-                    self.e.mov_rr(dst, dst, false);
+        }
+
+        /// Compute effective address into SCRATCH1 and range-check it.
+        /// `mode`: 0 = addr base+imm, 1 = post (addr base, wb base+imm),
+        /// 2 = pre (addr base+imm, wb addr). Register offset ignores
+        /// mode/imm. Returns true when a writeback value was pushed on
+        /// the stack (after the range check, so fault exits stay
+        /// balanced); caller must call `apply_writeback` after access.
+        #[allow(clippy::too_many_arguments)]
+        fn compute_address(
+            &mut self,
+            rn: u32,
+            imm: i64,
+            mode: u8,
+            reg_offset: Option<(u32, u32, u32)>, // rm, option, shift
+            total: u32,
+            pc: u64,
+            index: usize,
+        ) -> bool {
+            let rn_op = if rn == 31 {
+                Operand::Sp
+            } else {
+                Operand::Reg(rn)
+            };
+            self.load_operand(SCRATCH1, rn_op, true);
+            if let Some((rm, option, shift)) = reg_offset {
+                self.load_operand(SCRATCH2, Operand::Reg(rm), true);
+                // Extend SCRATCH2 per option (UXTB/H/W, LSL, SXTB/H/W/X).
+                match option {
+                    0 => self.e.alu_ri(4, SCRATCH2, 0xff, true),
+                    1 => self.e.alu_ri(4, SCRATCH2, 0xffff, true),
+                    2 => self.e.mov_rr(SCRATCH2, SCRATCH2, false),
+                    4 => {
+                        self.e.shift_ri(4, SCRATCH2, 56, true);
+                        self.e.shift_ri(7, SCRATCH2, 56, true);
+                    }
+                    5 => {
+                        self.e.shift_ri(4, SCRATCH2, 48, true);
+                        self.e.shift_ri(7, SCRATCH2, 48, true);
+                    }
+                    6 => {
+                        self.e.shift_ri(4, SCRATCH2, 32, true);
+                        self.e.shift_ri(7, SCRATCH2, 32, true);
+                    }
+                    _ => {} // 3 = LSL/UXTX, 7 = SXTX: already 64-bit
                 }
-                self.store_back(Operand::Reg(rt));
+                if shift != 0 {
+                    self.e.shift_ri(4, SCRATCH2, shift as u8, true);
+                }
+                self.e.alu_rr(0x01, SCRATCH1, SCRATCH2, true);
+                self.e.alu_rr(0x01, SCRATCH1, SCRATCH2, true);
+                self.range_check(total, pc, index);
+                return false;
+            }
+            if mode != 1 && imm != 0 {
+                if let Ok(imm32) = i32::try_from(imm) {
+                    self.e.alu_ri(0, SCRATCH1, imm32, true);
+                } else {
+                    self.e.mov_ri64(SCRATCH2, imm as u64);
+                    self.e.alu_rr(0x01, SCRATCH1, SCRATCH2, true);
+                }
+            }
+            self.range_check(total, pc, index);
+            match mode {
+                1 => {
+                    // post: wb = base + imm (SCRATCH1 still holds base)
+                    self.e.mov_rr(SCRATCH2, SCRATCH1, true);
+                    if imm != 0 {
+                        if let Ok(imm32) = i32::try_from(imm) {
+                            self.e.alu_ri(0, SCRATCH2, imm32, true);
+                        } else {
+                            self.e.push(SCRATCH1);
+                            self.e.mov_ri64(SCRATCH1, imm as u64);
+                            self.e.alu_rr(0x01, SCRATCH2, SCRATCH1, true);
+                            self.e.pop(SCRATCH1);
+                        }
+                    }
+                    self.e.push(SCRATCH2);
+                    true
+                }
+                2 => {
+                    self.e.push(SCRATCH1);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn apply_writeback(&mut self, rn: u32) {
+            self.e.pop(SCRATCH2);
+            if rn == 31 {
+                if let Some(x86) = self.alloc[31] {
+                    self.e.mov_rr(x86, SCRATCH2, true);
+                } else {
+                    self.e.store_state(OFF_SP, SCRATCH2);
+                }
+            } else if let Some(x86) = self.alloc[rn as usize] {
+                self.e.mov_rr(x86, SCRATCH2, true);
+            } else {
+                self.e.store_state(Self::state_off(rn), SCRATCH2);
+            }
+        }
+
+        /// Decode addressing for single load/store forms.
+        /// Returns (imm, mode, reg_offset).
+        fn addressing(
+            insn: u32,
+            unsigned_imm: Option<i64>,
+            size: u32,
+        ) -> (i64, u8, Option<(u32, u32, u32)>) {
+            if let Some(imm) = unsigned_imm {
+                return (imm, 0, None);
+            }
+            if insn >> 21 & 1 == 1 {
+                let rm = insn >> 16 & 0x1f;
+                let option = insn >> 13 & 0x7;
+                let scaled = insn >> 12 & 1 == 1;
+                let shift = if scaled { size.trailing_zeros() } else { 0 };
+                (0, 0, Some((rm, option, shift)))
+            } else {
+                let imm = sign_extend(u64::from(insn >> 12 & 0x1ff), 9);
+                let mode = match insn >> 10 & 3 {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2,
+                };
+                (imm, mode, None)
+            }
+        }
+
+        fn mem_single(&mut self, insn: u32, pc: u64, index: usize, fp: bool) {
+            let rn = insn >> 5 & 0x1f;
+            let rt = insn & 0x1f;
+            let (size, is_load, signed, opc) = if fp {
+                let size = fp_ls_bytes(insn).unwrap_or(4);
+                (size, insn >> 22 & 1 == 1, false, insn >> 22 & 3)
+            } else {
+                let size = 1u32 << (insn >> 30 & 3);
+                let opc = insn >> 22 & 3;
+                (size, opc != 0, opc >= 2, opc)
+            };
+            let unsigned = if insn & 0x3f00_0000 == 0x3900_0000 || insn & 0x3f00_0000 == 0x3d00_0000
+            {
+                Some(i64::from(insn >> 10 & 0xfff) * i64::from(size))
+            } else {
+                None
+            };
+            let (imm, mode, reg_offset) = Self::addressing(insn, unsigned, size);
+            let pushed = self.compute_address(rn, imm, mode, reg_offset, size, pc, index);
+            if fp {
+                if is_load {
+                    self.fp_load(rt, size, 0);
+                } else {
+                    self.fp_store(rt, size, 0);
+                }
+            } else if is_load {
+                self.e.load_guest(SCRATCH2, SCRATCH1, 0, size, signed);
+                if opc == 3 {
+                    self.e.mov_rr(SCRATCH2, SCRATCH2, false);
+                }
+                if rt < 31 {
+                    if let Some(x86) = self.alloc[rt as usize] {
+                        self.e.mov_rr(x86, SCRATCH2, true);
+                    } else {
+                        self.e.store_state(Self::state_off(rt), SCRATCH2);
+                    }
+                }
             } else {
                 let src = if rt < 31 {
                     if let Some(x86) = self.alloc[rt as usize] {
@@ -1776,6 +2308,505 @@ mod compiler {
                 };
                 self.e.store_guest(SCRATCH1, 0, src, size);
             }
+            if pushed {
+                self.apply_writeback(rn);
+            }
+        }
+
+        fn mem_pair(&mut self, insn: u32, pc: u64, index: usize, fp: bool) {
+            let opc = insn >> 30 & 3;
+            let mode_bits = insn >> 23 & 3;
+            let load = insn >> 22 & 1 == 1;
+            let rt2 = insn >> 10 & 0x1f;
+            let rn = insn >> 5 & 0x1f;
+            let rt = insn & 0x1f;
+            let size: u32 = if fp {
+                match opc {
+                    0 => 4,
+                    1 => 8,
+                    _ => 16,
+                }
+            } else if opc == 2 {
+                8
+            } else {
+                4
+            };
+            let imm = sign_extend(u64::from(insn >> 15 & 0x7f), 7) * i64::from(size);
+            let mode = match mode_bits {
+                1 => 1, // post
+                3 => 2, // pre
+                _ => 0, // offset
+            };
+            let pushed = self.compute_address(rn, imm, mode, None, size * 2, pc, index);
+            if fp {
+                if load {
+                    self.fp_load(rt, size, 0);
+                    self.fp_load(rt2, size, size as i32);
+                } else {
+                    self.fp_store(rt, size, 0);
+                    self.fp_store(rt2, size, size as i32);
+                }
+            } else if load {
+                let signed = opc == 1; // LDPSW
+                for (reg, disp) in [(rt, 0), (rt2, size as i32)] {
+                    self.e.load_guest(SCRATCH2, SCRATCH1, disp, size, signed);
+                    if reg < 31 {
+                        if let Some(x86) = self.alloc[reg as usize] {
+                            self.e.mov_rr(x86, SCRATCH2, true);
+                        } else {
+                            self.e.store_state(Self::state_off(reg), SCRATCH2);
+                        }
+                    }
+                }
+            } else {
+                for (reg, disp) in [(rt, 0), (rt2, size as i32)] {
+                    let src = if reg < 31 {
+                        if let Some(x86) = self.alloc[reg as usize] {
+                            x86
+                        } else {
+                            self.e.load_state(SCRATCH2, Self::state_off(reg));
+                            SCRATCH2
+                        }
+                    } else {
+                        self.e.xor_rr(SCRATCH2, SCRATCH2, true);
+                        SCRATCH2
+                    };
+                    self.e.store_guest(SCRATCH1, disp, src, size);
+                }
+            }
+            if pushed {
+                self.apply_writeback(rn);
+            }
+        }
+
+        // -- FP helpers --------------------------------------------------
+        /// xmm holding guest v`reg`, loading into `scratch` if unpinned.
+        fn v_src(&mut self, reg: u32, scratch: u8) -> u8 {
+            if let Some(xmm) = self.v_alloc[reg as usize] {
+                xmm
+            } else {
+                self.e
+                    .sse_load_state(0xf3, 0x6f, scratch, OFF_V + reg as i32 * 16);
+                scratch
+            }
+        }
+        /// Move xmm14 (computed result) into guest v`reg`.
+        fn v_commit(&mut self, reg: u32) {
+            if let Some(xmm) = self.v_alloc[reg as usize] {
+                if xmm != 14 {
+                    self.e.sse_rr(0x66, 0x28, xmm, 14); // movaps
+                }
+            } else {
+                self.e
+                    .sse_store_state(0xf3, 0x7f, OFF_V + reg as i32 * 16, 14);
+            }
+        }
+        /// Load FP value at [SCRATCH1+disp] into guest v`reg`, zeroing
+        /// upper bits per width.
+        fn fp_load(&mut self, reg: u32, size: u32, disp: i32) {
+            match size {
+                16 => {
+                    let dst = self.v_alloc[reg as usize].unwrap_or(14);
+                    self.e.sse_load_guest(0xf3, 0x6f, dst, SCRATCH1, disp);
+                    if dst == 14 {
+                        self.v_commit(reg);
+                    }
+                }
+                8 | 4 => {
+                    let prefix = if size == 8 { 0xf2 } else { 0xf3 };
+                    let dst = self.v_alloc[reg as usize].unwrap_or(14);
+                    self.e.sse_rr(0x66, 0xef, dst, dst); // pxor dst,dst
+                    self.e.sse_load_guest(prefix, 0x10, dst, SCRATCH1, disp);
+                    if dst == 14 {
+                        self.v_commit(reg);
+                    }
+                }
+                _ => {
+                    self.e.load_guest(SCRATCH2, SCRATCH1, disp, size, false);
+                    self.e.mov_xmm_gpr(14, SCRATCH2, false);
+                    self.v_commit(reg);
+                }
+            }
+        }
+        fn fp_store(&mut self, reg: u32, size: u32, disp: i32) {
+            match size {
+                16 => {
+                    let src = self.v_src(reg, 14);
+                    self.e.sse_store_guest(0xf3, 0x7f, SCRATCH1, disp, src);
+                }
+                8 | 4 => {
+                    let prefix = if size == 8 { 0xf2 } else { 0xf3 };
+                    let src = self.v_src(reg, 14);
+                    self.e.sse_store_guest(prefix, 0x11, SCRATCH1, disp, src);
+                }
+                _ => {
+                    let src = self.v_src(reg, 14);
+                    self.e.mov_gpr_xmm(SCRATCH2, src, false);
+                    self.e.store_guest(SCRATCH1, disp, SCRATCH2, size);
+                }
+            }
+        }
+
+        fn fp_scalar(&mut self, insn: u32) {
+            let sf = insn >> 31 == 1;
+            let double = insn >> 22 & 3 == 1;
+            let prefix = if double { 0xf2 } else { 0xf3 };
+            let rn = insn >> 5 & 0x1f;
+            let rd = insn & 0x1f;
+            let rm = insn >> 16 & 0x1f;
+            if insn & 0x0000_fc00 == 0 {
+                let rmode = insn >> 19 & 3;
+                let opcode = insn >> 16 & 7;
+                match opcode {
+                    0 | 1 => self.fp_to_int(rd, rn, double, sf, opcode == 0),
+                    2 | 3 => self.int_to_fp(rd, rn, double, sf, opcode == 2),
+                    7 => {
+                        // FMOV GPR -> FP
+                        self.load_operand(SCRATCH1, Operand::Reg(rn), sf);
+                        self.e.mov_xmm_gpr(14, SCRATCH1, sf);
+                        self.v_commit(rd);
+                    }
+                    _ => {
+                        // FMOV FP -> GPR
+                        let src = self.v_src(rn, 14);
+                        let dst = self.dst_reg(Operand::Reg(rd));
+                        self.e.mov_gpr_xmm(dst, src, sf);
+                        self.store_back(Operand::Reg(rd));
+                    }
+                }
+                let _ = rmode;
+                return;
+            }
+            if insn >> 10 & 7 == 0b100 {
+                // FMOV immediate.
+                let imm8 = (insn >> 13 & 0xff) as u8;
+                let value = fp_expand_imm(imm8);
+                if double {
+                    self.e.mov_ri64(SCRATCH1, value.to_bits());
+                    self.e.mov_xmm_gpr(14, SCRATCH1, true);
+                } else {
+                    self.e.mov_ri32(SCRATCH1, (value as f32).to_bits());
+                    self.e.mov_xmm_gpr(14, SCRATCH1, false);
+                }
+                self.v_commit(rd);
+                return;
+            }
+            match insn >> 10 & 3 {
+                0b10 => {
+                    // FMUL/FDIV/FADD/FSUB in xmm14.
+                    let opcode = match insn >> 12 & 0xf {
+                        0 => 0x59, // mul
+                        1 => 0x5e, // div
+                        2 => 0x58, // add
+                        _ => 0x5c, // sub
+                    };
+                    let a = self.v_src(rn, 14);
+                    if a != 14 {
+                        self.e.sse_rr(0x66, 0xef, 14, 14);
+                        self.e.sse_rr(prefix, 0x10, 14, a);
+                    }
+                    let b = self.v_src(rm, 15);
+                    self.e.sse_rr(prefix, opcode, 14, b);
+                    self.v_commit(rd);
+                }
+                0b00 if insn >> 10 & 0x1f == 0b1_0000 => {
+                    let opcode = insn >> 15 & 0xf;
+                    let src = self.v_src(rn, 15);
+                    self.e.sse_rr(0x66, 0xef, 14, 14);
+                    match opcode {
+                        0 => {
+                            // FMOV register (zero upper per width).
+                            self.e.sse_rr(prefix, 0x10, 14, src);
+                        }
+                        5 => self.e.sse_rr(0xf3, 0x5a, 14, src), // cvtss2sd
+                        _ => self.e.sse_rr(0xf2, 0x5a, 14, src), // cvtsd2ss
+                    }
+                    self.v_commit(rd);
+                }
+                _ => {
+                    // FCMP/FCMPE.
+                    let a = self.v_src(rn, 14);
+                    let b = if insn >> 3 & 1 == 1 {
+                        self.e.sse_rr(0x66, 0xef, 15, 15);
+                        15
+                    } else {
+                        self.v_src(rm, 15)
+                    };
+                    // ucomiss/ucomisd a, b
+                    self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, a, b);
+                    self.materialize_fcmp_flags();
+                }
+            }
+        }
+
+        /// After ucomi: CF/PF/ZF -> ARM NZCV in NZCV_REG.
+        /// less: N=1; equal: Z=1,C=1; greater: C=1; unordered: C=1,V=1.
+        fn materialize_fcmp_flags(&mut self) {
+            self.e.setcc_state(0x2, OFF_TMP + 4); // CF
+            self.e.setcc_state(0xa, OFF_TMP + 5); // PF (unordered)
+            self.e.setcc_state(0x4, OFF_TMP + 6); // ZF
+            self.e.load_state8_zx(SCRATCH1, OFF_TMP + 4); // CF
+            self.e.load_state8_zx(SCRATCH2, OFF_TMP + 5); // PF
+            self.e.push(RAX);
+            self.e.load_state8_zx(RAX, OFF_TMP + 6); // ZF
+                                                     // V = PF << 24
+            self.e.mov_rr(NZCV_REG, SCRATCH2, false);
+            self.e.shift_ri(4, NZCV_REG, 24, false);
+            // C = (!CF | PF) << 16, computed in RAX after saving ZF.
+            self.e.push(RAX);
+            self.e.mov_rr(RAX, SCRATCH1, false);
+            self.e.alu_ri(6, RAX, 1, false);
+            self.e.alu_rr(0x09, RAX, SCRATCH2, false);
+            self.e.shift_ri(4, RAX, 16, false);
+            self.e.alu_rr(0x09, NZCV_REG, RAX, false);
+            self.e.pop(RAX); // ZF
+                             // Z = (ZF & !PF) << 8; N = CF & !PF.
+            self.e.not_r(SCRATCH2, false);
+            self.e.alu_rr(0x21, RAX, SCRATCH2, false);
+            self.e.shift_ri(4, RAX, 8, false);
+            self.e.alu_rr(0x09, NZCV_REG, RAX, false);
+            self.e.alu_rr(0x21, SCRATCH1, SCRATCH2, false);
+            self.e.alu_rr(0x09, NZCV_REG, SCRATCH1, false);
+            self.e.pop(RAX);
+        }
+
+        fn int_to_fp(&mut self, rd: u32, rn: u32, double: bool, sf: bool, signed: bool) {
+            self.load_operand(SCRATCH1, Operand::Reg(rn), sf);
+            if signed && !sf {
+                // Sign-extend the 32-bit source for the 64-bit cvtsi.
+                self.e.shift_ri(4, SCRATCH1, 32, true);
+                self.e.shift_ri(7, SCRATCH1, 32, true);
+            }
+            // cvtsi2ss/sd preserve upper bits; ARM zeroes them.
+            self.e.sse_rr(0x66, 0xef, 14, 14);
+            if signed || !sf {
+                // Signed, or unsigned 32 zero-extended into 64 bits.
+                self.e.cvtsi2fp(double, 14, SCRATCH1, true);
+            } else {
+                // Unsigned 64: halve-and-double for the top half.
+                let simple = self.e.new_label();
+                let done = self.e.new_label();
+                self.e.alu_rr(0x85, SCRATCH1, SCRATCH1, true); // test
+                self.e.jcc_label(0x9, simple); // jns
+                self.e.mov_rr(SCRATCH2, SCRATCH1, true);
+                self.e.shift_ri(5, SCRATCH2, 1, true);
+                self.e.alu_ri(4, SCRATCH1, 1, true);
+                self.e.alu_rr(0x09, SCRATCH2, SCRATCH1, true);
+                self.e.cvtsi2fp(double, 14, SCRATCH2, true);
+                let prefix = if double { 0xf2 } else { 0xf3 };
+                self.e.sse_rr(prefix, 0x58, 14, 14); // add self
+                self.e.jmp_label(done);
+                self.e.place(simple);
+                self.e.cvtsi2fp(double, 14, SCRATCH1, true);
+                self.e.place(done);
+            }
+            self.v_commit(rd);
+        }
+
+        /// FCVTZS/FCVTZU with ARM saturation and NaN -> 0.
+        fn fp_to_int(&mut self, rd: u32, rn: u32, double: bool, sf: bool, signed: bool) {
+            let src = self.v_src(rn, 14);
+            if src != 14 {
+                self.e.sse_rr(0x66, 0x28, 14, src);
+            }
+            let dst = self.dst_reg(Operand::Reg(rd));
+            let nan = self.e.new_label();
+            let done = self.e.new_label();
+            // NaN check: ucomi 14,14 sets PF.
+            self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, 14, 14);
+            self.e.jcc_label(0xa, nan); // jp (unordered)
+            if signed {
+                // Saturate high: src >= 2^(bits-1).
+                let bound = if sf {
+                    9_223_372_036_854_775_808.0f64
+                } else {
+                    2_147_483_648.0
+                };
+                self.load_fp_bound(double, bound);
+                self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, 14, 15);
+                let sat = self.e.new_label();
+                self.e.jcc_label(0x3, sat); // jae: src >= bound
+                self.e.cvttfp2si(double, dst, 14, sf);
+                self.e.jmp_label(done);
+                self.e.place(sat);
+                if sf {
+                    self.e.mov_ri64(dst, i64::MAX as u64);
+                } else {
+                    self.e.mov_ri32(dst, i32::MAX as u32);
+                }
+                self.e.jmp_label(done);
+            } else if sf {
+                // Unsigned 64: three ranges.
+                let sat = self.e.new_label();
+                let big = self.e.new_label();
+                self.load_fp_bound(double, 18_446_744_073_709_551_616.0); // 2^64
+                self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, 14, 15);
+                self.e.jcc_label(0x3, sat); // src >= 2^64
+                self.load_fp_bound(double, 9_223_372_036_854_775_808.0); // 2^63
+                self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, 14, 15);
+                self.e.jcc_label(0x3, big); // src >= 2^63
+                self.e.cvttfp2si(double, dst, 14, true);
+                // Negative results clamp to 0.
+                self.e.alu_rr(0x85, dst, dst, true);
+                self.e.jcc_label(0x9, done); // jns
+                self.e.xor_rr(dst, dst, true);
+                self.e.jmp_label(done);
+                self.e.place(big);
+                let prefix = if double { 0xf2 } else { 0xf3 };
+                self.e.sse_rr(prefix, 0x5c, 14, 15); // src -= 2^63
+                self.e.cvttfp2si(double, dst, 14, true);
+                self.e.mov_ri64(SCRATCH2, 1u64 << 63);
+                self.e.alu_rr(0x09, dst, SCRATCH2, true);
+                self.e.jmp_label(done);
+                self.e.place(sat);
+                self.e.mov_ri64(dst, u64::MAX);
+                self.e.jmp_label(done);
+            } else {
+                // Unsigned 32 via 64-bit conversion.
+                let sat = self.e.new_label();
+                self.load_fp_bound(double, 4_294_967_296.0); // 2^32
+                self.e.sse_rr(if double { 0x66 } else { 0 }, 0x2e, 14, 15);
+                self.e.jcc_label(0x3, sat);
+                self.e.cvttfp2si(double, dst, 14, true);
+                self.e.alu_rr(0x85, dst, dst, true);
+                let clamp = self.e.new_label();
+                self.e.jcc_label(0x8, clamp); // js: negative -> 0
+                self.e.mov_rr(dst, dst, false);
+                self.e.jmp_label(done);
+                self.e.place(clamp);
+                self.e.xor_rr(dst, dst, true);
+                self.e.jmp_label(done);
+                self.e.place(sat);
+                self.e.mov_ri32(dst, u32::MAX);
+                self.e.jmp_label(done);
+            }
+            self.e.place(nan);
+            self.e.xor_rr(dst, dst, true);
+            self.e.place(done);
+            self.store_back(Operand::Reg(rd));
+        }
+
+        /// Load an FP constant into xmm15 via a GPR scratch.
+        fn load_fp_bound(&mut self, double: bool, value: f64) {
+            if double {
+                self.e.mov_ri64(SCRATCH2, value.to_bits());
+                self.e.mov_xmm_gpr(15, SCRATCH2, true);
+            } else {
+                self.e.mov_ri32(SCRATCH2, (value as f32).to_bits());
+                self.e.mov_xmm_gpr(15, SCRATCH2, false);
+            }
+        }
+
+        fn fp_fused(&mut self, insn: u32) {
+            let double = insn >> 22 & 3 == 1;
+            let negate = insn >> 21 & 1 == 1;
+            let subtract = insn >> 15 & 1 == 1;
+            let rm = insn >> 16 & 0x1f;
+            let ra = insn >> 10 & 0x1f;
+            let rn = insn >> 5 & 0x1f;
+            let rd = insn & 0x1f;
+            let opcode = match (negate, subtract) {
+                (false, false) => 0xb9, // FMADD:  ra + rn*rm
+                (false, true) => 0xbd,  // FMSUB:  ra - rn*rm
+                (true, false) => 0xbf,  // FNMADD: -ra - rn*rm
+                (true, true) => 0xbb,   // FNMSUB: rn*rm - ra
+            };
+            // xmm14 = ra (zero-extended per width), then FMA231.
+            let a = self.v_src(ra, 14);
+            if a != 14 {
+                let prefix = if double { 0xf2 } else { 0xf3 };
+                self.e.sse_rr(0x66, 0xef, 14, 14);
+                self.e.sse_rr(prefix, 0x10, 14, a);
+            }
+            let src2 = self.v_src(rn, 15);
+            if let Some(src3) = self.v_alloc[rm as usize] {
+                self.e.fma231(opcode, double, 14, src2, src3);
+            } else {
+                self.e
+                    .fma231_mem(opcode, double, 14, src2, OFF_V + rm as i32 * 16);
+            }
+            self.v_commit(rd);
+        }
+
+        fn csel(&mut self, insn: u32) {
+            let w = insn >> 31 == 1;
+            let op = insn >> 30 & 1;
+            let rm = insn >> 16 & 0x1f;
+            let cond = insn >> 12 & 0xf;
+            let op2 = insn >> 10 & 3;
+            let rn = insn >> 5 & 0x1f;
+            let rd = insn & 0x1f;
+            let dst = self.dst_reg(Operand::Reg(rd));
+            self.load_operand(dst, Operand::Reg(rn), w);
+            self.load_operand(SCRATCH2, Operand::Reg(rm), w);
+            match (op, op2) {
+                (0, 0) => {}
+                (0, _) => self.e.alu_ri(0, SCRATCH2, 1, w),
+                (1, 0) => self.e.not_r(SCRATCH2, w),
+                _ => {
+                    self.e.not_r(SCRATCH2, w);
+                    self.e.alu_ri(0, SCRATCH2, 1, w);
+                }
+            }
+            // Condition test clobbers SCRATCH1/SCRATCH2; preserve both
+            // operands on the stack (push/pop do not affect flags).
+            self.e.push(SCRATCH2);
+            if dst == SCRATCH1 {
+                self.e.push(SCRATCH1);
+            }
+            self.emit_cond_test(cond);
+            if dst == SCRATCH1 {
+                self.e.pop(SCRATCH1);
+            }
+            self.e.pop(SCRATCH2);
+            // ZF=1 iff condition holds; move false operand otherwise.
+            self.e.cmov_rr(0x5, dst, SCRATCH2, w);
+            self.store_back(Operand::Reg(rd));
+        }
+
+        fn div(&mut self, insn: u32) {
+            let w = insn >> 31 == 1;
+            let signed = insn >> 10 & 0x3f == 3;
+            let rm = insn >> 16 & 0x1f;
+            let rn = insn >> 5 & 0x1f;
+            let rd = insn & 0x1f;
+            self.load_operand(SCRATCH2, Operand::Reg(rm), w); // divisor
+            self.e.push(RAX);
+            self.e.push(RDX);
+            self.load_operand(RAX, Operand::Reg(rn), w); // dividend
+            let zero = self.e.new_label();
+            let done = self.e.new_label();
+            self.e.alu_rr(0x85, SCRATCH2, SCRATCH2, w);
+            self.e.jcc_label(0x4, zero); // divisor == 0 -> result 0
+            if signed {
+                // INT_MIN / -1 wraps on ARM, traps on x86: special-case.
+                let normal = self.e.new_label();
+                self.e.cmp_ri(SCRATCH2, -1, w);
+                self.e.jcc_label(0x5, normal); // jne
+                if w {
+                    self.e.mov_ri64(SCRATCH1, i64::MIN as u64);
+                    self.e.alu_rr(0x39, RAX, SCRATCH1, true); // cmp
+                } else {
+                    self.e.cmp_ri(RAX, i32::MIN, false);
+                }
+                self.e.jcc_label(0x4, done); // je: rax already INT_MIN
+                self.e.place(normal);
+                self.e.sign_extend_rax(w);
+                self.e.div_r(7, SCRATCH2, w); // idiv
+            } else {
+                self.e.xor_rr(RDX, RDX, w);
+                self.e.div_r(6, SCRATCH2, w); // div
+            }
+            self.e.jmp_label(done);
+            self.e.place(zero);
+            self.e.xor_rr(RAX, RAX, w);
+            self.e.place(done);
+            self.e.mov_rr(SCRATCH1, RAX, w);
+            self.e.pop(RDX);
+            self.e.pop(RAX);
+            let dst = self.dst_reg(Operand::Reg(rd));
+            self.e.mov_rr(dst, SCRATCH1, w);
+            self.store_back(Operand::Reg(rd));
         }
 
         /// Set x86 flags so ZF=1 iff ARM condition `cond` holds, given
@@ -1897,6 +2928,26 @@ mod compiler {
         }
     }
 
+    fn is_fp_form(insn: u32) -> bool {
+        insn & 0x7f00_0000 == 0x1e00_0000
+            || insn & 0x7f00_0000 == 0x1f00_0000
+            || insn & 0x3e00_0000 == 0x2c00_0000
+            || insn & 0x3f00_0000 == 0x3d00_0000
+            || insn & 0x3f00_0000 == 0x3c00_0000
+    }
+
+    /// AArch64 FPExpandImm (same decoding as the interpreter).
+    fn fp_expand_imm(imm8: u8) -> f64 {
+        let sign = u64::from(imm8 >> 7) << 63;
+        let exp = if imm8 >> 6 & 1 == 1 {
+            0x4000_0000_0000_0000u64
+        } else {
+            0x3fc0_0000_0000_0000
+        };
+        let frac = u64::from(imm8 & 0x3f) << 48;
+        f64::from_bits(sign | exp | frac)
+    }
+
     fn sign_extend(value: u64, bits: u32) -> i64 {
         let shift = 64 - bits;
         ((value << shift) as i64) >> shift
@@ -1945,8 +2996,13 @@ mod tests {
     /// x30 = HALT_ADDRESS so RET halts, and ends with SVC #0 unless it
     /// returns.
     fn differential(program: &[u32]) -> (Cpu, Jit) {
+        differential_init(program, |_| {})
+    }
+
+    fn differential_init(program: &[u32], init: impl Fn(&mut Cpu)) -> (Cpu, Jit) {
         let mut cpu = Cpu::new(BASE, BASE + RAM as u64);
         cpu.x[30] = HALT_ADDRESS;
+        init(&mut cpu);
         let mut jit = Jit::with_program(cpu.clone(), BASE, program, RAM);
         let jit_result = jit.run(1_000_000);
 
@@ -1960,6 +3016,12 @@ mod tests {
         let interp_result = interp.run(1_000_000);
 
         assert_eq!(jit.cpu().x, interp.cpu.x, "registers diverge");
+        assert_eq!(jit.cpu().v, interp.cpu.v, "v registers diverge");
+        {
+            let mut buf = vec![0u8; RAM];
+            let _ = interp.memory.read_bytes(BASE, &mut buf);
+            assert_eq!(jit.ram(), buf.as_slice(), "ram diverges");
+        }
         assert_eq!(jit.cpu().sp, interp.cpu.sp, "sp diverges");
         assert_eq!(
             jit.cpu().nzcv,
@@ -2071,9 +3133,9 @@ mod tests {
 
     #[test]
     fn fallback_for_unsupported_then_continues() {
-        // FP instruction (fadd s0,s0,s0 = 0x1e222800) is outside the JIT
-        // subset; interpreter executes it, JIT resumes after.
-        let program = [movz64(0, 5), 0x1e22_2800, add_imm64(0, 0, 37), RET];
+        // NEON instruction (add v0.16b, v0.16b, v0.16b) is outside the
+        // JIT subset; interpreter executes it, JIT resumes after.
+        let program = [movz64(0, 5), 0x4e20_8400, add_imm64(0, 0, 37), RET];
         let (cpu, jit) = differential(&program);
         assert_eq!(cpu.x[0], 42);
         assert!(jit.stats().fallbacks >= 1);
@@ -2138,6 +3200,233 @@ mod tests {
         assert_eq!(cpu.x[3], 3, "tbz not taken falls through");
     }
 
+    #[test]
+    fn pairs_indexed_and_register_offset() {
+        // Pair encodings verified against clang (see crate history):
+        // stp x0,x1,[x2,#16]=0xa9010440, ldp x0,x1,[x2]=0xa9400440,
+        // stp x0,x1,[sp,#-32]!=0xa9be07e0, ldpsw x0,x1,[x2,#8]=0x69410440.
+        let pair = |opc: u32, mode: u32, load: u32, imm7: i32, rt2: u32, rn: u32, rt: u32| {
+            (opc << 30)
+                | 0x2800_0000
+                | (mode << 23)
+                | (load << 22)
+                | (((imm7 as u32) & 0x7f) << 15)
+                | (rt2 << 10)
+                | (rn << 5)
+                | rt
+        };
+        let program = [
+            pair(2, 2, 0, 2, 1, 2, 0),   // stp x0,x1,[x2,#16]
+            pair(2, 2, 1, 2, 4, 2, 3),   // ldp x3,x4,[x2,#16]
+            pair(2, 3, 0, -4, 1, 31, 0), // stp x0,x1,[sp,#-32]!
+            pair(2, 1, 1, 4, 6, 31, 5),  // ldp x5,x6,[sp],#32
+            pair(0, 2, 0, 0, 1, 2, 0),   // stp w0,w1,[x2]
+            pair(1, 2, 1, 0, 8, 2, 7),   // ldpsw x7,x8,[x2]
+            pair(0, 1, 1, 2, 10, 2, 9),  // ldp w9,w10,[x2],#8 (post)
+            0xf85f_802b,                 // ldur x11,[x1,#-8] -> x1 set below
+            RET,
+        ];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.x[0] = 0xffff_ffff_ffff_fffb; // -5
+            cpu.x[1] = BASE + 0x2008;
+            cpu.x[2] = BASE + 0x2000;
+        });
+        assert_eq!(cpu.x[3], cpu.x[0]);
+        assert_eq!(cpu.x[5], cpu.x[0]);
+        assert_eq!(cpu.x[7], cpu.x[0], "ldpsw sign-extends");
+        assert_eq!(cpu.sp, BASE + RAM as u64, "sp restored by post-index");
+        assert_eq!(cpu.x[2], BASE + 0x2008, "post-index writeback");
+        assert_eq!(
+            cpu.x[11], 0x0001_2008_ffff_fffb,
+            "ldur reads stored w0/w1 pair"
+        );
+
+        // Unscaled/pre/post/register-offset single forms.
+        // ldur x0,[x1,#-8]=0xf85f8020 stur w0,[x1,#4]=0xb8004020
+        // ldr x0,[x1,#8]!=0xf8408c20 str x0,[x1],#-8=0xf81f8420
+        // ldr x0,[x1,x2]=0xf8626820 ldr x0,[x1,w2,uxtw #3]=0xf8625820
+        // ldr x0,[x1,w2,sxtw]=0xf862c820 strb w0,[x1,x2]=0x38227820
+        let program = [
+            0xf900_0020, // str x0,[x1] (unsigned, setup)
+            0xb800_4020, // stur w0,[x1,#4]
+            0xf85f_8023, // ldur x3,[x1,#-8] (zeros)
+            0xf840_8c24, // ldr x4,[x1,#8]!  (x1 += 8)
+            0xf81f_8425, // str x5,[x1],#-8 (x1 -= 8)
+            0xf862_6826, // ldr x6,[x1,x2]   x2=0
+            0xf862_5827, // ldr x7,[x1,w2,uxtw #3]
+            0xf862_c828, // ldr x8,[x1,w2,sxtw]
+            0x3822_7820, // strb w0,[x1,x2]
+            0x3862_6829, // ldrb w9,[x1,x2]
+            RET,
+        ];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.x[0] = 0x1122_3344_5566_7788;
+            cpu.x[1] = BASE + 0x2000;
+            cpu.x[2] = 0;
+            cpu.x[5] = 0x99;
+        });
+        assert_eq!(
+            cpu.x[6], 0x5566_7788_5566_7788,
+            "stur w0 overwrote high half"
+        );
+        assert_eq!(cpu.x[9], 0x88);
+        assert_eq!(cpu.x[1], BASE + 0x2000);
+    }
+
+    #[test]
+    fn fp_scalar_arithmetic_and_memory() {
+        let two_src = |double: bool, opc: u32, rm: u32, rn: u32, rd: u32| {
+            0x1e20_0800 | (u32::from(double) << 22) | (rm << 16) | (opc << 12) | (rn << 5) | rd
+        };
+        let program = [
+            two_src(false, 2, 2, 1, 0), // fadd s0,s1,s2
+            two_src(true, 3, 4, 3, 5),  // fsub d5,d3,d4
+            two_src(false, 0, 2, 1, 6), // fmul s6,s1,s2
+            two_src(true, 1, 4, 3, 7),  // fdiv d7,d3,d4
+            0x1e20_4028,                // fmov s8,s1
+            0x1e22_c029,                // fcvt d9,s1
+            0x1e62_402a,                // fcvt s10,d1 (d1 = bits of s1 pair)
+            0x1e27_00eb,                // fmov s11,w7
+            0x1e26_012c,                // fmov w12,s9? (rn=9) -> formula below
+            0xbd00_0040,                // str s0,[x2]
+            0xfd00_0441,                // str d1,[x2,#8]
+            0x3d80_0042,                // str q2,[x2]
+            0x3dc0_044d,                // ldr q13,[x2,#16]
+            0xbd40_045e,                // ldr s14,[x2,#4]
+            0x1f02_0c20,                // fmadd s0,s1,s2,s3
+            0x1f42_8c20,                // fmsub d0,d1,d2,d3
+            RET,
+        ];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.v[1] = u128::from(1.5f32.to_bits());
+            cpu.v[2] = u128::from(2.25f32.to_bits()) | (0xdead_beefu128 << 64);
+            cpu.v[3] = u128::from(3.5f64.to_bits());
+            cpu.v[4] = u128::from(0.5f64.to_bits());
+            cpu.x[2] = BASE + 0x2000;
+            cpu.x[7] = u64::from(9.25f32.to_bits());
+        });
+        assert_eq!(cpu.v[0] as u64, 3.5f64.to_bits(), "fmsub d0 = d3 - tiny*d2");
+    }
+
+    #[test]
+    fn fp_conversions_saturate() {
+        let conv = |sf: bool, double: bool, rmode: u32, opc: u32, rn: u32, rd: u32| {
+            (u32::from(sf) << 31)
+                | 0x1e00_0000
+                | (u32::from(double) << 22)
+                | (1 << 21)
+                | (rmode << 19)
+                | (opc << 16)
+                | (rn << 5)
+                | rd
+        };
+        let program = [
+            conv(false, false, 3, 0, 1, 0), // fcvtzs w0,s1 (-1.5 -> -1)
+            conv(true, true, 3, 0, 2, 1),   // fcvtzs x1,d2 (1e30 -> MAX)
+            conv(false, true, 3, 1, 2, 2),  // fcvtzu w2,d2 (-> u32MAX)
+            conv(true, false, 3, 1, 3, 3),  // fcvtzu x3,s3 (NaN -> 0)
+            conv(true, true, 3, 1, 4, 4),   // fcvtzu x4,d4 (1.5e19 > 2^63)
+            conv(false, false, 0, 2, 5, 5), // scvtf s5,w5
+            conv(true, true, 0, 2, 6, 6),   // scvtf d6,x6
+            conv(false, false, 0, 3, 6, 7), // ucvtf s7,x6 (sf=0? w6)
+            conv(true, false, 0, 3, 6, 8),  // ucvtf s8,x6 (u64 large)
+            RET,
+        ];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.v[1] = u128::from((-1.5f32).to_bits());
+            cpu.v[2] = u128::from(1e30f64.to_bits());
+            cpu.v[3] = u128::from(f32::NAN.to_bits());
+            cpu.v[4] = u128::from(1.5e19f64.to_bits());
+            cpu.x[5] = (-7i64) as u64;
+            cpu.x[6] = u64::MAX - 1;
+        });
+        assert_eq!(cpu.x[0] as u32, (-1i32) as u32);
+        assert_eq!(cpu.x[1], i64::MAX as u64);
+        assert_eq!(cpu.x[2], u64::from(u32::MAX));
+        assert_eq!(cpu.x[3], 0);
+        assert_eq!(cpu.x[4], 15_000_000_000_000_000_000);
+    }
+
+    #[test]
+    fn fcmp_sets_nzcv() {
+        // fcmp s0,s1 = 0x1e212000; fcmp d0,#0.0 = 0x1e602008.
+        for (a, b) in [(1.0f32, 2.0f32), (2.0, 1.0), (1.0, 1.0), (f32::NAN, 1.0)] {
+            let program = [0x1e21_2000, RET];
+            differential_init(&program, |cpu| {
+                cpu.v[0] = u128::from(a.to_bits());
+                cpu.v[1] = u128::from(b.to_bits());
+            });
+        }
+        let program = [0x1e60_2008, RET];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.v[0] = u128::from((-0.0f64).to_bits());
+        });
+        assert!(cpu.nzcv.z && cpu.nzcv.c && !cpu.nzcv.n && !cpu.nzcv.v);
+    }
+
+    #[test]
+    fn csel_and_div() {
+        let program = [
+            cmp_reg64(0, 1), // x0=5 x1=5 -> EQ
+            0x9a82_0023,     // csel x3,x1,x2,eq
+            0x9a82_1424,     // csinc x4,x1,x2,ne (false: x2+1)
+            0xda82_b025,     // csinv x5,x1,x2,lt (false: !x2)
+            0xda82_a426,     // csneg x6,x1,x2,ge (true: x1)
+            0x9ac2_0827,     // udiv x7,x1,x2 (5/9=0)
+            0x9ac2_0c28,     // sdiv x8,x1,x2
+            0x9ac9_0829,     // udiv x9,x1,x9 (divisor x9=0 -> 0)
+            RET,
+        ];
+        let (cpu, _jit) = differential_init(&program, |cpu| {
+            cpu.x[0] = 5;
+            cpu.x[1] = 5;
+            cpu.x[2] = 9;
+        });
+        assert_eq!(cpu.x[3], 5);
+        assert_eq!(cpu.x[4], 10);
+        assert_eq!(cpu.x[5], !9);
+        assert_eq!(cpu.x[6], 5);
+        assert_eq!(cpu.x[9], 0, "division by zero yields zero");
+
+        // INT_MIN / -1 wraps to INT_MIN architecturally. (The
+        // interpreter currently returns 0 here via checked_div, so
+        // this case is asserted on the JIT alone, not differentially.)
+        let program = [0x9ac2_0c20, RET]; // sdiv x0,x1,x2
+        let mut cpu = Cpu::new(BASE, BASE + RAM as u64);
+        cpu.x[30] = HALT_ADDRESS;
+        cpu.x[1] = i64::MIN as u64;
+        cpu.x[2] = u64::MAX;
+        let mut jit = Jit::with_program(cpu, BASE, &program, RAM);
+        assert_eq!(jit.run(100).outcome, JitOutcome::Halted);
+        assert_eq!(jit.cpu().x[0], i64::MIN as u64);
+    }
+
+    #[test]
+    fn host_stub_exit_and_resume() {
+        // bl stub; movz x0,#42; ret; stub: svc #0 (never executed)
+        let stub = BASE + 0x100;
+        let bl_off = ((stub - BASE) / 4) as u32;
+        let mut program = vec![0x9400_0000 | bl_off, movz64(0, 42), RET];
+        program.resize(0x40, 0xd503_201f); // nop padding to stub
+        program.push(svc(0));
+        let mut cpu = Cpu::new(BASE, BASE + RAM as u64);
+        cpu.x[30] = HALT_ADDRESS;
+        let mut jit = Jit::with_program(cpu, BASE, &program, RAM);
+        jit.register_stub_range(stub, stub + 0x40);
+        let result = jit.run(1000);
+        assert_eq!(result.outcome, JitOutcome::HostStub { pc: stub });
+        assert_eq!(jit.cpu().pc, stub);
+        assert_eq!(jit.cpu().x[30], BASE + 4, "x30 is the return address");
+        // Caller dispatches host fn (here: set x0) and resumes at x30.
+        jit.cpu_mut().x[0] = 7;
+        jit.cpu_mut().pc = jit.cpu().x[30];
+        jit.cpu_mut().x[30] = HALT_ADDRESS; // caller's own return addr
+        let result = jit.run(1000);
+        assert_eq!(result.outcome, JitOutcome::Halted);
+        assert_eq!(jit.cpu().x[0], 42);
+        assert_eq!(jit.stats().stub_exits, 1);
+    }
+
     /// Benchmark: 10M iterations x 3 instructions = 30M guest insns.
     /// Run with: cargo test -- --ignored --nocapture bench
     #[test]
@@ -2191,5 +3480,65 @@ mod tests {
             interp_secs
         );
         println!("Speedup: {:.1}x", interp_secs / jit_secs);
+    }
+
+    /// Mixed integer/FP/memory benchmark.
+    /// Run with: cargo test -- --ignored --nocapture bench_mixed
+    #[test]
+    #[ignore = "benchmark, run explicitly"]
+    fn bench_mixed() {
+        let n: u32 = 5_000_000;
+        // x0=0 x1=n x2=BASE+0x2000 s1=1.0
+        // loop: fadd s0,s0,s1; str s0,[x2]; ldr s3,[x2];
+        //       add x0,x0,#1; subs x1,x1,#1; b.ne loop; ret
+        let movk = |rd: u32, imm16: u32, hw: u32| 0xf280_0000 | (hw << 21) | (imm16 << 5) | rd;
+        let program = [
+            movz64(0, 0),
+            movz64(1, n & 0xffff),
+            movk(1, n >> 16, 1),
+            0x1e22_2800, // fadd s0,s0,s1
+            0xbd00_0040, // str s0,[x2]
+            0xbd40_0043, // ldr s3,[x2]
+            add_imm64(0, 0, 1),
+            subs_imm64(1, 1, 1),
+            b_cond(0b0001, -5),
+            RET,
+        ];
+        let insns = f64::from(n) * 6.0 + 4.0;
+        let mut cpu = Cpu::new(BASE, BASE + RAM as u64);
+        cpu.x[30] = HALT_ADDRESS;
+        cpu.x[2] = BASE + 0x2000;
+        cpu.v[1] = u128::from(1.0f32.to_bits());
+
+        let mut jit = Jit::with_program(cpu.clone(), BASE, &program, RAM);
+        let t = Instant::now();
+        let result = jit.run(u64::MAX / 2);
+        let jit_secs = t.elapsed().as_secs_f64();
+        assert_eq!(result.outcome, JitOutcome::Halted);
+        assert_eq!(jit.cpu().x[0], u64::from(n));
+        println!(
+            "JIT mixed: {:.1} MIPS ({:.3}s for {:.0} insns)",
+            insns / jit_secs / 1e6,
+            jit_secs,
+            insns
+        );
+
+        let mut memory = Memory::new();
+        let mut bytes = vec![0u8; RAM];
+        for (i, insn) in program.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&insn.to_le_bytes());
+        }
+        memory.map_bytes(BASE, bytes, Permissions::RWX).unwrap();
+        let mut interp = Interpreter::new(cpu, memory);
+        let t = Instant::now();
+        let result = interp.run(u64::MAX / 2);
+        let interp_secs = t.elapsed().as_secs_f64();
+        assert_eq!(result.outcome, StepOutcome::Halted);
+        println!(
+            "Interpreter mixed: {:.1} MIPS ({:.3}s), speedup {:.1}x",
+            insns / interp_secs / 1e6,
+            interp_secs,
+            interp_secs / jit_secs
+        );
     }
 }
