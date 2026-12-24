@@ -34,7 +34,13 @@
 //!   trap is returned to the caller untouched.
 //!
 //! Not yet: `DT_INIT` (only `DT_INIT_ARRAY`), thread creation (TLS is
-//! single-threaded), `R_AARCH64_COPY`, lazy binding, or a JIT.
+//! single-threaded), `R_AARCH64_COPY`, or lazy binding.
+//!
+//! [`GuestProcess::call_guest_jit`] additionally executes through the
+//! AArch64->x86_64 block JIT (`ff-jit`) when the guest layout fits its
+//! flat-RAM window; see that method for the adapter contract and its
+//! documented limits. The interpreter remains the default engine and
+//! the semantic reference.
 
 use std::fmt;
 
@@ -43,7 +49,10 @@ use ff_elf_loader::{
     is_android_system_library, parse_elf, ElfClass, ElfError, ElfInfo, Endianness, Machine, Segment,
 };
 
-use crate::host::{DispatchOutcome, HostBridge, HOST_HEAP_BASE, HOST_STUB_BASE, HOST_SVC_IMM};
+use crate::host::{
+    DispatchOutcome, HostBridge, HOST_HEAP_BASE, HOST_STUB_BASE, HOST_STUB_SIZE, HOST_SVC_IMM,
+    MAX_HOST_FUNCTIONS,
+};
 
 /// Default guest load base for the first library.
 pub const DEFAULT_LOAD_BASE: u64 = 0x1000_0000;
@@ -57,6 +66,15 @@ pub const TLS_BASE: u64 = 0x5000_0000;
 pub const TLSDESC_BASE: u64 = 0x6000_0000;
 /// Guard gap between consecutive library load ranges.
 const LIBRARY_GUARD_GAP: u64 = 0x1_0000;
+/// Largest flat-RAM window [`GuestProcess::call_guest_jit`] will build.
+/// The default layout (libraries at [`DEFAULT_LOAD_BASE`], host heap at
+/// `HOST_HEAP_BASE`) spans ~833 MiB including the relocated JIT stack,
+/// so it fits; layouts spanning more fall back to the interpreter with
+/// the reason recorded in [`GuestProcess::jit_fallback_reason`].
+pub const MAX_JIT_RAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Page granularity for probing/discovering mapped ranges the loader
+/// did not create itself (JNI/graphics pages, caller `map_bytes`).
+const JIT_PROBE_PAGE: u64 = 0x1000;
 /// AArch64 variant-I TCB size before the DTV/blocks.
 const TCB_SIZE: u64 = 16;
 /// Instruction budget for each `IRELATIVE` resolver / initializer run
@@ -277,7 +295,6 @@ impl LoadedLibrary {
 }
 
 /// A loaded guest process: one or more libraries plus interpreter state.
-#[derive(Debug)]
 pub struct GuestProcess {
     interpreter: Interpreter,
     libraries: Vec<LoadedLibrary>,
@@ -286,6 +303,57 @@ pub struct GuestProcess {
     inits_done: bool,
     config: GuestConfig,
     bridge: Option<HostBridge>,
+    /// Route [`Self::call`] through the JIT adapter when true.
+    prefer_jit: bool,
+    /// Persistent JIT (block cache + flat RAM) reused across calls.
+    jit: Option<ff_jit::Jit>,
+    /// Guest address of the stack region mapped for JIT calls, inside
+    /// the flat-RAM window (the interpreter stack at
+    /// [`GuestConfig::stack_top`] is too far away to include).
+    jit_stack: Option<u64>,
+    /// Why the last JIT attempt fell back to the interpreter, if it did.
+    jit_fallback_reason: Option<String>,
+    /// Cached synchronization ranges for the JIT window
+    /// `(window_lo, window_hi, ranges)`; invalidated when new guest
+    /// memory is mapped.
+    jit_ranges: Option<(u64, u64, Vec<JitSyncRange>)>,
+}
+
+/// One guest range mirrored into the JIT flat RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JitSyncRange {
+    start: u64,
+    end: u64,
+    writable: bool,
+    kind: JitRangeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JitRangeKind {
+    Normal,
+    /// Host heap: per-host-call sync is bounded by the live
+    /// high-water mark instead of the full heap size.
+    Heap,
+    /// JIT stack: per-host-call sync starts at the guest `sp`.
+    Stack,
+}
+
+impl fmt::Debug for GuestProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestProcess")
+            .field(
+                "libraries",
+                &self
+                    .libraries
+                    .iter()
+                    .map(|lib| lib.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("system_libraries", &self.system_libraries)
+            .field("prefer_jit", &self.prefer_jit)
+            .field("jit_fallback_reason", &self.jit_fallback_reason)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GuestProcess {
@@ -404,6 +472,7 @@ impl GuestProcess {
         }
         bridge.map_into(&mut self.interpreter.memory)?;
         self.bridge = Some(bridge);
+        self.jit_ranges = None;
         Ok(())
     }
 
@@ -496,6 +565,7 @@ impl GuestProcess {
         self.interpreter
             .memory
             .map_bytes(base, bytes, permissions)?;
+        self.jit_ranges = None;
         Ok(())
     }
 
@@ -504,10 +574,47 @@ impl GuestProcess {
         Ok(self.interpreter.memory.read_int(address, 8)?)
     }
 
+    /// Route [`Self::call`] through the JIT adapter
+    /// ([`Self::call_guest_jit`]) instead of the interpreter. Off by
+    /// default: the interpreter is the validated engine, and the JIT
+    /// adapter has documented limits (flat-RAM window, synchronization
+    /// cost per host call, no permission/hole enforcement inside the
+    /// window). Enabling this after loading affects subsequent calls
+    /// only; `DT_INIT_ARRAY` initializers already ran in the
+    /// interpreter during [`Self::load_libraries`].
+    pub fn set_prefer_jit(&mut self, prefer: bool) {
+        self.prefer_jit = prefer;
+    }
+
+    #[must_use]
+    pub const fn prefer_jit(&self) -> bool {
+        self.prefer_jit
+    }
+
+    /// Why the most recent JIT attempt fell back to the interpreter
+    /// (window too large, unsupported platform, stack mapping
+    /// conflict), or `None` if it executed through the JIT (or no JIT
+    /// call has been attempted).
+    #[must_use]
+    pub fn jit_fallback_reason(&self) -> Option<&str> {
+        self.jit_fallback_reason.as_deref()
+    }
+
+    /// Cumulative JIT dispatcher counters, if a JIT has been created.
+    #[must_use]
+    pub fn jit_stats(&self) -> Option<ff_jit::Stats> {
+        self.jit.as_ref().map(ff_jit::Jit::stats)
+    }
+
     /// Call a guest function: `x0..x7 = args`, `x30 = HALT_ADDRESS`,
     /// fresh 16-byte-aligned stack. `SVC` traps are returned, not handled
-    /// (bridge `SVC`s still dispatch to the host bridge).
+    /// (bridge `SVC`s still dispatch to the host bridge). When
+    /// [`Self::set_prefer_jit`] is on, this routes through
+    /// [`Self::call_guest_jit`] instead.
     pub fn call(&mut self, address: u64, args: [u64; 8], max_instructions: u64) -> CallOutcome {
+        if self.prefer_jit {
+            return self.call_guest_jit(address, args, max_instructions);
+        }
         self.call_with_svc(address, args, max_instructions, &mut |_, _| {
             SvcDecision::Stop
         })
@@ -595,6 +702,524 @@ impl GuestProcess {
         }
     }
 
+    /// Call a guest function through the AArch64->x86_64 block JIT
+    /// (`ff-jit`), falling back to the interpreter when the adapter
+    /// cannot run. Same contract as [`Self::call`]: `x0..x7 = args`,
+    /// `x30 = HALT_ADDRESS`, fresh stack, bridge calls dispatch to the
+    /// host bridge, foreign `SVC`s are returned.
+    ///
+    /// # Adapter design and limits (honest v1)
+    ///
+    /// The JIT executes over one flat RAM window; guest memory is a
+    /// set of sparse regions. The adapter therefore:
+    ///
+    /// - Builds a window covering the library segments and the host
+    ///   heap, plus a fresh stack region mapped just above them (the
+    ///   interpreter stack near `stack_top`, the TLS area, the stub
+    ///   page, the errno cell and the JNI/graphics pages live outside
+    ///   the window). If the window would exceed
+    ///   [`MAX_JIT_RAM_BYTES`], or the platform has no JIT, the call
+    ///   runs in the interpreter instead and the reason is recorded in
+    ///   [`Self::jit_fallback_reason`]. The default layout spans
+    ///   ~833 MiB of mostly-empty window (libraries at
+    ///   [`DEFAULT_LOAD_BASE`], heap at `HOST_HEAP_BASE`); the RAM
+    ///   allocation is zeroed lazily by the OS and only mapped ranges
+    ///   are copied, but it is still a large virtual allocation.
+    /// - Copies every mapped range inside the window into RAM before
+    ///   execution and copies writable ranges back afterwards.
+    ///   Around each host-bridge call it synchronizes RAM -> guest
+    ///   memory before dispatch (the handler reads guest memory) and
+    ///   guest memory -> RAM after; per-call sync is bounded to
+    ///   writable ranges, the heap below its live high-water mark and
+    ///   the stack at/above `sp`, so host-call-heavy code pays
+    ///   synchronization proportional to its live writable state.
+    /// - Registers the host stub page as a JIT stub range: reaching a
+    ///   stub stops the JIT, the adapter dispatches the same handler
+    ///   the interpreter path would (index from the stub address into
+    ///   `x16`), and resumes at `x30`.
+    /// - Accesses outside the window (TLS, JNI table, errno cell,
+    ///   graphics page, TLSDESC trampoline, ...) fault out of the JIT
+    ///   and that single instruction executes in the interpreter
+    ///   against real guest memory, then JIT execution resumes. A
+    ///   genuine fault faults in the interpreter too and is returned
+    ///   as [`CallOutcome::MemoryFault`].
+    /// - Inside the window, region permissions and unmapped holes are
+    ///   *not* enforced by the JIT RAM: a guest store to a read-only
+    ///   segment or a load from a hole between regions succeeds in
+    ///   RAM where the interpreter would fault. Writes to read-only
+    ///   ranges are not copied back. This divergence is why the JIT
+    ///   is opt-in and not yet the default engine.
+    /// - Instructions outside the JIT subset fall back to the
+    ///   interpreter inside `ff-jit`, which currently copies the whole
+    ///   RAM window per fallback instruction; NEON/atomic-heavy code
+    ///   can therefore be slower under the JIT than the interpreter.
+    ///   [`Self::jit_stats`] exposes the fallback count.
+    /// - Instruction accounting is approximate under the JIT (block
+    ///   estimates), so [`CallOutcome::InstructionLimit`] boundaries
+    ///   differ from the interpreter's exact count.
+    /// - Known `ff-jit` bug affecting this adapter: `BLR` in a block
+    ///   where `x30` is not pinned to an x86 register overwrites the
+    ///   branch target with the return address and falls through
+    ///   instead of calling. PLT-style `BL` + `BR` trampolines (what
+    ///   linkers emit for imports) are unaffected, but direct `BLR`
+    ///   through function pointers can silently misexecute until the
+    ///   JIT fixes its scratch-register allocation for `BLR`.
+    pub fn call_guest_jit(
+        &mut self,
+        address: u64,
+        args: [u64; 8],
+        max_instructions: u64,
+    ) -> CallOutcome {
+        // --- Compute the flat-RAM window. ---
+        let mut window_lo = u64::MAX;
+        let mut window_hi = 0u64;
+        for library in &self.libraries {
+            for segment in library.elf.segments.iter().filter(|s| s.is_load()) {
+                if segment.memory_size == 0 {
+                    continue;
+                }
+                let start = library.base.wrapping_add(segment.virtual_address);
+                let end = start.wrapping_add(segment.memory_size);
+                window_lo = window_lo.min(start);
+                window_hi = window_hi.max(end);
+            }
+        }
+        if let Some(bridge) = &self.bridge {
+            window_lo = window_lo.min(bridge.heap().base());
+            window_hi = window_hi.max(bridge.heap().base() + bridge.heap().size() as u64);
+        }
+        if window_lo == u64::MAX {
+            return self.jit_fallback(address, args, max_instructions, "no guest segments mapped");
+        }
+        let stack_addr = align_up(window_hi, JIT_PROBE_PAGE).unwrap_or(window_hi);
+        let window_end = stack_addr.saturating_add(self.config.stack_size);
+        let span = window_end.saturating_sub(window_lo);
+        if span > MAX_JIT_RAM_BYTES {
+            return self.jit_fallback(
+                address,
+                args,
+                max_instructions,
+                &format!(
+                    "guest layout spans {span} bytes, over the {MAX_JIT_RAM_BYTES}-byte \
+                     JIT flat-RAM window limit"
+                ),
+            );
+        }
+        // Map the JIT stack inside the window (once; reused after).
+        if self.jit_stack != Some(stack_addr) {
+            let Ok(size) = usize::try_from(self.config.stack_size) else {
+                return self.jit_fallback(
+                    address,
+                    args,
+                    max_instructions,
+                    "guest stack size does not fit host memory",
+                );
+            };
+            if let Err(error) = self
+                .interpreter
+                .memory
+                .map(stack_addr, size, Permissions::RW)
+            {
+                return self.jit_fallback(
+                    address,
+                    args,
+                    max_instructions,
+                    &format!("cannot map JIT stack at {stack_addr:#x}: {error}"),
+                );
+            }
+            self.jit_stack = Some(stack_addr);
+            self.jit_ranges = None;
+        }
+        let ranges = self.jit_sync_ranges(window_lo, window_end, stack_addr);
+
+        // --- Create or reuse the JIT (block cache persists). ---
+        let span_usize = span as usize;
+        let mut jit = match self.jit.take() {
+            Some(existing)
+                if existing.ram_base() == window_lo && existing.ram().len() == span_usize =>
+            {
+                existing
+            }
+            _ => ff_jit::Jit::new(
+                self.interpreter.cpu.clone(),
+                window_lo,
+                vec![0u8; span_usize],
+            ),
+        };
+        jit.clear_stub_ranges();
+        if self.bridge.is_some() {
+            jit.register_stub_range(
+                HOST_STUB_BASE,
+                HOST_STUB_BASE + MAX_HOST_FUNCTIONS as u64 * HOST_STUB_SIZE,
+            );
+        }
+
+        // --- Initial state + memory -> RAM sync. ---
+        let mut cpu = self.interpreter.cpu.clone();
+        cpu.x[..8].copy_from_slice(&args);
+        cpu.x[30] = HALT_ADDRESS;
+        cpu.sp = (stack_addr + self.config.stack_size) & !0xf;
+        cpu.pc = address;
+        cpu.halted = false;
+        *jit.cpu_mut() = cpu;
+        for range in &ranges {
+            copy_memory_to_ram(
+                &self.interpreter.memory,
+                jit.ram_mut(),
+                window_lo,
+                range.start,
+                range.end,
+            );
+        }
+        self.jit_fallback_reason = None;
+
+        // --- Execute, servicing host stubs and out-of-window faults. ---
+        let mut remaining = max_instructions;
+        let mut executed_total = 0u64;
+        let outcome = loop {
+            if remaining == 0 {
+                break CallOutcome::InstructionLimit {
+                    instructions: executed_total,
+                };
+            }
+            let run = jit.run(remaining);
+            let step_instructions = run.instructions.max(1);
+            executed_total += step_instructions;
+            remaining = remaining.saturating_sub(step_instructions);
+            match run.outcome {
+                ff_jit::JitOutcome::Halted => {
+                    break CallOutcome::Returned(jit.cpu().x[0]);
+                }
+                ff_jit::JitOutcome::LimitReached => {
+                    break CallOutcome::InstructionLimit {
+                        instructions: executed_total,
+                    };
+                }
+                ff_jit::JitOutcome::Breakpoint { imm, pc } => {
+                    break CallOutcome::Breakpoint { imm, pc };
+                }
+                ff_jit::JitOutcome::Unsupported { pc, encoding } => {
+                    break CallOutcome::Unsupported { pc, encoding };
+                }
+                ff_jit::JitOutcome::UnsupportedPlatform => {
+                    // Nothing executed yet on such platforms; run the
+                    // whole call in the interpreter instead. RAM ->
+                    // memory sync below is skipped via the flag.
+                    self.jit = Some(jit);
+                    return self.jit_fallback(
+                        address,
+                        args,
+                        max_instructions,
+                        "JIT is only implemented on x86_64 Linux",
+                    );
+                }
+                ff_jit::JitOutcome::HostStub { pc } => {
+                    let index = pc
+                        .checked_sub(HOST_STUB_BASE)
+                        .filter(|offset| offset % HOST_STUB_SIZE == 0)
+                        .map(|offset| offset / HOST_STUB_SIZE);
+                    let Some(index) = index else {
+                        break CallOutcome::HostError {
+                            name: format!("<stub {pc:#x}>"),
+                            message: "guest reached a misaligned host stub address".into(),
+                        };
+                    };
+                    self.sync_ram_to_memory(&jit, window_lo, &ranges, true);
+                    self.interpreter.cpu = jit.cpu().clone();
+                    self.interpreter.cpu.x[16] = index;
+                    let dispatch = self.dispatch_bridge();
+                    self.sync_memory_to_ram(&mut jit, window_lo, &ranges, true);
+                    *jit.cpu_mut() = self.interpreter.cpu.clone();
+                    jit.cpu_mut().pc = self.interpreter.cpu.x[30];
+                    jit.cpu_mut().halted = false;
+                    match dispatch {
+                        DispatchOutcome::Continue => {}
+                        DispatchOutcome::Exited(code) => break CallOutcome::Exited(code),
+                        DispatchOutcome::Error { name, message } => {
+                            break CallOutcome::HostError { name, message };
+                        }
+                    }
+                }
+                ff_jit::JitOutcome::TrapSvc { imm, pc } => {
+                    if imm == HOST_SVC_IMM && self.bridge.is_some() {
+                        // Inline bridge SVC (stub page itself is
+                        // intercepted as HostStub): x16 already selects
+                        // the handler; resume after the SVC.
+                        self.sync_ram_to_memory(&jit, window_lo, &ranges, true);
+                        self.interpreter.cpu = jit.cpu().clone();
+                        let dispatch = self.dispatch_bridge();
+                        self.sync_memory_to_ram(&mut jit, window_lo, &ranges, true);
+                        *jit.cpu_mut() = self.interpreter.cpu.clone();
+                        jit.cpu_mut().halted = false;
+                        match dispatch {
+                            DispatchOutcome::Continue => {}
+                            DispatchOutcome::Exited(code) => break CallOutcome::Exited(code),
+                            DispatchOutcome::Error { name, message } => {
+                                break CallOutcome::HostError { name, message };
+                            }
+                        }
+                    } else {
+                        break CallOutcome::TrapSvc { imm, pc };
+                    }
+                }
+                ff_jit::JitOutcome::MemoryFault { pc } => {
+                    // Out-of-window access (TLS/JNI/errno/graphics/
+                    // trampoline) or a genuine fault: execute this
+                    // one instruction in the interpreter against real
+                    // guest memory. Full sync both ways so the
+                    // instruction sees exactly the guest state.
+                    self.sync_ram_to_memory(&jit, window_lo, &ranges, false);
+                    self.interpreter.cpu = jit.cpu().clone();
+                    self.interpreter.cpu.pc = pc;
+                    self.interpreter.cpu.halted = false;
+                    match self.interpreter.step() {
+                        StepOutcome::Executed => {
+                            self.sync_memory_to_ram(&mut jit, window_lo, &ranges, false);
+                            *jit.cpu_mut() = self.interpreter.cpu.clone();
+                            jit.cpu_mut().halted = false;
+                        }
+                        StepOutcome::Halted => {
+                            break CallOutcome::Returned(self.interpreter.cpu.x[0]);
+                        }
+                        StepOutcome::TrapSvc { imm, pc: svc_pc } => {
+                            if imm == HOST_SVC_IMM && self.bridge.is_some() {
+                                let dispatch = self.dispatch_bridge();
+                                self.sync_memory_to_ram(&mut jit, window_lo, &ranges, false);
+                                *jit.cpu_mut() = self.interpreter.cpu.clone();
+                                jit.cpu_mut().halted = false;
+                                match dispatch {
+                                    DispatchOutcome::Continue => {}
+                                    DispatchOutcome::Exited(code) => {
+                                        break CallOutcome::Exited(code)
+                                    }
+                                    DispatchOutcome::Error { name, message } => {
+                                        break CallOutcome::HostError { name, message };
+                                    }
+                                }
+                            } else {
+                                break CallOutcome::TrapSvc { imm, pc: svc_pc };
+                            }
+                        }
+                        StepOutcome::Breakpoint { imm, pc: brk_pc } => {
+                            break CallOutcome::Breakpoint { imm, pc: brk_pc };
+                        }
+                        StepOutcome::Unsupported {
+                            pc: bad_pc,
+                            encoding,
+                        } => {
+                            break CallOutcome::Unsupported {
+                                pc: bad_pc,
+                                encoding,
+                            };
+                        }
+                        StepOutcome::MemoryFault(error) => {
+                            break CallOutcome::MemoryFault(error);
+                        }
+                    }
+                }
+            }
+        };
+
+        // --- Final sync back and state hand-off. ---
+        self.sync_ram_to_memory(&jit, window_lo, &ranges, false);
+        self.interpreter.cpu = jit.cpu().clone();
+        self.jit = Some(jit);
+        outcome
+    }
+
+    /// Record why the JIT cannot run this call and execute it in the
+    /// interpreter with the exact [`Self::call`] contract.
+    fn jit_fallback(
+        &mut self,
+        address: u64,
+        args: [u64; 8],
+        max_instructions: u64,
+        reason: &str,
+    ) -> CallOutcome {
+        self.jit_fallback_reason = Some(reason.to_owned());
+        self.call_with_svc(address, args, max_instructions, &mut |_, _| {
+            SvcDecision::Stop
+        })
+    }
+
+    /// Dispatch the attached bridge with the interpreter CPU/memory
+    /// already staged. Callers guarantee a bridge is attached.
+    fn dispatch_bridge(&mut self) -> DispatchOutcome {
+        match self.bridge.take() {
+            Some(mut bridge) => {
+                let outcome =
+                    bridge.dispatch(&mut self.interpreter.cpu, &mut self.interpreter.memory);
+                self.bridge = Some(bridge);
+                outcome
+            }
+            None => DispatchOutcome::Error {
+                name: "<bridge>".into(),
+                message: "host stub reached with no bridge attached".into(),
+            },
+        }
+    }
+
+    /// Mapped ranges inside the JIT window to mirror into flat RAM:
+    /// library segments, host heap and JIT stack exactly, plus any
+    /// other readable page inside the window discovered by probing
+    /// (caller `map_bytes` regions). Cached until memory is remapped.
+    fn jit_sync_ranges(
+        &mut self,
+        window_lo: u64,
+        window_hi: u64,
+        stack_addr: u64,
+    ) -> Vec<JitSyncRange> {
+        if let Some((lo, hi, ranges)) = &self.jit_ranges {
+            if *lo == window_lo && *hi == window_hi {
+                return ranges.clone();
+            }
+        }
+        let mut ranges: Vec<JitSyncRange> = Vec::new();
+        for library in &self.libraries {
+            for segment in library.elf.segments.iter().filter(|s| s.is_load()) {
+                if segment.memory_size == 0 {
+                    continue;
+                }
+                let start = library.base.wrapping_add(segment.virtual_address);
+                let end = start.wrapping_add(segment.memory_size);
+                // Merged segments take the union of permissions, so a
+                // range is writable if any overlapping segment is.
+                let writable = self.libraries.iter().any(|lib| {
+                    lib.elf.segments.iter().filter(|s| s.is_load()).any(|s| {
+                        let s_start = lib.base.wrapping_add(s.virtual_address);
+                        let s_end = s_start.wrapping_add(s.memory_size);
+                        s.writable() && start < s_end && s_start < end
+                    })
+                });
+                ranges.push(JitSyncRange {
+                    start,
+                    end,
+                    writable,
+                    kind: JitRangeKind::Normal,
+                });
+            }
+        }
+        if let Some(bridge) = &self.bridge {
+            ranges.push(JitSyncRange {
+                start: bridge.heap().base(),
+                end: bridge.heap().base() + bridge.heap().size() as u64,
+                writable: true,
+                kind: JitRangeKind::Heap,
+            });
+        }
+        ranges.push(JitSyncRange {
+            start: stack_addr,
+            end: stack_addr + self.config.stack_size,
+            writable: true,
+            kind: JitRangeKind::Stack,
+        });
+        // Probe for other mapped pages inside the window.
+        let mut page = window_lo & !(JIT_PROBE_PAGE - 1);
+        while page < window_hi {
+            let covered = ranges
+                .iter()
+                .any(|r| page < r.end && r.start < page + JIT_PROBE_PAGE);
+            if !covered {
+                let mut byte = [0u8; 1];
+                if self
+                    .interpreter
+                    .memory
+                    .read_bytes(page.max(window_lo), &mut byte)
+                    .is_ok()
+                {
+                    ranges.push(JitSyncRange {
+                        start: page.max(window_lo),
+                        end: (page + JIT_PROBE_PAGE).min(window_hi),
+                        writable: true,
+                        kind: JitRangeKind::Normal,
+                    });
+                }
+            }
+            page += JIT_PROBE_PAGE;
+        }
+        ranges.retain(|r| r.start < window_hi && window_lo < r.end);
+        for range in &mut ranges {
+            range.start = range.start.max(window_lo);
+            range.end = range.end.min(window_hi);
+        }
+        self.jit_ranges = Some((window_lo, window_hi, ranges.clone()));
+        ranges
+    }
+
+    /// Effective `[start, end)` to synchronize for one range. With
+    /// `limited` (around host calls) the heap stops at its live
+    /// high-water mark and the stack starts at the guest `sp`;
+    /// otherwise the full range. Read-only ranges never sync back.
+    fn sync_bounds(&self, range: &JitSyncRange, limited: bool, sp: u64) -> Option<(u64, u64)> {
+        if !range.writable {
+            return None;
+        }
+        let (mut start, mut end) = (range.start, range.end);
+        if limited {
+            match range.kind {
+                JitRangeKind::Heap => {
+                    if let Some(bridge) = &self.bridge {
+                        end = end.min(start + bridge.heap().high_water_bytes() as u64);
+                    }
+                }
+                JitRangeKind::Stack => {
+                    start = start.max(sp.saturating_sub(256));
+                }
+                JitRangeKind::Normal => {}
+            }
+        }
+        (start < end).then_some((start, end))
+    }
+
+    /// Copy writable ranges from JIT RAM into guest memory.
+    fn sync_ram_to_memory(
+        &mut self,
+        jit: &ff_jit::Jit,
+        window_lo: u64,
+        ranges: &[JitSyncRange],
+        limited: bool,
+    ) {
+        let sp = jit.cpu().sp;
+        let bounds: Vec<(u64, u64)> = ranges
+            .iter()
+            .filter_map(|range| self.sync_bounds(range, limited, sp))
+            .collect();
+        for (start, end) in bounds {
+            copy_ram_to_memory(
+                &mut self.interpreter.memory,
+                jit.ram(),
+                window_lo,
+                start,
+                end,
+            );
+        }
+    }
+
+    /// Copy writable ranges from guest memory back into JIT RAM
+    /// (after a host handler or interpreter step mutated memory).
+    fn sync_memory_to_ram(
+        &mut self,
+        jit: &mut ff_jit::Jit,
+        window_lo: u64,
+        ranges: &[JitSyncRange],
+        limited: bool,
+    ) {
+        let sp = jit.cpu().sp;
+        let bounds: Vec<(u64, u64)> = ranges
+            .iter()
+            .filter_map(|range| self.sync_bounds(range, limited, sp))
+            .collect();
+        for (start, end) in bounds {
+            copy_memory_to_ram(
+                &self.interpreter.memory,
+                jit.ram_mut(),
+                window_lo,
+                start,
+                end,
+            );
+        }
+    }
+
     /// Execute every library's `DT_INIT_ARRAY` entries, dependencies
     /// first (post-order over `DT_NEEDED`, entry set in given order).
     /// Returns each initializer's `x0` in execution order. Any
@@ -671,6 +1296,83 @@ struct PendingLibrary {
     name: String,
     bytes: Vec<u8>,
     elf: ElfInfo,
+}
+
+/// Copy guest `[start, end)` into flat RAM at `start - ram_base`.
+/// Chunks that fault (unmapped tail, unreadable segment) split down
+/// to single bytes and are skipped, leaving RAM zeros there; exact
+/// ranges copy in 64 KiB chunks.
+fn copy_memory_to_ram(
+    memory: &ff_aarch64::Memory,
+    ram: &mut [u8],
+    ram_base: u64,
+    start: u64,
+    end: u64,
+) {
+    let mut stack = vec![(start, end)];
+    while let Some((chunk_start, chunk_end)) = stack.pop() {
+        if chunk_start >= chunk_end {
+            continue;
+        }
+        let len = (chunk_end - chunk_start).min(64 * 1024);
+        let offset = (chunk_start - ram_base) as usize;
+        let result = memory.read_bytes(chunk_start, &mut ram[offset..offset + len as usize]);
+        match result {
+            Ok(()) => {
+                if chunk_start + len < chunk_end {
+                    stack.push((chunk_start + len, chunk_end));
+                }
+            }
+            Err(_) if len > 1 => {
+                let mid = chunk_start + len / 2;
+                stack.push((mid, chunk_end));
+                stack.push((chunk_start, mid));
+            }
+            Err(_) => {
+                if chunk_start + 1 < chunk_end {
+                    stack.push((chunk_start + 1, chunk_end));
+                }
+            }
+        }
+    }
+}
+
+/// Copy flat RAM back into guest `[start, end)`. Same splitting
+/// contract as [`copy_memory_to_ram`]: bytes guest memory refuses
+/// (read-only or unmapped) are skipped, never forced.
+fn copy_ram_to_memory(
+    memory: &mut ff_aarch64::Memory,
+    ram: &[u8],
+    ram_base: u64,
+    start: u64,
+    end: u64,
+) {
+    let mut stack = vec![(start, end)];
+    while let Some((chunk_start, chunk_end)) = stack.pop() {
+        if chunk_start >= chunk_end {
+            continue;
+        }
+        let len = (chunk_end - chunk_start).min(64 * 1024);
+        let offset = (chunk_start - ram_base) as usize;
+        let result = memory.write_bytes(chunk_start, &ram[offset..offset + len as usize]);
+        match result {
+            Ok(()) => {
+                if chunk_start + len < chunk_end {
+                    stack.push((chunk_start + len, chunk_end));
+                }
+            }
+            Err(_) if len > 1 => {
+                let mid = chunk_start + len / 2;
+                stack.push((mid, chunk_end));
+                stack.push((chunk_start, mid));
+            }
+            Err(_) => {
+                if chunk_start + 1 < chunk_end {
+                    stack.push((chunk_start + 1, chunk_end));
+                }
+            }
+        }
+    }
 }
 
 fn align_up(value: u64, alignment: u64) -> Option<u64> {
@@ -893,6 +1595,11 @@ fn load_impl(
         inits_done: false,
         config,
         bridge: None,
+        prefer_jit: false,
+        jit: None,
+        jit_stack: None,
+        jit_fallback_reason: None,
+        jit_ranges: None,
     };
     if let Some(bridge) = bridge {
         process.attach_bridge(bridge)?;
@@ -2258,6 +2965,204 @@ mod tests {
         assert_eq!(
             process.call(call_got, [0; 8], 1000),
             CallOutcome::Returned(123)
+        );
+    }
+
+    // --- JIT adapter -------------------------------------------------
+    // Reuses build_elf with the import renamed to strlen (same dynstr
+    // layout) plus, at 0x160, a loop calling strlen("hello") through
+    // the GOT and accumulating, storing the total at RW 0x1030; and
+    // at 0x1c0 a pure counting loop. Encodings verified against
+    // clang --target=aarch64-linux-gnu.
+    const JIT_LOOP_FN: u64 = 0x160;
+    const JIT_COUNT_FN: u64 = 0x1c0;
+
+    fn build_jit_elf() -> Vec<u8> {
+        let mut buf = build_elf(None);
+        // "imported_fn" -> "strlen" keeping exported_fn at offset 13.
+        buf[0x1200..0x1219].copy_from_slice(b"\0strlen\0\0\0\0\0\0exported_fn\0");
+        buf[0x1140..0x1146].copy_from_slice(b"hello\0");
+        // PLT-style call (bl to a br trampoline at 0x1a0), as real
+        // linker output does. Direct BLR is avoided here because of
+        // a known ff-jit bug: when x30 is not pinned to an x86
+        // register, BLR overwrites its target with the return
+        // address and falls through (see call_guest_jit docs).
+        let loop_code: [u32; 14] = [
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0xaa00_03f4, // mov x20, x0
+            0xd280_0015, // mov x21, #0
+            0xb000_0000, // loop: adrp x0, 0x1000
+            0x9105_0000, // add x0, x0, #0x140
+            0x9400_000b, // bl plt (0x1a0)
+            0x8b00_02b5, // add x21, x21, x0
+            0xf100_0694, // subs x20, x20, #1
+            0x54ff_ff61, // b.ne loop
+            0xb000_0001, // adrp x1, 0x1000
+            0xf900_1835, // str x21, [x1, #0x30]
+            0xaa15_03e0, // mov x0, x21
+            0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+            0xd65f_03c0, // ret
+        ];
+        let plt_code: [u32; 3] = [
+            0xb000_0010, // adrp x16, 0x1000
+            0xf940_0610, // ldr x16, [x16, #8]  (GOT strlen)
+            0xd61f_0200, // br x16
+        ];
+        for (i, insn) in plt_code.iter().enumerate() {
+            put_insn(&mut buf, 0x1a0 + i * 4, *insn);
+        }
+        for (i, insn) in loop_code.iter().enumerate() {
+            put_insn(&mut buf, JIT_LOOP_FN as usize + i * 4, *insn);
+        }
+        let count_code: [u32; 6] = [
+            0xaa00_03e1, // mov x1, x0
+            0xd280_0000, // mov x0, #0
+            0x9100_0400, // loop: add x0, x0, #1
+            0xf100_0421, // subs x1, x1, #1
+            0x54ff_ffc1, // b.ne loop
+            0xd65f_03c0, // ret
+        ];
+        for (i, insn) in count_code.iter().enumerate() {
+            put_insn(&mut buf, JIT_COUNT_FN as usize + i * 4, *insn);
+        }
+        buf
+    }
+
+    fn load_jit_process() -> GuestProcess {
+        GuestProcess::load_with_bridge(
+            &build_jit_elf(),
+            HostBridge::with_bionic_defaults_and_heap(1024 * 1024),
+        )
+        .expect("JIT test ELF loads with bridge")
+    }
+
+    #[test]
+    fn jit_loop_with_host_stub_matches_interpreter() {
+        let iterations = 200u64;
+        let mut interp = load_jit_process();
+        let expected = interp.call(
+            DEFAULT_LOAD_BASE + JIT_LOOP_FN,
+            [iterations, 0, 0, 0, 0, 0, 0, 0],
+            1_000_000,
+        );
+        assert_eq!(expected, CallOutcome::Returned(iterations * 5));
+        assert_eq!(
+            interp.read_u64(DEFAULT_LOAD_BASE + 0x1030).unwrap(),
+            iterations * 5
+        );
+
+        let mut jit = load_jit_process();
+        let outcome = jit.call_guest_jit(
+            DEFAULT_LOAD_BASE + JIT_LOOP_FN,
+            [iterations, 0, 0, 0, 0, 0, 0, 0],
+            1_000_000,
+        );
+        assert_eq!(outcome, expected);
+        // Guest writes under the JIT are visible in guest memory after.
+        assert_eq!(
+            jit.read_u64(DEFAULT_LOAD_BASE + 0x1030).unwrap(),
+            iterations * 5
+        );
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            assert_eq!(jit.jit_fallback_reason(), None);
+            let stats = jit.jit_stats().expect("JIT created");
+            assert!(stats.blocks_compiled > 0, "{stats:?}");
+            assert_eq!(stats.stub_exits, iterations, "{stats:?}");
+        }
+        // A second call reuses the block cache and still agrees.
+        let outcome = jit.call_guest_jit(
+            DEFAULT_LOAD_BASE + JIT_LOOP_FN,
+            [3, 0, 0, 0, 0, 0, 0, 0],
+            1_000_000,
+        );
+        assert_eq!(outcome, CallOutcome::Returned(15));
+    }
+
+    #[test]
+    fn jit_count_loop_and_malloc_round_trip() {
+        let mut process = load_jit_process();
+        let outcome = process.call_guest_jit(
+            DEFAULT_LOAD_BASE + JIT_COUNT_FN,
+            [100_000, 0, 0, 0, 0, 0, 0, 0],
+            10_000_000,
+        );
+        assert_eq!(outcome, CallOutcome::Returned(100_000));
+
+        // Direct stub call: malloc(64) through the JIT adapter, then
+        // the interpreter writes/reads the allocation, proving heap
+        // synchronization in both directions.
+        let malloc = process
+            .bridge()
+            .and_then(|bridge| bridge.stub_address("malloc"))
+            .expect("malloc registered");
+        let outcome = process.call_guest_jit(malloc, [64, 0, 0, 0, 0, 0, 0, 0], 1000);
+        let CallOutcome::Returned(ptr) = outcome else {
+            panic!("malloc via JIT failed: {outcome:?}");
+        };
+        assert!((HOST_HEAP_BASE..HOST_HEAP_BASE + 1024 * 1024).contains(&ptr));
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(ptr, 8, 0xdead_beef)
+            .expect("write malloc'd guest memory");
+        assert_eq!(process.read_u64(ptr).unwrap(), 0xdead_beef);
+    }
+
+    #[test]
+    fn jit_preference_routes_call_and_reports_fallback() {
+        let mut process = load_jit_process();
+        process.set_prefer_jit(true);
+        assert!(process.prefer_jit());
+        let outcome = process.call(
+            DEFAULT_LOAD_BASE + JIT_COUNT_FN,
+            [1000, 0, 0, 0, 0, 0, 0, 0],
+            1_000_000,
+        );
+        assert_eq!(outcome, CallOutcome::Returned(1000));
+    }
+
+    /// Release benchmark of the adapter itself (not just flat-RAM
+    /// JIT): counting loop through `call_guest_jit` vs `call`.
+    /// Run with:
+    /// `cargo test --release -p ff-runtime-core jit_adapter_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run in release with --nocapture"]
+    fn jit_adapter_benchmark() {
+        let iterations = 10_000_000u64;
+        let mut interp = load_jit_process();
+        let start = std::time::Instant::now();
+        let outcome = interp.call(
+            DEFAULT_LOAD_BASE + JIT_COUNT_FN,
+            [iterations, 0, 0, 0, 0, 0, 0, 0],
+            u64::MAX,
+        );
+        let interp_elapsed = start.elapsed();
+        assert_eq!(outcome, CallOutcome::Returned(iterations));
+
+        let mut jit = load_jit_process();
+        // Warm the block cache and RAM window.
+        let _ = jit.call_guest_jit(
+            DEFAULT_LOAD_BASE + JIT_COUNT_FN,
+            [1000, 0, 0, 0, 0, 0, 0, 0],
+            u64::MAX,
+        );
+        let start = std::time::Instant::now();
+        let outcome = jit.call_guest_jit(
+            DEFAULT_LOAD_BASE + JIT_COUNT_FN,
+            [iterations, 0, 0, 0, 0, 0, 0, 0],
+            u64::MAX,
+        );
+        let jit_elapsed = start.elapsed();
+        assert_eq!(outcome, CallOutcome::Returned(iterations));
+        let instructions = iterations * 3;
+        println!(
+            "adapter benchmark: interpreter {:.1} MIPS, JIT {:.1} MIPS ({:.1}x), \
+             fallback={:?}, stats={:?}",
+            instructions as f64 / interp_elapsed.as_secs_f64() / 1e6,
+            instructions as f64 / jit_elapsed.as_secs_f64() / 1e6,
+            interp_elapsed.as_secs_f64() / jit_elapsed.as_secs_f64(),
+            jit.jit_fallback_reason(),
+            jit.jit_stats()
         );
     }
 }

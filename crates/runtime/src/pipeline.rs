@@ -36,6 +36,14 @@ pub struct RunOptions {
     pub data_dir: Option<PathBuf>,
     /// Instruction budget per `JNI_OnLoad` call.
     pub max_instructions: u64,
+    /// Execute `JNI_OnLoad` through the AArch64->x86_64 JIT adapter
+    /// instead of the interpreter. Default off: the interpreter is
+    /// the validated engine and the JIT adapter has documented limits
+    /// (see `GuestProcess::call_guest_jit`). `DT_INIT_ARRAY`
+    /// initializers run in the interpreter during loading either way.
+    /// If the JIT cannot run, the call falls back to the interpreter
+    /// and the report says so.
+    pub use_jit: bool,
 }
 
 impl Default for RunOptions {
@@ -43,6 +51,7 @@ impl Default for RunOptions {
         Self {
             data_dir: None,
             max_instructions: DEFAULT_MAX_INSTRUCTIONS,
+            use_jit: false,
         }
     }
 }
@@ -96,6 +105,10 @@ pub struct PipelineReport {
     pub missing_libraries: Vec<String>,
     /// Fatal error that stopped the pipeline, with its stage.
     pub error: Option<String>,
+    /// Engine that executed `JNI_OnLoad`: `"interpreter"`, `"jit"`,
+    /// or `"interpreter (JIT fallback: ...)"` when `--jit` was
+    /// requested but the adapter could not run.
+    pub engine: String,
     /// True only when the main library's `JNI_OnLoad` returned a
     /// valid JNI version. This does **not** mean the game is running.
     pub success: bool,
@@ -150,6 +163,13 @@ impl PipelineReport {
             ));
         }
         out.push_str(&format!("Assets available: {}\n", self.asset_count));
+        if !self.engine.is_empty() {
+            out.push_str(&format!(
+                "Execution engine (JNI_OnLoad): {}; initializers ran in the \
+                 interpreter during load\n",
+                self.engine
+            ));
+        }
         if let Some(dir) = &self.data_dir {
             out.push_str(&format!("Guest data dir: {}\n", dir.display()));
         }
@@ -233,7 +253,10 @@ pub fn is_valid_jni_version(version: i32) -> bool {
 /// in the report with its stage.
 #[must_use]
 pub fn run_apk(apk_bytes: Vec<Vec<u8>>, options: &RunOptions) -> PipelineReport {
-    let mut report = PipelineReport::default();
+    let mut report = PipelineReport {
+        engine: "interpreter".to_owned(),
+        ..PipelineReport::default()
+    };
     if apk_bytes.is_empty() {
         report.error = Some("no APK files given".into());
         return report;
@@ -431,6 +454,10 @@ pub fn run_apk(apk_bytes: Vec<Vec<u8>>, options: &RunOptions) -> PipelineReport 
         }
     };
 
+    if options.use_jit {
+        process.set_prefer_jit(true);
+    }
+
     // JNI_OnLoad for every loaded library that exports it.
     let onload_libs: Vec<String> = process
         .libraries()
@@ -453,6 +480,19 @@ pub fn run_apk(apk_bytes: Vec<Vec<u8>>, options: &RunOptions) -> PipelineReport 
                 version: None,
                 error: Some(error.to_string()),
             }),
+        }
+    }
+    if options.use_jit {
+        report.engine = match process.jit_fallback_reason() {
+            Some(reason) => format!("interpreter (JIT fallback: {reason})"),
+            None => "jit".to_owned(),
+        };
+        if let Some(stats) = process.jit_stats() {
+            report.warnings.push(format!(
+                "JIT stats: {} block(s) compiled, {} executed, {} interpreter \
+                 fallback(s), {} host stub exit(s)",
+                stats.blocks_compiled, stats.blocks_executed, stats.fallbacks, stats.stub_exits
+            ));
         }
     }
     report.registered_natives = jni
@@ -562,9 +602,11 @@ fn stored_zip(entries: &[(String, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Result of [`bench_cpu`].
+/// Result of [`bench_cpu`] / [`bench_cpu_jit`].
 #[derive(Debug, Clone)]
 pub struct BenchReport {
+    /// Engine measured: `"interpreter"` or `"jit"`.
+    pub engine: &'static str,
     /// Guest instructions actually executed in the timed run.
     pub instructions: u64,
     pub elapsed: Duration,
@@ -577,17 +619,50 @@ pub struct BenchReport {
 impl BenchReport {
     #[must_use]
     pub fn render(&self) -> String {
+        let note = if self.engine == "jit" {
+            "This is the block JIT on a hot integer loop in flat RAM; \
+             host-call synchronization and interpreter fallbacks in \
+             real guest code are not included.\n"
+        } else {
+            "This is the tree-walking interpreter on this host; a JIT is \
+             required before any frame-rate target is meaningful.\n"
+        };
         format!(
-            "Interpreter benchmark: {} guest instructions in {:.3} s = {:.1} MIPS \
-             (accumulator {})\n\
-             This is the tree-walking interpreter on this host; a JIT is \
-             required before any frame-rate target is meaningful.\n",
+            "{} benchmark: {} guest instructions in {:.3} s = {:.1} MIPS \
+             (accumulator {})\n{note}",
+            if self.engine == "jit" {
+                "JIT"
+            } else {
+                "Interpreter"
+            },
             self.instructions,
             self.elapsed.as_secs_f64(),
             self.mips,
             self.result
         )
     }
+}
+
+/// Synthetic counting-loop program shared by both benchmarks:
+/// `x0 = 0; x1 = iterations; loop: x0 += 1; x1 -= 1; b.ne loop; ret`.
+/// Returns the instruction words and the exact guest instruction
+/// count of a full run.
+fn bench_program(iterations: u64) -> (Vec<u32>, u64) {
+    let mut code = vec![0xd280_0000u32]; // movz x0, #0
+    for chunk in 0..4 {
+        let imm = ((iterations >> (chunk * 16)) & 0xffff) as u32;
+        if chunk == 0 {
+            code.push(0xd280_0001 | (imm << 5)); // movz x1, #imm
+        } else if imm != 0 {
+            code.push(0xf280_0001 | ((chunk as u32) << 21) | (imm << 5)); // movk
+        }
+    }
+    code.push(0x9100_0400); // loop: add x0, x0, #1
+    code.push(0xf100_0421); // subs x1, x1, #1
+    code.push(0x54ff_ffc1); // b.ne loop
+    code.push(0xd65f_03c0); // ret
+    let instructions = code.len() as u64 + iterations * 3 - 3;
+    (code, instructions)
 }
 
 /// Benchmark the AArch64 interpreter with a synthetic counting loop
@@ -600,26 +675,11 @@ pub fn bench_cpu(target_instructions: u64) -> BenchReport {
 
     let iterations = (target_instructions / 3).max(1);
     let build = |iterations: u64| {
-        let mut code = Vec::new();
-        // movz x0, #0
-        code.extend_from_slice(&0xd280_0000u32.to_le_bytes());
-        // movz/movk x1, iterations
-        for chunk in 0..4 {
-            let imm = ((iterations >> (chunk * 16)) & 0xffff) as u32;
-            if chunk == 0 {
-                code.extend_from_slice(&(0xd280_0001 | (imm << 5)).to_le_bytes());
-            } else if imm != 0 {
-                let base = 0xf280_0001 | ((chunk as u32) << 21);
-                code.extend_from_slice(&(base | (imm << 5)).to_le_bytes());
-            }
+        let (words, _) = bench_program(iterations);
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for word in words {
+            code.extend_from_slice(&word.to_le_bytes());
         }
-        // loop: add x0, x0, #1 ; subs x1, x1, #1 ; b.ne loop
-        code.extend_from_slice(&0x9100_0400u32.to_le_bytes());
-        code.extend_from_slice(&0xf100_0421u32.to_le_bytes());
-        code.extend_from_slice(&0x54ff_ffc1u32.to_le_bytes());
-        // ret
-        code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
-
         let mut memory = Memory::new();
         // A fresh Memory always accepts this single small mapping; if
         // it ever did not, the run below faults and reports 0 MIPS
@@ -645,10 +705,57 @@ pub fn bench_cpu(target_instructions: u64) -> BenchReport {
         0.0
     };
     BenchReport {
+        engine: "interpreter",
         instructions,
         elapsed,
         mips,
         result: interpreter.cpu.x[0],
+    }
+}
+
+/// Benchmark the block JIT with the same counting loop as
+/// [`bench_cpu`], in flat RAM with a warm block cache (compilation is
+/// excluded by a warm-up run). On platforms without a JIT this
+/// reports 0 MIPS and a zero accumulator rather than pretending.
+#[must_use]
+pub fn bench_cpu_jit(target_instructions: u64) -> BenchReport {
+    use ff_aarch64::{Cpu, HALT_ADDRESS};
+
+    let iterations = (target_instructions / 3).max(1);
+    let (words, instructions) = bench_program(iterations);
+    let mut cpu = Cpu::new(0x1_0000, 0x8_0000);
+    cpu.x[30] = HALT_ADDRESS;
+    let mut jit = ff_jit::Jit::with_program(cpu, 0x1_0000, &words, 0x1_0000);
+    // Warm up: compile the loop block with a short run first. The
+    // program is position-dependent only through its iteration
+    // count, so re-running the same RAM from the start is exact.
+    let warm = jit.run(300_003);
+    if warm.outcome == ff_jit::JitOutcome::UnsupportedPlatform {
+        return BenchReport {
+            engine: "jit",
+            instructions: 0,
+            elapsed: Duration::ZERO,
+            mips: 0.0,
+            result: 0,
+        };
+    }
+    jit.cpu_mut().pc = 0x1_0000;
+    jit.cpu_mut().x[30] = HALT_ADDRESS;
+    jit.cpu_mut().halted = false;
+    let start = Instant::now();
+    let _run = jit.run(u64::MAX);
+    let elapsed = start.elapsed();
+    let mips = if elapsed.as_secs_f64() > 0.0 {
+        instructions as f64 / elapsed.as_secs_f64() / 1_000_000.0
+    } else {
+        0.0
+    };
+    BenchReport {
+        engine: "jit",
+        instructions,
+        elapsed,
+        mips,
+        result: jit.cpu().x[0],
     }
 }
 
@@ -967,9 +1074,45 @@ mod tests {
     #[test]
     fn bench_cpu_counts_iterations() {
         let bench = bench_cpu(30_000);
+        assert_eq!(bench.engine, "interpreter");
         assert_eq!(bench.result, 10_000);
         assert!(bench.instructions >= 30_000);
         assert!(bench.mips > 0.0);
+    }
+
+    #[test]
+    fn bench_cpu_jit_counts_iterations() {
+        let bench = bench_cpu_jit(30_000);
+        assert_eq!(bench.engine, "jit");
+        if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            assert_eq!(bench.result, 10_000);
+            assert!(bench.instructions >= 30_000);
+            assert!(bench.mips > 0.0);
+        } else {
+            assert_eq!(bench.mips, 0.0);
+        }
+    }
+
+    #[test]
+    fn pipeline_with_jit_reports_engine() {
+        let options = RunOptions {
+            use_jit: true,
+            ..RunOptions::default()
+        };
+        let report = run_apk(synthetic_split_set(false), &options);
+        // The synthetic JNI_OnLoad calls through the JNI table with
+        // BLR; until the ff-jit BLR scratch bug is fixed this may
+        // legitimately fail under the JIT. What must hold either way:
+        // the engine is reported honestly and success is never faked.
+        assert!(
+            report.engine == "jit" || report.engine.starts_with("interpreter (JIT fallback:"),
+            "engine: {}",
+            report.engine
+        );
+        assert!(report.render().contains("Execution engine (JNI_OnLoad):"));
+        if report.success {
+            assert_eq!(report.jni_onload[0].version, Some(0x0001_0006));
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ description = "Compatibility assessment plus AArch64 guest loader/interpreter ex
 ff-apk-parser = { path = "../apk-parser" }
 ff-elf-loader = { path = "../elf-loader" }
 ff-aarch64 = { path = "../aarch64" }
+ff-jit = { path = "../jit" }
 ff-android-compat = { path = "../android-compat" }
 # Already in the workspace lockfile via ff-apk-parser; used for real
 # DEFLATE behind libz compress/deflate/inflate.

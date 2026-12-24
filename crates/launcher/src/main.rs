@@ -18,7 +18,7 @@ use ff_diagnostics::{host_report, process_snapshot, FrameStats};
 use ff_elf_loader::{parse_elf, plan_load};
 use ff_input::profiles::InputProfile;
 use ff_input::serialization::{load_profile, profile_to_toml, save_profile};
-use ff_runtime_core::{assess, bench_cpu, run_apk, RunOptions};
+use ff_runtime_core::{assess, bench_cpu, bench_cpu_jit, run_apk, RunOptions};
 
 fn usage() -> &'static str {
     "ff-runtime — Linux runtime research for Garena Free Fire (Rust)\n\
@@ -31,8 +31,8 @@ fn usage() -> &'static str {
      \x20 ff-runtime profile-check <profile.toml>\n\
      \x20 ff-runtime telemetry <frame-times-ms.txt>\n\
      \x20 ff-runtime run-apk <base.apk> [split.apk ...] [--data-dir <dir>]\n\
-     \x20     [--max-instructions N]\n\
-     \x20 ff-runtime bench-cpu [instructions]\n\
+     \x20     [--max-instructions N] [--jit]\n\
+     \x20 ff-runtime bench-cpu [instructions] [--jit]\n\
      \n\
      run-apk loads the arm64-v8a libraries from the splits into the\n\
      AArch64 interpreter with the Bionic/JNI/graphics bridges attached,\n\
@@ -40,7 +40,14 @@ fn usage() -> &'static str {
      got. Exit code 0 means only that the main library's JNI_OnLoad\n\
      returned a valid JNI version; the game itself does not run yet\n\
      (no Java/Activity layer, real rendering or audio), and this tool\n\
-     will not simulate otherwise.\n"
+     will not simulate otherwise.\n\
+     \n\
+     --jit executes JNI_OnLoad through the experimental AArch64->x86_64\n\
+     block JIT instead of the interpreter (initializers still run in\n\
+     the interpreter during load). The default is the interpreter,\n\
+     which is the validated engine; if the JIT adapter cannot run,\n\
+     the report says it fell back and why. bench-cpu --jit measures\n\
+     both engines on the same counting loop and prints the speedup.\n"
 }
 
 fn main() -> ExitCode {
@@ -61,7 +68,7 @@ fn main() -> ExitCode {
         "profile-check" => cmd_profile_check(args.get(1)).map(|()| ExitCode::SUCCESS),
         "telemetry" => cmd_telemetry(args.get(1)).map(|()| ExitCode::SUCCESS),
         "run-apk" => cmd_run_apk(&args[1..]),
-        "bench-cpu" => cmd_bench_cpu(args.get(1)),
+        "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "run" => Err(
             "there is no `run` command: use `ff-runtime run-apk <base.apk> [split.apk ...]` \
              for the boot pipeline (load + JNI_OnLoad with an honest report). \
@@ -233,6 +240,7 @@ fn cmd_run_apk(args: &[String]) -> Result<ExitCode, String> {
                     .parse()
                     .map_err(|_| format!("invalid --max-instructions value: {value}"))?;
             }
+            "--jit" => options.use_jit = true,
             other if other.starts_with("--") => {
                 return Err(format!("unknown run-apk option: {other}"));
             }
@@ -255,16 +263,38 @@ fn cmd_run_apk(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::from(report.exit_code()))
 }
 
-fn cmd_bench_cpu(arg: Option<&String>) -> Result<ExitCode, String> {
-    let instructions: u64 = match arg {
-        Some(value) => value
-            .parse()
-            .map_err(|_| format!("invalid instruction count: {value}"))?,
-        None => 30_000_000,
-    };
+fn cmd_bench_cpu(args: &[String]) -> Result<ExitCode, String> {
+    let mut instructions: u64 = 30_000_000;
+    let mut compare_jit = false;
+    for arg in args {
+        match arg.as_str() {
+            "--jit" => compare_jit = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown bench-cpu option: {other}"));
+            }
+            value => {
+                instructions = value
+                    .parse()
+                    .map_err(|_| format!("invalid instruction count: {value}"))?;
+            }
+        }
+    }
     if instructions == 0 {
         return Err("instruction count must be positive".to_owned());
     }
-    print!("{}", bench_cpu(instructions).render());
+    let interpreter = bench_cpu(instructions);
+    print!("{}", interpreter.render());
+    if compare_jit {
+        let jit = bench_cpu_jit(instructions);
+        print!("{}", jit.render());
+        if jit.mips > 0.0 && interpreter.mips > 0.0 {
+            println!(
+                "JIT speedup on this loop: {:.1}x",
+                jit.mips / interpreter.mips
+            );
+        } else {
+            println!("JIT benchmark unavailable on this platform (0 MIPS reported).");
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }

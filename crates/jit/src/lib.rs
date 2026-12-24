@@ -2089,10 +2089,17 @@ mod compiler {
             if matches!(insn & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000 | 0xd65f_0000) {
                 if insn & 0xffff_fc1f == 0xd63f_0000 {
                     // BLR: x30 = pc+4 (after reading target if Rn == 30).
+                    // Target lives in SCRATCH1; when x30 is unallocated
+                    // dst_reg would also be SCRATCH1 and clobber it, so
+                    // write the return address via SCRATCH2 to state.
                     self.load_operand(SCRATCH1, Operand::Reg(rn), true);
-                    let dst = self.dst_reg(Operand::Reg(30));
-                    self.e.mov_ri64(dst, pc + 4);
-                    self.store_back(Operand::Reg(30));
+                    if self.alloc[30].is_some() {
+                        let dst = self.dst_reg(Operand::Reg(30));
+                        self.e.mov_ri64(dst, pc + 4);
+                    } else {
+                        self.e.mov_ri64(SCRATCH2, pc + 4);
+                        self.e.store_state(Self::state_off(30), SCRATCH2);
+                    }
                 } else {
                     self.load_operand(SCRATCH1, Operand::Reg(rn), true);
                 }

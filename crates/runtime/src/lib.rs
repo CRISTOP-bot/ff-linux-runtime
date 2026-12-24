@@ -22,8 +22,8 @@ pub use graphics::{
 };
 pub use guest::{
     CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, LoadedLibrary, SvcDecision,
-    SymbolResolver, DEFAULT_LOAD_BASE, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, TLSDESC_BASE,
-    TLS_BASE,
+    SymbolResolver, DEFAULT_LOAD_BASE, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, MAX_JIT_RAM_BYTES,
+    TLSDESC_BASE, TLS_BASE,
 };
 pub use host::{
     GuestFiles, GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult,
@@ -34,8 +34,8 @@ pub use jni_bridge::{
     JNI_TABLE_SLOTS, JNI_VM_ADDRESS,
 };
 pub use pipeline::{
-    bench_cpu, is_valid_jni_version, run_apk, BenchReport, JniOnLoadResult, PipelineReport,
-    RunOptions, DEFAULT_MAX_INSTRUCTIONS,
+    bench_cpu, bench_cpu_jit, is_valid_jni_version, run_apk, BenchReport, JniOnLoadResult,
+    PipelineReport, RunOptions, DEFAULT_MAX_INSTRUCTIONS,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
