@@ -89,16 +89,31 @@
 //! a faked catch. System properties are a configurable map
 //! ([`HostBridge::set_system_property`]) with model defaults, not a
 //! spoofed device identity.
+//!
+//! The 87-symbol load surface of Free Fire 1.135.1 is implemented in
+//! the stdio/socket/mmap sections below: real `FILE*` streams over
+//! the fd table (`__sF` included), real host TCP/UDP/Unix sockets
+//! (materialising at bind/connect, since std has no unbound socket),
+//! `poll`/`fcntl`, host name resolution, heap-backed `mmap` (file
+//! snapshots, write-back on `munmap` for `MAP_SHARED`; `PROT_EXEC`
+//! recorded but never granted), directory streams, civil time,
+//! host uid/gid/hostname, a signal-mask model with real
+//! `sigsetjmp`/`siglongjmp` register restore, cooperative rwlocks,
+//! and honest `ENOSYS`/`ENOTTY` for fork/exec/waitpid/tty.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ff_aarch64::{Cpu, Interpreter, Memory, Permissions, StepOutcome, HALT_ADDRESS};
 use ff_android_compat::bionic::{LogBuffer, LogPriority};
@@ -134,6 +149,13 @@ pub const DSO_HANDLE_ADDRESS: u64 = ERRNO_ADDRESS + 0x10;
 /// Guest cell the `__stack_chk_guard` data symbol resolves to, holding
 /// the per-process stack canary (nonzero, zero low byte).
 pub const STACK_CHK_GUARD_ADDRESS: u64 = ERRNO_ADDRESS + 0x18;
+/// `__sF`: Bionic's array of the three standard `FILE` objects
+/// (stdin/stdout/stderr), 64 bytes each, in the errno cell page.
+pub const SF_ADDRESS: u64 = ERRNO_ADDRESS + 0x20;
+/// Cells holding the `stdin`/`stdout`/`stderr` `FILE*` values.
+pub const STDIN_PTR_ADDRESS: u64 = SF_ADDRESS + 0xc0;
+pub const STDOUT_PTR_ADDRESS: u64 = SF_ADDRESS + 0xc8;
+pub const STDERR_PTR_ADDRESS: u64 = SF_ADDRESS + 0xd0;
 
 // Linux/Android errno values used by the file/environment builtins.
 pub const ENOENT: i32 = 2;
@@ -155,6 +177,27 @@ pub const ESRCH: i32 = 3;
 pub const EBUSY: i32 = 16;
 pub const EDEADLK: i32 = 35;
 pub const ENOSYS: i32 = 38;
+pub const ENOTTY: i32 = 25;
+pub const EPIPE: i32 = 32;
+pub const ELOOP: i32 = 40;
+pub const ENAMETOOLONG: i32 = 36;
+pub const ENETUNREACH: i32 = 101;
+pub const ECONNABORTED: i32 = 103;
+pub const ECONNRESET: i32 = 104;
+pub const ENOBUFS: i32 = 105;
+pub const EISCONN: i32 = 106;
+pub const ENOTCONN: i32 = 107;
+pub const ETIMEDOUT: i32 = 110;
+pub const ECONNREFUSED: i32 = 111;
+pub const EHOSTUNREACH: i32 = 113;
+pub const EALREADY: i32 = 114;
+pub const EINPROGRESS: i32 = 115;
+pub const EAFNOSUPPORT: i32 = 97;
+pub const EPROTONOSUPPORT: i32 = 93;
+pub const EOPNOTSUPP: i32 = 95;
+pub const EDESTADDRREQ: i32 = 89;
+pub const EMSGSIZE: i32 = 90;
+pub const ENOTSOCK: i32 = 88;
 
 const MAX_CSTRING: usize = 16 * 1024 * 1024;
 const COPY_CHUNK: usize = 64 * 1024;
@@ -422,6 +465,20 @@ impl GuestHeap {
         self.size - self.used_bytes()
     }
 
+    /// End offset of the highest live allocation: every byte a host
+    /// handler can legitimately read through a heap pointer lives
+    /// below this. The JIT adapter uses it to bound per-host-call
+    /// heap synchronization instead of copying the whole heap.
+    #[must_use]
+    pub fn high_water_bytes(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|(_, _, free)| !free)
+            .map(|(offset, size, _)| offset + size)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Allocate `size` bytes (0 allocates a minimal unique block, like
     /// glibc/Bionic `malloc(0)`). Returns `None` on exhaustion.
     pub fn alloc(&mut self, size: usize) -> Option<u64> {
@@ -492,7 +549,25 @@ enum GuestFd {
     Stdin,
     Stdout,
     Stderr,
-    File { file: fs::File, path: PathBuf },
+    File {
+        file: fs::File,
+        path: PathBuf,
+    },
+    /// `socket()` created but not yet bound/connected: std has no
+    /// unbound socket type, so the real socket materialises on
+    /// bind/connect/listen (documented in the socket section).
+    SocketPending {
+        domain: i32,
+        sock_type: i32,
+        bound: Option<SocketAddr>,
+        unix_path: Option<PathBuf>,
+        reuse_addr: bool,
+    },
+    TcpListener(TcpListener),
+    TcpStream(TcpStream),
+    Udp(UdpSocket),
+    UnixListener(UnixListener),
+    UnixStream(UnixStream),
 }
 
 impl GuestFd {
@@ -505,6 +580,24 @@ impl GuestFd {
                 file: file.try_clone()?,
                 path: path.clone(),
             },
+            Self::SocketPending {
+                domain,
+                sock_type,
+                bound,
+                unix_path,
+                reuse_addr,
+            } => Self::SocketPending {
+                domain: *domain,
+                sock_type: *sock_type,
+                bound: *bound,
+                unix_path: unix_path.clone(),
+                reuse_addr: *reuse_addr,
+            },
+            Self::TcpListener(listener) => Self::TcpListener(listener.try_clone()?),
+            Self::TcpStream(stream) => Self::TcpStream(stream.try_clone()?),
+            Self::Udp(socket) => Self::Udp(socket.try_clone()?),
+            Self::UnixListener(listener) => Self::UnixListener(listener.try_clone()?),
+            Self::UnixStream(stream) => Self::UnixStream(stream.try_clone()?),
         })
     }
 }
@@ -518,6 +611,12 @@ impl fmt::Debug for GuestFd {
             Self::Stdout => f.write_str("Stdout"),
             Self::Stderr => f.write_str("Stderr"),
             Self::File { path, .. } => write!(f, "File({path:?})"),
+            Self::SocketPending { domain, .. } => write!(f, "SocketPending({domain})"),
+            Self::TcpListener(_) => f.write_str("TcpListener"),
+            Self::TcpStream(_) => f.write_str("TcpStream"),
+            Self::Udp(_) => f.write_str("Udp"),
+            Self::UnixListener(_) => f.write_str("UnixListener"),
+            Self::UnixStream(_) => f.write_str("UnixStream"),
         }
     }
 }
@@ -537,6 +636,10 @@ pub struct GuestFiles {
     env: HashMap<String, String>,
     /// Cached guest pointers for `getenv` results, invalidated on change.
     env_ptrs: HashMap<String, u64>,
+    /// Per-fd status flags (`O_NONBLOCK` etc.) for `fcntl`.
+    fd_flags: HashMap<i32, i32>,
+    /// Per-fd descriptor flags (`FD_CLOEXEC`) for `fcntl`.
+    fd_cloexec: HashMap<i32, i32>,
 }
 
 impl Default for GuestFiles {
@@ -561,6 +664,8 @@ impl GuestFiles {
             cwd: Vec::new(),
             env: HashMap::new(),
             env_ptrs: HashMap::new(),
+            fd_flags: HashMap::new(),
+            fd_cloexec: HashMap::new(),
         }
     }
 
@@ -832,6 +937,45 @@ struct ExceptionState {
     destructor: u64,
 }
 
+/// One open stdio stream. The guest `FILE` struct mirrors fd/flags/
+/// eof/error at fixed offsets; this host record is authoritative.
+#[derive(Debug, Clone, Copy)]
+struct StreamState {
+    fd: i32,
+    append: bool,
+    eof: bool,
+    error: bool,
+    /// `setvbuf` mode recorded; I/O is unbuffered regardless.
+    buf_mode: i32,
+    pushback: Option<u8>,
+}
+
+/// One open directory stream: entries snapshot at `opendir` time.
+#[derive(Debug)]
+struct DirState {
+    entries: Vec<(Vec<u8>, u64, u8)>,
+    index: usize,
+    dirent_buffer: u64,
+}
+
+/// One live `mmap` region backed by a guest-heap allocation.
+#[derive(Debug, Clone)]
+struct MappingState {
+    alloc: u64,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    offset: u64,
+}
+
+/// Cooperative `pthread_rwlock` state.
+#[derive(Debug, Clone, Copy, Default)]
+struct RwLockState {
+    readers: u32,
+    writer: bool,
+}
+
 /// Bridge state for cooperative threading, `dlopen`, `rand`, signal
 /// handler registry and other libc globals. Fields are private;
 /// handlers reach it through [`HostContext::state`].
@@ -865,6 +1009,27 @@ pub struct BridgeState {
     current_exception: Option<ExceptionState>,
     uncaught_exceptions: u64,
     prctl_name: Option<String>,
+    /// Open `FILE*` streams keyed by guest pointer.
+    streams: HashMap<u64, StreamState>,
+    /// Open `DIR*` streams keyed by guest pointer.
+    dirs: HashMap<u64, DirState>,
+    /// `getaddrinfo` result allocations per head pointer (for free).
+    addrinfo_allocs: HashMap<u64, Vec<u64>>,
+    /// `gethostbyname` scratch allocations (reused, POSIX static).
+    hostent_allocs: Vec<u64>,
+    /// Live `mmap` regions keyed by guest address.
+    mappings: HashMap<u64, MappingState>,
+    /// `pthread_rwlock` state keyed by guest address.
+    rwlocks: HashMap<u64, RwLockState>,
+    /// Blocked-signal mask (bits for signals 1..=64).
+    signal_mask: u64,
+    /// Socket options stored per fd (`SO_RCVBUF` etc.).
+    sock_opts: HashMap<(i32, i32, i32), i32>,
+    /// Connection accepted early by `poll` readiness probing.
+    pending_accept: HashMap<i32, GuestFd>,
+    /// Byte read early by `poll` probing a Unix stream (std has no
+    /// stable peek for it); served first by the next read.
+    unix_pushback: HashMap<i32, VecDeque<u8>>,
 }
 
 impl Default for BridgeState {
@@ -908,6 +1073,16 @@ impl Default for BridgeState {
             current_exception: None,
             uncaught_exceptions: 0,
             prctl_name: None,
+            streams: HashMap::new(),
+            dirs: HashMap::new(),
+            addrinfo_allocs: HashMap::new(),
+            hostent_allocs: Vec::new(),
+            mappings: HashMap::new(),
+            rwlocks: HashMap::new(),
+            signal_mask: 0,
+            sock_opts: HashMap::new(),
+            pending_accept: HashMap::new(),
+            unix_pushback: HashMap::new(),
         }
     }
 }
@@ -1269,6 +1444,104 @@ impl HostBridge {
             ("sem_trywait", builtin_sem_trywait),
             ("sem_timedwait", builtin_sem_trywait),
             ("sem_getvalue", builtin_sem_getvalue),
+            // stdio / sockets / mmap / dirs / time / signals (the
+            // 87-symbol surface Free Fire 1.135.1 imports at load).
+            ("fopen", builtin_fopen),
+            ("fclose", builtin_fclose),
+            ("fread", builtin_fread),
+            ("fwrite", builtin_fwrite),
+            ("fseek", builtin_fseek),
+            ("ftell", builtin_ftell),
+            ("feof", builtin_feof),
+            ("ferror", builtin_ferror),
+            ("clearerr", builtin_clearerr),
+            ("fflush", builtin_fflush),
+            ("fputc", builtin_fputc),
+            ("putc", builtin_fputc),
+            ("fputs", builtin_fputs),
+            ("fgets", builtin_fgets),
+            ("fgetc", builtin_fgetc),
+            ("getc", builtin_fgetc),
+            ("ungetc", builtin_ungetc),
+            ("fileno", builtin_fileno),
+            ("fdopen", builtin_fdopen),
+            ("setvbuf", builtin_setvbuf),
+            ("setbuf", builtin_setbuf),
+            ("vfprintf", builtin_vfprintf),
+            ("rewind", builtin_rewind),
+            ("socket", builtin_socket),
+            ("bind", builtin_bind),
+            ("listen", builtin_listen),
+            ("accept", builtin_accept),
+            ("connect", builtin_connect),
+            ("send", builtin_send),
+            ("recv", builtin_recv),
+            ("sendto", builtin_sendto),
+            ("recvfrom", builtin_recvfrom),
+            ("shutdown", builtin_shutdown),
+            ("getsockname", builtin_getsockname),
+            ("getpeername", builtin_getpeername),
+            ("getsockopt", builtin_getsockopt),
+            ("setsockopt", builtin_setsockopt),
+            ("socketpair", builtin_socketpair),
+            ("fcntl", builtin_fcntl),
+            ("poll", builtin_poll),
+            ("inet_pton", builtin_inet_pton),
+            ("inet_ntop", builtin_inet_ntop),
+            ("getaddrinfo", builtin_getaddrinfo),
+            ("freeaddrinfo", builtin_freeaddrinfo),
+            ("getnameinfo", builtin_getnameinfo),
+            ("gai_strerror", builtin_gai_strerror),
+            ("gethostbyname", builtin_gethostbyname),
+            ("if_nametoindex", builtin_if_nametoindex),
+            ("mmap", builtin_mmap),
+            ("munmap", builtin_munmap),
+            ("mprotect", builtin_mprotect),
+            ("mlock", builtin_mlock),
+            ("madvise", builtin_madvise),
+            ("opendir", builtin_opendir),
+            ("readdir", builtin_readdir),
+            ("closedir", builtin_closedir),
+            ("chmod", builtin_chmod),
+            ("basename", builtin_basename),
+            ("fnmatch", builtin_fnmatch),
+            ("memrchr", builtin_memrchr),
+            ("stpcpy", builtin_stpcpy),
+            ("strcspn", builtin_strcspn),
+            ("strspn", builtin_strspn),
+            ("strpbrk", builtin_strpbrk),
+            ("strtok_r", builtin_strtok_r),
+            ("sscanf", builtin_sscanf),
+            ("time", builtin_time),
+            ("gettimeofday", builtin_gettimeofday),
+            ("gmtime_r", builtin_gmtime_r),
+            ("localtime_r", builtin_localtime_r),
+            ("getuid", builtin_getuid),
+            ("geteuid", builtin_geteuid),
+            ("getgid", builtin_getgid),
+            ("getegid", builtin_getegid),
+            ("gethostname", builtin_gethostname),
+            ("getpwuid_r", builtin_getpwuid_r),
+            ("sigfillset", builtin_sigfillset),
+            ("sigemptyset", builtin_sigemptyset),
+            ("sigaddset", builtin_sigaddset),
+            ("sigdelset", builtin_sigdelset),
+            ("sigismember", builtin_sigismember),
+            ("sigprocmask", builtin_sigprocmask),
+            ("kill", builtin_kill),
+            ("sigsetjmp", builtin_sigsetjmp),
+            ("siglongjmp", builtin_siglongjmp),
+            ("pthread_rwlock_init", builtin_rwlock_init),
+            ("pthread_rwlock_rdlock", builtin_rwlock_rdlock),
+            ("pthread_rwlock_wrlock", builtin_rwlock_wrlock),
+            ("pthread_rwlock_unlock", builtin_rwlock_unlock),
+            ("pthread_rwlock_destroy", builtin_rwlock_destroy),
+            ("fork", builtin_fork),
+            ("execl", builtin_execl),
+            ("waitpid", builtin_waitpid),
+            ("tcgetattr", builtin_tcgetattr),
+            ("tcsetattr", builtin_tcsetattr),
+            ("ioctl", builtin_ioctl),
             // libandroid: assets / configuration / looper / input.
             ("AAssetManager_fromJava", builtin_asset_manager_from_java),
             ("AAssetManager_open", builtin_asset_manager_open),
@@ -1534,6 +1807,18 @@ impl HostBridge {
         self.state
             .stub_by_name
             .insert("__stack_chk_guard".to_owned(), STACK_CHK_GUARD_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("__sF".to_owned(), SF_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("stdin".to_owned(), STDIN_PTR_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("stdout".to_owned(), STDOUT_PTR_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("stderr".to_owned(), STDERR_PTR_ADDRESS);
     }
 
     /// Register `handler` under `name`; returns its guest stub address.
@@ -1830,6 +2115,22 @@ impl HostBridge {
             .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
         let canary =
             (nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15) & !0xff;
+        // __sF[0..3]: fd at offset 0 of each 64-byte FILE object;
+        // stdin/stdout/stderr cells hold the FILE* values.
+        for index in 0..3u64 {
+            memory
+                .write_int(SF_ADDRESS + index * 64, 4, index)
+                .map_err(GuestError::Memory)?;
+        }
+        memory
+            .write_int(STDIN_PTR_ADDRESS, 8, SF_ADDRESS)
+            .map_err(GuestError::Memory)?;
+        memory
+            .write_int(STDOUT_PTR_ADDRESS, 8, SF_ADDRESS + 64)
+            .map_err(GuestError::Memory)?;
+        memory
+            .write_int(STDERR_PTR_ADDRESS, 8, SF_ADDRESS + 128)
+            .map_err(GuestError::Memory)?;
         memory
             .write_int(
                 STACK_CHK_GUARD_ADDRESS,
@@ -3268,6 +3569,185 @@ fn open_common(
     }
 }
 
+/// `O_NONBLOCK` (asm-generic).
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Apply the guest `O_NONBLOCK` flag to a host socket before an
+/// operation, so blocking semantics match what the guest asked for.
+fn apply_nonblock(context: &HostContext<'_>, fd: i32) {
+    let nonblock = context.files.fd_flags.get(&fd).copied().unwrap_or(0) & O_NONBLOCK != 0;
+    match context.files.get_fd(fd) {
+        Some(GuestFd::TcpStream(stream)) => {
+            let _ = stream.set_nonblocking(nonblock);
+        }
+        Some(GuestFd::TcpListener(listener)) => {
+            let _ = listener.set_nonblocking(nonblock);
+        }
+        Some(GuestFd::Udp(socket)) => {
+            let _ = socket.set_nonblocking(nonblock);
+        }
+        Some(GuestFd::UnixStream(stream)) => {
+            let _ = stream.set_nonblocking(nonblock);
+        }
+        Some(GuestFd::UnixListener(listener)) => {
+            let _ = listener.set_nonblocking(nonblock);
+        }
+        _ => {}
+    }
+}
+
+/// Read up to `count` bytes from any guest fd into guest memory.
+/// Outer `Err` is a bridge/memory failure; inner `Err` is an errno.
+fn fd_read(
+    context: &mut HostContext<'_>,
+    fd: i32,
+    buffer: u64,
+    count: usize,
+) -> HostResult<Result<usize, i32>> {
+    apply_nonblock(context, fd);
+    match context.files.get_fd_mut(fd) {
+        None | Some(GuestFd::Stdout | GuestFd::Stderr) => Ok(Err(EBADF)),
+        Some(GuestFd::Stdin) => {
+            let take = count.min(context.files.stdin.len());
+            let bytes: Vec<u8> = context.files.stdin.drain(..take).collect();
+            context.write_bytes(buffer, &bytes)?;
+            Ok(Ok(take))
+        }
+        Some(GuestFd::File { file, .. }) => {
+            let mut file = match file.try_clone() {
+                Ok(file) => file,
+                Err(error) => return Ok(Err(error.raw_os_error().unwrap_or(EIO))),
+            };
+            read_host_into_guest(context, buffer, count, &mut file)
+        }
+        Some(GuestFd::TcpStream(stream)) => {
+            let mut stream = match stream.try_clone() {
+                Ok(stream) => stream,
+                Err(error) => return Ok(Err(error.raw_os_error().unwrap_or(EIO))),
+            };
+            read_host_into_guest(context, buffer, count, &mut stream)
+        }
+        Some(GuestFd::UnixStream(stream)) => {
+            let mut stream = match stream.try_clone() {
+                Ok(stream) => stream,
+                Err(error) => return Ok(Err(error.raw_os_error().unwrap_or(EIO))),
+            };
+            let mut done = 0usize;
+            if let Some(queue) = context.state.unix_pushback.get_mut(&fd) {
+                let take = count.min(queue.len());
+                let bytes: Vec<u8> = queue.drain(..take).collect();
+                context.write_bytes(buffer, &bytes)?;
+                done = take;
+            }
+            if done >= count {
+                return Ok(Ok(done));
+            }
+            match read_host_into_guest(context, buffer + done as u64, count - done, &mut stream)? {
+                Ok(read) => Ok(Ok(done + read)),
+                Err(_) if done > 0 => Ok(Ok(done)),
+                Err(errno) => Ok(Err(errno)),
+            }
+        }
+        Some(GuestFd::Udp(socket)) => {
+            let socket = match socket.try_clone() {
+                Ok(socket) => socket,
+                Err(error) => return Ok(Err(error.raw_os_error().unwrap_or(EIO))),
+            };
+            let mut chunk = vec![0u8; count.min(65_536)];
+            match socket.recv(&mut chunk) {
+                Ok(read) => {
+                    context.write_bytes(buffer, &chunk[..read])?;
+                    Ok(Ok(read))
+                }
+                Err(error) => Ok(Err(error.raw_os_error().unwrap_or(EIO))),
+            }
+        }
+        Some(
+            GuestFd::SocketPending { .. } | GuestFd::TcpListener(_) | GuestFd::UnixListener(_),
+        ) => Ok(Err(ENOTCONN)),
+    }
+}
+
+fn read_host_into_guest(
+    context: &mut HostContext<'_>,
+    buffer: u64,
+    count: usize,
+    source: &mut dyn Read,
+) -> HostResult<Result<usize, i32>> {
+    let mut done = 0usize;
+    let mut chunk = vec![0u8; COPY_CHUNK];
+    while done < count {
+        let want = (count - done).min(COPY_CHUNK);
+        match source.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(read) => {
+                context.write_bytes(buffer + done as u64, &chunk[..read])?;
+                done += read;
+                if read < want {
+                    break;
+                }
+            }
+            Err(error) if done == 0 => {
+                return Ok(Err(error.raw_os_error().unwrap_or(EIO)));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(Ok(done))
+}
+
+/// Write `count` bytes from guest memory to any guest fd.
+fn fd_write(
+    context: &mut HostContext<'_>,
+    fd: i32,
+    buffer: u64,
+    count: usize,
+) -> HostResult<Result<usize, i32>> {
+    apply_nonblock(context, fd);
+    match context.files.get_fd(fd) {
+        None | Some(GuestFd::Stdin) => return Ok(Err(EBADF)),
+        Some(
+            GuestFd::SocketPending { .. } | GuestFd::TcpListener(_) | GuestFd::UnixListener(_),
+        ) => {
+            return Ok(Err(ENOTCONN));
+        }
+        Some(_) => {}
+    }
+    let mut done = 0usize;
+    while done < count {
+        let step = (count - done).min(COPY_CHUNK);
+        let bytes = context.read_bytes(buffer + done as u64, step)?;
+        let written = match context.files.get_fd_mut(fd) {
+            Some(GuestFd::Stdout) => {
+                context.files.stdout.extend_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Some(GuestFd::Stderr) => {
+                context.files.stderr.extend_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Some(GuestFd::File { file, .. }) => file.write(&bytes),
+            Some(GuestFd::TcpStream(stream)) => stream.write(&bytes),
+            Some(GuestFd::UnixStream(stream)) => stream.write(&bytes),
+            Some(GuestFd::Udp(socket)) => socket.send(&bytes),
+            _ => return Ok(Err(EBADF)),
+        };
+        match written {
+            Ok(written) => {
+                done += written;
+                if written < step {
+                    break;
+                }
+            }
+            Err(error) if done == 0 => {
+                return Ok(Err(error.raw_os_error().unwrap_or(EIO)));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(Ok(done))
+}
+
 fn builtin_open(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     open_common(
         context,
@@ -3300,6 +3780,9 @@ fn builtin_close(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     match slot {
         Some(slot) if slot.is_some() => {
             *slot = None;
+            context.files.fd_flags.remove(&fd);
+            context.files.fd_cloexec.remove(&fd);
+            context.state.pending_accept.remove(&fd);
             Ok(0i64.into())
         }
         _ => context.fail(EBADF),
@@ -3310,40 +3793,9 @@ fn builtin_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
     let buffer = context.arg(1);
     let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
-    match context.files.get_fd_mut(fd) {
-        None | Some(GuestFd::Stdout | GuestFd::Stderr) => context.fail(EBADF),
-        Some(GuestFd::Stdin) => {
-            let take = count.min(context.files.stdin.len());
-            let bytes: Vec<u8> = context.files.stdin.drain(..take).collect();
-            context.write_bytes(buffer, &bytes)?;
-            Ok(take.into())
-        }
-        Some(GuestFd::File { file, .. }) => {
-            // Cloned handle shares the file offset (dup semantics) and
-            // frees the context borrow for guest-memory writes.
-            let mut file = match file.try_clone() {
-                Ok(file) => file,
-                Err(error) => return context.fail_io(&error),
-            };
-            let mut done = 0usize;
-            let mut chunk = vec![0u8; COPY_CHUNK];
-            while done < count {
-                let want = (count - done).min(COPY_CHUNK);
-                match file.read(&mut chunk[..want]) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        context.write_bytes(buffer + done as u64, &chunk[..read])?;
-                        done += read;
-                        if read < want {
-                            break;
-                        }
-                    }
-                    Err(error) if done == 0 => return context.fail_io(&error),
-                    Err(_) => break,
-                }
-            }
-            Ok(done.into())
-        }
+    match fd_read(context, fd, buffer, count)? {
+        Ok(done) => Ok(done.into()),
+        Err(errno) => context.fail(errno),
     }
 }
 
@@ -3351,37 +3803,10 @@ fn builtin_write(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
     let buffer = context.arg(1);
     let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
-    // Validate the descriptor before touching guest memory.
-    match context.files.get_fd(fd) {
-        None | Some(GuestFd::Stdin) => return context.fail(EBADF),
-        Some(_) => {}
+    match fd_write(context, fd, buffer, count)? {
+        Ok(done) => Ok(done.into()),
+        Err(errno) => context.fail(errno),
     }
-    let mut done = 0usize;
-    while done < count {
-        let step = (count - done).min(COPY_CHUNK);
-        let bytes = context.read_bytes(buffer + done as u64, step)?;
-        let written = match context.files.get_fd_mut(fd) {
-            Some(GuestFd::Stdout) => {
-                context.files.stdout.extend_from_slice(&bytes);
-                bytes.len()
-            }
-            Some(GuestFd::Stderr) => {
-                context.files.stderr.extend_from_slice(&bytes);
-                bytes.len()
-            }
-            Some(GuestFd::File { file, .. }) => match file.write(&bytes) {
-                Ok(written) => written,
-                Err(error) if done == 0 => return context.fail_io(&error),
-                Err(_) => break,
-            },
-            _ => return context.fail(EBADF),
-        };
-        done += written;
-        if written < step {
-            break;
-        }
-    }
-    Ok(done.into())
 }
 
 fn builtin_lseek(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
@@ -4532,25 +4957,13 @@ fn builtin_vprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
 }
 
-/// `fprintf` only understands the captured stdout/stderr streams,
-/// identified by the sentinel values 1 and 2 (the same numbers as the
-/// guest fds). Real `FILE*` objects do not exist yet; anything else
-/// is an explicit error instead of a fabricated stream.
+/// `fprintf` writes through the real stdio stream table (the legacy
+/// sentinel values 1/2 still resolve to stdout/stderr).
 fn builtin_fprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    let stream = context.arg(0);
     let format = context.read_cstring_lossy(context.arg(1))?;
     let args = varargs(context, 2);
     let text = format_guest(context, &format, &args)?;
-    match stream {
-        1 => context.files.stdout.extend_from_slice(text.as_bytes()),
-        2 => context.files.stderr.extend_from_slice(text.as_bytes()),
-        other => {
-            return Err(HostError::new(format!(
-                "fprintf to unknown FILE* {other:#x} (only stdout=1/stderr=2 sentinels exist)"
-            )));
-        }
-    }
-    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+    write_text_to_stream(context, context.arg(0), &text)
 }
 
 /// Parse a C integer prefix; returns (value, bytes consumed).
@@ -5138,6 +5551,2821 @@ fn builtin_raise(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             context.call_guest(address, [signum as u64, 0, 0, 0, 0, 0, 0, 0])?;
             Ok(0i64.into())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stdio FILE* streams, sockets, mmap, directories, time, ids, signals,
+// rwlocks and the honest ENOSYS family. This is the exact 87-symbol
+// surface Free Fire 1.135.1 imports at load (run-apk, 2026-12-24),
+// implemented for real where the cooperative model allows and with
+// explicit documented errors where it does not (fork/exec, tty).
+//
+// stdio: FILE* is a 64-byte guest struct (fd@0, flags@4, eof@8,
+// error@12) mirrored from a host StreamState; __sF holds the three
+// standard streams. I/O is unbuffered (setvbuf records the mode);
+// append mode seeks to end before every write, as POSIX requires.
+// ---------------------------------------------------------------------------
+
+fn sync_stream_struct(context: &mut HostContext<'_>, stream: u64) {
+    if let Some(state) = context.state.streams.get(&stream).copied() {
+        let _ = context
+            .memory
+            .write_int(stream, 4, u64::from(state.fd as u32));
+        let _ = context
+            .memory
+            .write_int(stream + 8, 4, u64::from(state.eof));
+        let _ = context
+            .memory
+            .write_int(stream + 12, 4, u64::from(state.error));
+    }
+}
+
+/// Resolve a guest FILE* to its state, materialising the standard
+/// streams (`__sF[0..3]`, also the legacy sentinel values 0/1/2 the
+/// old fprintf accepted) on first use.
+fn stream_state(context: &mut HostContext<'_>, stream: u64) -> Option<StreamState> {
+    let stream = match stream {
+        0 => SF_ADDRESS,
+        1 => SF_ADDRESS + 64,
+        2 => SF_ADDRESS + 128,
+        other => other,
+    };
+    if let Some(state) = context.state.streams.get(&stream) {
+        return Some(*state);
+    }
+    if (SF_ADDRESS..SF_ADDRESS + 192).contains(&stream) && (stream - SF_ADDRESS) % 64 == 0 {
+        let fd = ((stream - SF_ADDRESS) / 64) as i32;
+        let state = StreamState {
+            fd,
+            append: false,
+            eof: false,
+            error: false,
+            buf_mode: 0,
+            pushback: None,
+        };
+        context.state.streams.insert(stream, state);
+        sync_stream_struct(context, stream);
+        return Some(state);
+    }
+    None
+}
+
+fn stream_ptr(stream: u64) -> u64 {
+    match stream {
+        0 => SF_ADDRESS,
+        1 => SF_ADDRESS + 64,
+        2 => SF_ADDRESS + 128,
+        other => other,
+    }
+}
+
+fn make_stream(context: &mut HostContext<'_>, fd: i32, append: bool) -> HostResult<u64> {
+    let Some(stream) = context.heap.alloc(64) else {
+        return Ok(0);
+    };
+    context.state.streams.insert(
+        stream,
+        StreamState {
+            fd,
+            append,
+            eof: false,
+            error: false,
+            buf_mode: 0,
+            pushback: None,
+        },
+    );
+    context.write_bytes(stream, &[0u8; 64])?;
+    sync_stream_struct(context, stream);
+    Ok(stream)
+}
+
+/// Parse an fopen mode into (open flags, append).
+fn parse_fopen_mode(mode: &[u8]) -> Option<(i32, bool)> {
+    const O_WRONLY: i32 = 1;
+    const O_RDWR: i32 = 2;
+    const O_CREAT: i32 = 0o100;
+    const O_EXCL: i32 = 0o200;
+    const O_TRUNC: i32 = 0o1000;
+    const O_APPEND: i32 = 0o2000;
+    let plus = mode.contains(&b'+');
+    let (mut flags, append) = match mode.first()? {
+        b'r' => (if plus { O_RDWR } else { 0 }, false),
+        b'w' => (
+            (if plus { O_RDWR } else { O_WRONLY }) | O_CREAT | O_TRUNC,
+            false,
+        ),
+        b'a' => (
+            (if plus { O_RDWR } else { O_WRONLY }) | O_CREAT | O_APPEND,
+            true,
+        ),
+        _ => return None,
+    };
+    if mode.contains(&b'x') {
+        flags |= O_EXCL;
+    }
+    Some((flags, append))
+}
+
+fn builtin_fopen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mode = context.read_cstring(context.arg(1)).unwrap_or_default();
+    let Some((flags, append)) = parse_fopen_mode(&mode) else {
+        context.set_errno(EINVAL);
+        return Ok(0u64.into());
+    };
+    let opened = open_common(context, None, context.arg(0), flags, 0o666)?;
+    let fd = opened.x0 as i64 as i32;
+    if fd < 0 {
+        return Ok(0u64.into());
+    }
+    Ok(make_stream(context, fd, append)?.into())
+}
+
+fn builtin_fdopen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    if context.files.get_fd(fd).is_none() {
+        context.set_errno(EBADF);
+        return Ok(0u64.into());
+    }
+    let mode = context.read_cstring(context.arg(1)).unwrap_or_default();
+    let Some((_, append)) = parse_fopen_mode(&mode) else {
+        context.set_errno(EINVAL);
+        return Ok(0u64.into());
+    };
+    Ok(make_stream(context, fd, append)?.into())
+}
+
+fn builtin_fclose(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = stream_ptr(context.arg(0));
+    let Some(state) = stream_state(context, stream) else {
+        return context.fail(EBADF);
+    };
+    context.state.streams.remove(&stream);
+    // Closing a standard stream closes its fd too (POSIX); the __sF
+    // slot itself is static and is not freed.
+    let slot = usize::try_from(state.fd)
+        .ok()
+        .and_then(|i| context.files.fds.get_mut(i));
+    match slot {
+        Some(slot) if slot.is_some() => {
+            *slot = None;
+            Ok(0i64.into())
+        }
+        _ => context.fail(EBADF),
+    }
+}
+
+fn stream_read(
+    context: &mut HostContext<'_>,
+    stream: u64,
+    buffer: u64,
+    count: usize,
+) -> HostResult<Result<usize, i32>> {
+    let Some(mut state) = stream_state(context, stream) else {
+        return Ok(Err(EBADF));
+    };
+    let mut done = 0usize;
+    if let Some(byte) = state.pushback.take() {
+        if count > 0 {
+            context.write_bytes(buffer, &[byte])?;
+            done = 1;
+        } else {
+            state.pushback = Some(byte);
+        }
+    }
+    if done < count {
+        match fd_read(context, state.fd, buffer + done as u64, count - done)? {
+            Ok(read) => {
+                if read == 0 && count > done {
+                    state.eof = true;
+                }
+                done += read;
+            }
+            Err(errno) => {
+                state.error = true;
+                context.state.streams.insert(stream_ptr(stream), state);
+                sync_stream_struct(context, stream_ptr(stream));
+                return Ok(Err(errno));
+            }
+        }
+    }
+    context.state.streams.insert(stream_ptr(stream), state);
+    sync_stream_struct(context, stream_ptr(stream));
+    Ok(Ok(done))
+}
+
+fn stream_write(
+    context: &mut HostContext<'_>,
+    stream: u64,
+    buffer: u64,
+    count: usize,
+) -> HostResult<Result<usize, i32>> {
+    let Some(mut state) = stream_state(context, stream) else {
+        return Ok(Err(EBADF));
+    };
+    if state.append {
+        if let Some(GuestFd::File { file, .. }) = context.files.get_fd_mut(state.fd) {
+            let _ = file.seek(SeekFrom::End(0));
+        }
+    }
+    match fd_write(context, state.fd, buffer, count)? {
+        Ok(done) => {
+            if done < count {
+                state.error = true;
+            }
+            context.state.streams.insert(stream_ptr(stream), state);
+            sync_stream_struct(context, stream_ptr(stream));
+            Ok(Ok(done))
+        }
+        Err(errno) => {
+            state.error = true;
+            context.state.streams.insert(stream_ptr(stream), state);
+            sync_stream_struct(context, stream_ptr(stream));
+            Ok(Err(errno))
+        }
+    }
+}
+
+fn builtin_fread(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let nmemb = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let total = size.saturating_mul(nmemb);
+    if size == 0 || nmemb == 0 {
+        return Ok(0u64.into());
+    }
+    match stream_read(context, context.arg(3), context.arg(0), total)? {
+        Ok(done) => Ok((done / size).into()),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok(0u64.into())
+        }
+    }
+}
+
+fn builtin_fwrite(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let nmemb = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let total = size.saturating_mul(nmemb);
+    if size == 0 || nmemb == 0 {
+        return Ok(0u64.into());
+    }
+    match stream_write(context, context.arg(3), context.arg(0), total)? {
+        Ok(done) => Ok((done / size).into()),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok(0u64.into())
+        }
+    }
+}
+
+fn builtin_fseek(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(state) = stream_state(context, context.arg(0)) else {
+        return context.fail(EBADF);
+    };
+    let offset = context.arg(1) as i64;
+    let position = match context.arg(2) as i32 {
+        0 if offset >= 0 => SeekFrom::Start(offset as u64),
+        1 => SeekFrom::Current(offset),
+        2 => SeekFrom::End(offset),
+        _ => return context.fail(EINVAL),
+    };
+    match context.files.get_fd_mut(state.fd) {
+        Some(GuestFd::File { file, .. }) => match file.seek(position) {
+            Ok(_) => {
+                if let Some(entry) = context.state.streams.get_mut(&stream_ptr(context.arg(0))) {
+                    entry.eof = false;
+                    entry.pushback = None;
+                }
+                sync_stream_struct(context, stream_ptr(context.arg(0)));
+                Ok(0i64.into())
+            }
+            Err(error) => context.fail_io(&error),
+        },
+        Some(_) => context.fail(ESPIPE),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_ftell(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(state) = stream_state(context, context.arg(0)) else {
+        return context.fail(EBADF);
+    };
+    match context.files.get_fd_mut(state.fd) {
+        Some(GuestFd::File { file, .. }) => match file.stream_position() {
+            Ok(at) => Ok(HostReturn::from(at as i64)),
+            Err(error) => context.fail_io(&error),
+        },
+        Some(_) => context.fail(ESPIPE),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_rewind(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let saved = context.cpu.x[2];
+    context.cpu.x[1] = 0;
+    context.cpu.x[2] = 0;
+    let result = builtin_fseek(context);
+    context.cpu.x[2] = saved;
+    // rewind returns void and clears the error indicator.
+    if let Some(entry) = context.state.streams.get_mut(&stream_ptr(context.arg(0))) {
+        entry.error = false;
+    }
+    result.map(|_| HostReturn::from(0i64))
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_feof(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(i64::from(stream_state(context, context.arg(0)).is_some_and(|s| s.eof)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_ferror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(i64::from(stream_state(context, context.arg(0)).is_some_and(|s| s.error)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_clearerr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if let Some(entry) = context.state.streams.get_mut(&stream_ptr(context.arg(0))) {
+        entry.eof = false;
+        entry.error = false;
+    }
+    sync_stream_struct(context, stream_ptr(context.arg(0)));
+    Ok(0i64.into())
+}
+
+fn builtin_fflush(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Unbuffered I/O: nothing to flush, but the stream must exist
+    // (NULL flushes all streams and always succeeds here).
+    if context.arg(0) != 0 && stream_state(context, context.arg(0)).is_none() {
+        return context.fail(EBADF);
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_fputc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let byte = context.arg(0) as u8;
+    // Write through a scratch heap cell so fd_write sees guest memory.
+    let Some(scratch) = context.heap.alloc(16) else {
+        return context.fail(ENOMEM);
+    };
+    context.write_bytes(scratch, &[byte])?;
+    let result = stream_write(context, context.arg(1), scratch, 1)?;
+    context.heap.free(scratch);
+    match result {
+        Ok(1) => Ok(i64::from(byte).into()),
+        Ok(_) => Ok((-1i64).into()),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok((-1i64).into())
+        }
+    }
+}
+
+fn builtin_fputs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    let Some(scratch) = context.heap.alloc(bytes.len().max(16)) else {
+        return context.fail(ENOMEM);
+    };
+    context.write_bytes(scratch, &bytes)?;
+    let result = stream_write(context, context.arg(1), scratch, bytes.len())?;
+    context.heap.free(scratch);
+    match result {
+        Ok(done) if done == bytes.len() => Ok(0i64.into()),
+        Ok(_) => Ok((-1i64).into()),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok((-1i64).into())
+        }
+    }
+}
+
+fn builtin_fgetc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(scratch) = context.heap.alloc(16) else {
+        return context.fail(ENOMEM);
+    };
+    let result = stream_read(context, context.arg(0), scratch, 1)?;
+    let byte = context.read_bytes(scratch, 1).unwrap_or_default();
+    context.heap.free(scratch);
+    match result {
+        Ok(1) => Ok(i64::from(byte.first().copied().unwrap_or(0)).into()),
+        Ok(_) => Ok((-1i64).into()),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok((-1i64).into())
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_ungetc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let byte = context.arg(0);
+    if byte == u64::MAX {
+        return Ok((-1i64).into());
+    }
+    let stream = stream_ptr(context.arg(1));
+    if stream_state(context, stream).is_none() {
+        return Ok((-1i64).into());
+    }
+    if let Some(entry) = context.state.streams.get_mut(&stream) {
+        entry.pushback = Some(byte as u8);
+        entry.eof = false;
+    }
+    Ok(i64::from(byte as u8).into())
+}
+
+fn builtin_fgets(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let buffer = context.arg(0);
+    let size = context.arg(1) as i32;
+    if size <= 0 {
+        return Ok(0u64.into());
+    }
+    let limit = (size - 1) as usize;
+    let mut done = 0usize;
+    while done < limit {
+        match stream_read(context, context.arg(2), buffer + done as u64, 1)? {
+            Ok(0) => break,
+            Ok(_) => {
+                let byte = context.read_bytes(buffer + done as u64, 1)?;
+                done += 1;
+                if byte.first() == Some(&b'\n') {
+                    break;
+                }
+            }
+            Err(errno) => {
+                context.set_errno(errno);
+                break;
+            }
+        }
+    }
+    if done == 0 {
+        return Ok(0u64.into());
+    }
+    context.write_bytes(buffer + done as u64, &[0])?;
+    Ok(buffer.into())
+}
+
+fn builtin_fileno(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match stream_state(context, context.arg(0)) {
+        Some(state) => Ok(i64::from(state.fd).into()),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_setvbuf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Mode recorded; this runtime's stdio is unbuffered regardless
+    // (documented), which is always correct, just not faster.
+    let stream = stream_ptr(context.arg(0));
+    if stream_state(context, stream).is_none() {
+        return context.fail(EBADF);
+    }
+    let mode = context.arg(2) as i32;
+    if let Some(entry) = context.state.streams.get_mut(&stream) {
+        entry.buf_mode = mode;
+    }
+    Ok(0i64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_setbuf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = stream_ptr(context.arg(0));
+    let mode = if context.arg(1) == 0 { 2 } else { 0 };
+    if let Some(entry) = context.state.streams.get_mut(&stream) {
+        entry.buf_mode = mode;
+    }
+    Ok(0i64.into())
+}
+
+fn write_text_to_stream(
+    context: &mut HostContext<'_>,
+    stream: u64,
+    text: &str,
+) -> HostResult<HostReturn> {
+    let bytes = text.as_bytes();
+    let Some(scratch) = context.heap.alloc(bytes.len().max(16)) else {
+        return context.fail(ENOMEM);
+    };
+    context.write_bytes(scratch, bytes)?;
+    let result = stream_write(context, stream, scratch, bytes.len())?;
+    context.heap.free(scratch);
+    match result {
+        Ok(done) => Ok(i64::try_from(done).unwrap_or(i64::MAX).into()),
+        Err(errno) => context.fail(errno),
+    }
+}
+
+fn builtin_vfprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = va_list_args(context, context.arg(2))?;
+    let text = format_guest(context, &format, &args)?;
+    write_text_to_stream(context, context.arg(0), &text)
+}
+
+// ---------------------------------------------------------------------------
+// Sockets: real host sockets via std::net / std::os::unix::net.
+// `socket()` returns a pending descriptor (std has no unbound socket);
+// the real socket materialises at bind/connect/listen. Consequences,
+// documented: getsockopt before materialisation answers from stored
+// options, and an unbound UDP socket gets its ephemeral port at first
+// sendto. sockaddr_in / sockaddr_in6 / sockaddr_un are parsed and
+// written in their real AArch64 layouts.
+// ---------------------------------------------------------------------------
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 10;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+
+fn parse_sockaddr(context: &HostContext<'_>, address: u64, len: u32) -> Result<SocketAddr, i32> {
+    if address == 0 || len < 2 {
+        return Err(EINVAL);
+    }
+    let family = i32::from(context.memory.read_int(address, 2).map_err(|_| EINVAL)? as u16);
+    match family {
+        AF_INET => {
+            if len < 16 {
+                return Err(EINVAL);
+            }
+            let port = u16::from_be_bytes(
+                context
+                    .read_bytes(address + 2, 2)
+                    .map_err(|_| EINVAL)?
+                    .try_into()
+                    .unwrap_or([0, 0]),
+            );
+            let ip = context.read_bytes(address + 4, 4).map_err(|_| EINVAL)?;
+            Ok(SocketAddr::from((
+                Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
+                port,
+            )))
+        }
+        AF_INET6 => {
+            if len < 28 {
+                return Err(EINVAL);
+            }
+            let port = u16::from_be_bytes(
+                context
+                    .read_bytes(address + 2, 2)
+                    .map_err(|_| EINVAL)?
+                    .try_into()
+                    .unwrap_or([0, 0]),
+            );
+            let ip = context.read_bytes(address + 8, 16).map_err(|_| EINVAL)?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip);
+            Ok(SocketAddr::from((Ipv6Addr::from(octets), port)))
+        }
+        _ => Err(EAFNOSUPPORT),
+    }
+}
+
+fn parse_sockaddr_un(
+    context: &mut HostContext<'_>,
+    address: u64,
+    len: u32,
+) -> Result<PathBuf, i32> {
+    if address == 0 || len < 3 {
+        return Err(EINVAL);
+    }
+    let bytes = context
+        .read_bytes(address + 2, (len - 2).min(108) as usize)
+        .map_err(|_| EINVAL)?;
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    if end == 0 {
+        // Abstract socket: not modelled (documented).
+        return Err(EINVAL);
+    }
+    let guest = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]));
+    context.files.resolve(&guest, None)
+}
+
+fn write_sockaddr(
+    context: &mut HostContext<'_>,
+    address: u64,
+    len_ptr: u64,
+    socket_addr: SocketAddr,
+) -> HostResult<()> {
+    if address == 0 {
+        return Ok(());
+    }
+    let capacity = if len_ptr != 0 {
+        context.memory.read_int(len_ptr, 4).unwrap_or(0) as u32
+    } else {
+        128
+    };
+    let mut bytes = [0u8; 28];
+    let written = match socket_addr {
+        SocketAddr::V4(v4) => {
+            bytes[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            bytes[2..4].copy_from_slice(&v4.port().to_be_bytes());
+            bytes[4..8].copy_from_slice(&v4.ip().octets());
+            16
+        }
+        SocketAddr::V6(v6) => {
+            bytes[0..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+            bytes[2..4].copy_from_slice(&v6.port().to_be_bytes());
+            bytes[8..24].copy_from_slice(&v6.ip().octets());
+            bytes[24..28].copy_from_slice(&v6.scope_id().to_le_bytes());
+            28
+        }
+    };
+    let count = (capacity as usize).min(written);
+    if count > 0 {
+        context.write_bytes(address, &bytes[..count])?;
+    }
+    if len_ptr != 0 {
+        context
+            .memory
+            .write_int(len_ptr, 4, u64::from(written as u32))?;
+    }
+    Ok(())
+}
+
+fn builtin_socket(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let domain = context.arg(0) as i32;
+    let sock_type = context.arg(1) as i32 & 0xf;
+    if !matches!(domain, AF_UNIX | AF_INET | AF_INET6) {
+        return context.fail(EAFNOSUPPORT);
+    }
+    if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM) {
+        return context.fail(EPROTONOSUPPORT);
+    }
+    if domain == AF_UNIX && sock_type == SOCK_DGRAM {
+        return context.fail(EPROTONOSUPPORT);
+    }
+    let fd = context.files.alloc_fd(GuestFd::SocketPending {
+        domain,
+        sock_type,
+        bound: None,
+        unix_path: None,
+        reuse_addr: false,
+    });
+    if context.arg(1) as i32 & 0o4000 != 0 {
+        context.files.fd_flags.insert(fd, O_NONBLOCK);
+    }
+    Ok(i64::from(fd).into())
+}
+
+fn builtin_socketpair(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) as i32 != AF_UNIX {
+        return context.fail(EAFNOSUPPORT);
+    }
+    match UnixStream::pair() {
+        Ok((a, b)) => {
+            let fd_a = context.files.alloc_fd(GuestFd::UnixStream(a));
+            let fd_b = context.files.alloc_fd(GuestFd::UnixStream(b));
+            if context.arg(3) != 0 {
+                context
+                    .memory
+                    .write_int(context.arg(3), 4, u64::from(fd_a as u32))?;
+                context
+                    .memory
+                    .write_int(context.arg(3) + 4, 4, u64::from(fd_b as u32))?;
+            }
+            Ok(0i64.into())
+        }
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+fn builtin_bind(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let address = context.arg(1);
+    let len = context.arg(2) as u32;
+    let (domain, sock_type) = match context.files.get_fd(fd) {
+        Some(GuestFd::SocketPending {
+            domain, sock_type, ..
+        }) => (*domain, *sock_type),
+        Some(_) => return context.fail(EINVAL),
+        None => return context.fail(EBADF),
+    };
+    if domain == AF_UNIX {
+        let path = match parse_sockaddr_un(context, address, len) {
+            Ok(path) => path,
+            Err(errno) => return context.fail(errno),
+        };
+        if let Some(GuestFd::SocketPending { unix_path, .. }) = context.files.get_fd_mut(fd) {
+            *unix_path = Some(path);
+        }
+        return Ok(0i64.into());
+    }
+    let socket_addr = match parse_sockaddr(context, address, len) {
+        Ok(addr) => addr,
+        Err(errno) => return context.fail(errno),
+    };
+    if sock_type == SOCK_DGRAM {
+        // UDP materialises at bind so the port is real immediately.
+        return match UdpSocket::bind(socket_addr) {
+            Ok(socket) => {
+                if let Some(slot) = context
+                    .files
+                    .fds
+                    .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+                {
+                    *slot = Some(GuestFd::Udp(socket));
+                }
+                Ok(0i64.into())
+            }
+            Err(error) => context.fail_io(&error),
+        };
+    }
+    if let Some(GuestFd::SocketPending { bound, .. }) = context.files.get_fd_mut(fd) {
+        *bound = Some(socket_addr);
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_listen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let pending = match context.files.get_fd(fd) {
+        Some(GuestFd::SocketPending {
+            domain,
+            bound,
+            unix_path,
+            ..
+        }) => (*domain, *bound, unix_path.clone()),
+        Some(GuestFd::TcpListener(_) | GuestFd::UnixListener(_)) => return Ok(0i64.into()),
+        Some(_) => return context.fail(EINVAL),
+        None => return context.fail(EBADF),
+    };
+    let (domain, bound, unix_path) = pending;
+    let listener: Result<GuestFd, io::Error> = if domain == AF_UNIX {
+        match unix_path {
+            Some(path) => {
+                let _ = fs::remove_file(&path);
+                UnixListener::bind(&path).map(GuestFd::UnixListener)
+            }
+            None => return context.fail(EINVAL),
+        }
+    } else {
+        let addr = bound.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+        TcpListener::bind(addr).map(GuestFd::TcpListener)
+    };
+    match listener {
+        Ok(listener) => {
+            if let Some(slot) = context
+                .files
+                .fds
+                .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+            {
+                *slot = Some(listener);
+            }
+            Ok(0i64.into())
+        }
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+fn builtin_accept(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    apply_nonblock(context, fd);
+    if let Some(accepted) = context.state.pending_accept.remove(&fd) {
+        return Ok(i64::from(context.files.alloc_fd(accepted)).into());
+    }
+    match context.files.get_fd(fd) {
+        Some(GuestFd::TcpListener(listener)) => match listener.accept() {
+            Ok((stream, peer)) => {
+                write_sockaddr(context, context.arg(1), context.arg(2), peer)?;
+                Ok(i64::from(context.files.alloc_fd(GuestFd::TcpStream(stream))).into())
+            }
+            Err(error) => context.fail_io(&error),
+        },
+        Some(GuestFd::UnixListener(listener)) => match listener.accept() {
+            Ok((stream, _)) => {
+                Ok(i64::from(context.files.alloc_fd(GuestFd::UnixStream(stream))).into())
+            }
+            Err(error) => context.fail_io(&error),
+        },
+        Some(_) => context.fail(EINVAL),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_connect(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let address = context.arg(1);
+    let len = context.arg(2) as u32;
+    let (domain, sock_type) = match context.files.get_fd(fd) {
+        Some(GuestFd::SocketPending {
+            domain, sock_type, ..
+        }) => (*domain, *sock_type),
+        Some(GuestFd::Udp(socket)) => {
+            let socket_addr = match parse_sockaddr(context, address, len) {
+                Ok(addr) => addr,
+                Err(errno) => return context.fail(errno),
+            };
+            return match socket.connect(socket_addr) {
+                Ok(()) => Ok(0i64.into()),
+                Err(error) => context.fail_io(&error),
+            };
+        }
+        Some(_) => return context.fail(EISCONN),
+        None => return context.fail(EBADF),
+    };
+    if domain == AF_UNIX {
+        let path = match parse_sockaddr_un(context, address, len) {
+            Ok(path) => path,
+            Err(errno) => return context.fail(errno),
+        };
+        return match UnixStream::connect(&path) {
+            Ok(stream) => {
+                if let Some(slot) = context
+                    .files
+                    .fds
+                    .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+                {
+                    *slot = Some(GuestFd::UnixStream(stream));
+                }
+                Ok(0i64.into())
+            }
+            Err(error) => context.fail_io(&error),
+        };
+    }
+    let socket_addr = match parse_sockaddr(context, address, len) {
+        Ok(addr) => addr,
+        Err(errno) => return context.fail(errno),
+    };
+    if sock_type == SOCK_DGRAM {
+        let bind_addr: SocketAddr = if socket_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        return match UdpSocket::bind(bind_addr).and_then(|socket| {
+            socket.connect(socket_addr)?;
+            Ok(socket)
+        }) {
+            Ok(socket) => {
+                if let Some(slot) = context
+                    .files
+                    .fds
+                    .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+                {
+                    *slot = Some(GuestFd::Udp(socket));
+                }
+                Ok(0i64.into())
+            }
+            Err(error) => context.fail_io(&error),
+        };
+    }
+    // Non-blocking connect: std cannot report EINPROGRESS faithfully;
+    // we connect synchronously and document it (loopback/LAN connects
+    // complete or refuse immediately in practice).
+    match TcpStream::connect(socket_addr) {
+        Ok(stream) => {
+            if let Some(slot) = context
+                .files
+                .fds
+                .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+            {
+                *slot = Some(GuestFd::TcpStream(stream));
+            }
+            Ok(0i64.into())
+        }
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+fn builtin_send(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    match fd_write(
+        context,
+        fd,
+        context.arg(1),
+        usize::try_from(context.arg(2)).unwrap_or(usize::MAX),
+    )? {
+        Ok(done) => Ok(done.into()),
+        Err(errno) => context.fail(errno),
+    }
+}
+
+fn builtin_recv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    match fd_read(
+        context,
+        fd,
+        context.arg(1),
+        usize::try_from(context.arg(2)).unwrap_or(usize::MAX),
+    )? {
+        Ok(done) => Ok(done.into()),
+        Err(errno) => context.fail(errno),
+    }
+}
+
+fn builtin_sendto(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    // Materialise an unbound UDP socket on first sendto.
+    if matches!(
+        context.files.get_fd(fd),
+        Some(GuestFd::SocketPending {
+            sock_type: SOCK_DGRAM,
+            ..
+        })
+    ) {
+        let socket_addr = match parse_sockaddr(context, context.arg(4), context.arg(5) as u32) {
+            Ok(addr) => addr,
+            Err(errno) => return context.fail(errno),
+        };
+        let bind_addr: SocketAddr = if socket_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        match UdpSocket::bind(bind_addr) {
+            Ok(socket) => {
+                if let Some(slot) = context
+                    .files
+                    .fds
+                    .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+                {
+                    *slot = Some(GuestFd::Udp(socket));
+                }
+            }
+            Err(error) => return context.fail_io(&error),
+        }
+    }
+    if context.arg(4) == 0 {
+        return builtin_send(context);
+    }
+    let socket_addr = match parse_sockaddr(context, context.arg(4), context.arg(5) as u32) {
+        Ok(addr) => addr,
+        Err(errno) => return context.fail(errno),
+    };
+    apply_nonblock(context, fd);
+    let bytes = context.read_bytes(context.arg(1), count.min(65_536))?;
+    match context.files.get_fd(fd) {
+        Some(GuestFd::Udp(socket)) => match socket.send_to(&bytes, socket_addr) {
+            Ok(done) => Ok(done.into()),
+            Err(error) => context.fail_io(&error),
+        },
+        Some(_) => builtin_send(context),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_recvfrom(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    apply_nonblock(context, fd);
+    match context.files.get_fd(fd) {
+        Some(GuestFd::Udp(socket)) => {
+            let socket = match socket.try_clone() {
+                Ok(socket) => socket,
+                Err(error) => return context.fail_io(&error),
+            };
+            let mut chunk = vec![0u8; count.min(65_536)];
+            match socket.recv_from(&mut chunk) {
+                Ok((read, peer)) => {
+                    context.write_bytes(context.arg(1), &chunk[..read])?;
+                    write_sockaddr(context, context.arg(4), context.arg(5), peer)?;
+                    Ok(read.into())
+                }
+                Err(error) => context.fail_io(&error),
+            }
+        }
+        Some(_) => builtin_recv(context),
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_shutdown(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let how = match context.arg(1) as i32 {
+        0 => std::net::Shutdown::Read,
+        1 => std::net::Shutdown::Write,
+        _ => std::net::Shutdown::Both,
+    };
+    let result = match context.files.get_fd(fd) {
+        Some(GuestFd::TcpStream(stream)) => stream.shutdown(how),
+        Some(GuestFd::UnixStream(stream)) => stream.shutdown(how),
+        Some(GuestFd::Udp(_)) => Ok(()),
+        Some(_) => return context.fail(ENOTCONN),
+        None => return context.fail(EBADF),
+    };
+    match result {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+fn local_addr_of(context: &HostContext<'_>, fd: i32) -> Option<SocketAddr> {
+    match context.files.get_fd(fd) {
+        Some(GuestFd::TcpStream(stream)) => stream.local_addr().ok(),
+        Some(GuestFd::TcpListener(listener)) => listener.local_addr().ok(),
+        Some(GuestFd::Udp(socket)) => socket.local_addr().ok(),
+        Some(GuestFd::SocketPending { bound, .. }) => {
+            Some(bound.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))))
+        }
+        _ => None,
+    }
+}
+
+fn builtin_getsockname(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    match local_addr_of(context, fd) {
+        Some(addr) => {
+            write_sockaddr(context, context.arg(1), context.arg(2), addr)?;
+            Ok(0i64.into())
+        }
+        None => context.fail(if context.files.get_fd(fd).is_none() {
+            EBADF
+        } else {
+            ENOTSOCK
+        }),
+    }
+}
+
+fn builtin_getpeername(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let peer = match context.files.get_fd(fd) {
+        Some(GuestFd::TcpStream(stream)) => stream.peer_addr().ok(),
+        Some(GuestFd::Udp(socket)) => socket.peer_addr().ok(),
+        _ => None,
+    };
+    match peer {
+        Some(addr) => {
+            write_sockaddr(context, context.arg(1), context.arg(2), addr)?;
+            Ok(0i64.into())
+        }
+        None => context.fail(ENOTCONN),
+    }
+}
+
+fn builtin_setsockopt(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_NODELAY: i32 = 1;
+    let fd = context.arg(0) as i32;
+    let level = context.arg(1) as i32;
+    let name = context.arg(2) as i32;
+    if context.files.get_fd(fd).is_none() {
+        return context.fail(EBADF);
+    }
+    let value = if context.arg(3) != 0 && context.arg(4) >= 4 {
+        context.memory.read_int(context.arg(3), 4).unwrap_or(0) as u32 as i32
+    } else {
+        0
+    };
+    // TCP_NODELAY is applied for real; the rest are stored and read
+    // back by getsockopt (documented: not all reach the kernel).
+    if level == IPPROTO_TCP && name == TCP_NODELAY {
+        if let Some(GuestFd::TcpStream(stream)) = context.files.get_fd(fd) {
+            let _ = stream.set_nodelay(value != 0);
+        }
+    }
+    if level == 1 && name == 2 {
+        // SO_REUSEADDR on a pending socket.
+        if let Some(GuestFd::SocketPending { reuse_addr, .. }) = context.files.get_fd_mut(fd) {
+            *reuse_addr = value != 0;
+        }
+    }
+    context.state.sock_opts.insert((fd, level, name), value);
+    Ok(0i64.into())
+}
+
+fn builtin_getsockopt(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const SOL_SOCKET: i32 = 1;
+    const SO_ERROR: i32 = 4;
+    const SO_TYPE: i32 = 3;
+    let fd = context.arg(0) as i32;
+    let level = context.arg(1) as i32;
+    let name = context.arg(2) as i32;
+    if context.files.get_fd(fd).is_none() {
+        return context.fail(EBADF);
+    }
+    let value = if level == SOL_SOCKET && name == SO_ERROR {
+        0
+    } else if level == SOL_SOCKET && name == SO_TYPE {
+        match context.files.get_fd(fd) {
+            Some(GuestFd::Udp(_)) => SOCK_DGRAM,
+            Some(GuestFd::SocketPending { sock_type, .. }) => *sock_type,
+            _ => SOCK_STREAM,
+        }
+    } else {
+        context
+            .state
+            .sock_opts
+            .get(&(fd, level, name))
+            .copied()
+            .unwrap_or(0)
+    };
+    if context.arg(3) != 0 {
+        context
+            .memory
+            .write_int(context.arg(3), 4, u64::from(value as u32))?;
+    }
+    if context.arg(4) != 0 {
+        context.memory.write_int(context.arg(4), 4, 4)?;
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_fcntl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let command = context.arg(1) as i32;
+    if context.files.get_fd(fd).is_none() {
+        return context.fail(EBADF);
+    }
+    match command {
+        // F_DUPFD / F_DUPFD_CLOEXEC
+        0 | 1030 => {
+            let cloned = match context.files.get_fd(fd).expect("checked").try_clone() {
+                Ok(cloned) => cloned,
+                Err(error) => return context.fail_io(&error),
+            };
+            Ok(i64::from(context.files.alloc_fd(cloned)).into())
+        }
+        // F_GETFD
+        1 => Ok(i64::from(context.files.fd_cloexec.get(&fd).copied().unwrap_or(0)).into()),
+        // F_SETFD
+        2 => {
+            context
+                .files
+                .fd_cloexec
+                .insert(fd, context.arg(2) as i32 & 1);
+            Ok(0i64.into())
+        }
+        // F_GETFL: access mode is not tracked per fd; report the
+        // status flags we do track (O_NONBLOCK).
+        3 => Ok(i64::from(context.files.fd_flags.get(&fd).copied().unwrap_or(0)).into()),
+        // F_SETFL
+        4 => {
+            context
+                .files
+                .fd_flags
+                .insert(fd, context.arg(2) as i32 & O_NONBLOCK);
+            apply_nonblock(context, fd);
+            Ok(0i64.into())
+        }
+        _ => context.fail(EINVAL),
+    }
+}
+
+/// Readiness probe for one fd: `POLLIN`/`POLLOUT` bits that hold now.
+/// Listeners are probed by accepting into a stash (consumed by the
+/// next `accept`), streams by peeking one byte.
+fn poll_ready(context: &mut HostContext<'_>, fd: i32, events: i16) -> i16 {
+    const POLLIN: i16 = 0x1;
+    const POLLOUT: i16 = 0x4;
+    const POLLERR: i16 = 0x8;
+    const POLLHUP: i16 = 0x10;
+    const POLLNVAL: i16 = 0x20;
+    let mut revents = 0i16;
+    match context.files.get_fd(fd) {
+        None => return POLLNVAL,
+        Some(GuestFd::Stdin) => {
+            if events & POLLIN != 0 && !context.files.stdin.is_empty() {
+                revents |= POLLIN;
+            }
+        }
+        Some(GuestFd::Stdout | GuestFd::Stderr | GuestFd::File { .. }) => {
+            revents |= events & (POLLIN | POLLOUT);
+        }
+        Some(GuestFd::TcpListener(_)) => {
+            if context.state.pending_accept.contains_key(&fd) {
+                revents |= POLLIN;
+            } else if events & POLLIN != 0 {
+                if let Some(GuestFd::TcpListener(listener)) = context.files.get_fd(fd) {
+                    let _ = listener.set_nonblocking(true);
+                    if let Ok((stream, _)) = listener.accept() {
+                        context
+                            .state
+                            .pending_accept
+                            .insert(fd, GuestFd::TcpStream(stream));
+                        revents |= POLLIN;
+                    }
+                    apply_nonblock(context, fd);
+                }
+            }
+        }
+        Some(GuestFd::UnixListener(_)) => {
+            if context.state.pending_accept.contains_key(&fd) {
+                revents |= POLLIN;
+            } else if events & POLLIN != 0 {
+                if let Some(GuestFd::UnixListener(listener)) = context.files.get_fd(fd) {
+                    let _ = listener.set_nonblocking(true);
+                    if let Ok((stream, _)) = listener.accept() {
+                        context
+                            .state
+                            .pending_accept
+                            .insert(fd, GuestFd::UnixStream(stream));
+                        revents |= POLLIN;
+                    }
+                    apply_nonblock(context, fd);
+                }
+            }
+        }
+        Some(GuestFd::TcpStream(stream)) => {
+            if events & POLLIN != 0 {
+                let _ = stream.set_nonblocking(true);
+                let mut byte = [0u8; 1];
+                match stream.peek(&mut byte) {
+                    Ok(0) => revents |= POLLIN | POLLHUP,
+                    Ok(_) => revents |= POLLIN,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => revents |= POLLERR,
+                }
+                apply_nonblock(context, fd);
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        Some(GuestFd::UnixStream(_)) => {
+            if events & POLLIN != 0 {
+                if context
+                    .state
+                    .unix_pushback
+                    .get(&fd)
+                    .is_some_and(|queue| !queue.is_empty())
+                {
+                    revents |= POLLIN;
+                } else if let Some(GuestFd::UnixStream(stream)) = context.files.get_fd(fd) {
+                    // No stable peek for UnixStream: read one byte
+                    // into the pushback queue instead.
+                    let _ = stream.set_nonblocking(true);
+                    let mut stream = stream.try_clone().ok();
+                    if let Some(stream) = stream.as_mut() {
+                        let mut byte = [0u8; 1];
+                        match stream.read(&mut byte) {
+                            Ok(0) => revents |= POLLIN | POLLHUP,
+                            Ok(_) => {
+                                context
+                                    .state
+                                    .unix_pushback
+                                    .entry(fd)
+                                    .or_default()
+                                    .push_back(byte[0]);
+                                revents |= POLLIN;
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => revents |= POLLERR,
+                        }
+                    }
+                    apply_nonblock(context, fd);
+                }
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        Some(GuestFd::Udp(socket)) => {
+            if events & POLLIN != 0 {
+                let _ = socket.set_nonblocking(true);
+                let mut byte = [0u8; 1];
+                match socket.peek(&mut byte) {
+                    Ok(_) => revents |= POLLIN,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => revents |= POLLERR,
+                }
+                apply_nonblock(context, fd);
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        Some(GuestFd::SocketPending { .. }) => {
+            revents |= events & POLLOUT;
+        }
+    }
+    revents
+}
+
+fn builtin_poll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fds_ptr = context.arg(0);
+    let count = usize::try_from(context.arg(1)).unwrap_or(0).min(1024);
+    let timeout_ms = context.arg(2) as i32;
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    };
+    loop {
+        let mut ready = 0i64;
+        for index in 0..count {
+            let at = fds_ptr + (index as u64) * 8;
+            let fd = context.memory.read_int(at, 4).unwrap_or(0) as u32 as i32;
+            let events = context.memory.read_int(at + 4, 2).unwrap_or(0) as u16 as i16;
+            let revents = if fd < 0 {
+                0
+            } else {
+                poll_ready(context, fd, events)
+            };
+            context
+                .memory
+                .write_int(at + 6, 2, u64::from(revents as u16))?;
+            if revents != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 {
+            return Ok(ready.into());
+        }
+        match deadline {
+            Some(deadline) if Instant::now() >= deadline => return Ok(0i64.into()),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+fn builtin_inet_pton(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let family = context.arg(0) as i32;
+    let text = context.read_cstring_lossy(context.arg(1))?;
+    let parsed: Option<IpAddr> = text.parse().ok();
+    match (family, parsed) {
+        (AF_INET, Some(IpAddr::V4(ip))) => {
+            context.write_bytes(context.arg(2), &ip.octets())?;
+            Ok(1i64.into())
+        }
+        (AF_INET6, Some(IpAddr::V6(ip))) => {
+            context.write_bytes(context.arg(2), &ip.octets())?;
+            Ok(1i64.into())
+        }
+        (AF_INET | AF_INET6, _) => Ok(0i64.into()),
+        _ => context.fail(EAFNOSUPPORT),
+    }
+}
+
+fn builtin_inet_ntop(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let family = context.arg(0) as i32;
+    let ip = match family {
+        AF_INET => {
+            let bytes = context.read_bytes(context.arg(1), 4)?;
+            IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+        }
+        AF_INET6 => {
+            let bytes = context.read_bytes(context.arg(1), 16)?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&bytes);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => return context.fail(EAFNOSUPPORT),
+    };
+    let mut text = ip.to_string().into_bytes();
+    text.push(0);
+    if (context.arg(3) as usize) < text.len() {
+        return context.fail(ENOSPC);
+    }
+    context.write_bytes(context.arg(2), &text)?;
+    Ok(context.arg(2).into())
+}
+
+fn service_port(service: &str) -> Option<u16> {
+    if let Ok(port) = service.parse::<u16>() {
+        return Some(port);
+    }
+    match service {
+        "http" => Some(80),
+        "https" => Some(443),
+        "domain" => Some(53),
+        "ftp" => Some(21),
+        "ssh" => Some(22),
+        "smtp" => Some(25),
+        _ => None,
+    }
+}
+
+/// `getaddrinfo`: real resolution through the host resolver
+/// (`ToSocketAddrs`), guest `addrinfo` chain built in the heap.
+/// Returns EAI codes (negative) like Bionic on failure.
+fn builtin_getaddrinfo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const EAI_NONAME: i64 = -2;
+    const EAI_SERVICE: i64 = -8;
+    const EAI_MEMORY: i64 = -10;
+    let node = if context.arg(0) == 0 {
+        None
+    } else {
+        Some(context.read_cstring_lossy(context.arg(0))?)
+    };
+    let service = if context.arg(1) == 0 {
+        None
+    } else {
+        Some(context.read_cstring_lossy(context.arg(1))?)
+    };
+    let port = match &service {
+        None => 0,
+        Some(service) => match service_port(service) {
+            Some(port) => port,
+            None => return Ok(EAI_SERVICE.into()),
+        },
+    };
+    let (hint_family, hint_socktype, hint_protocol) = if context.arg(2) != 0 {
+        (
+            context.memory.read_int(context.arg(2) + 4, 4).unwrap_or(0) as u32 as i32,
+            context.memory.read_int(context.arg(2) + 8, 4).unwrap_or(0) as u32 as i32,
+            context.memory.read_int(context.arg(2) + 12, 4).unwrap_or(0) as u32 as i32,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let addresses: Vec<SocketAddr> = match &node {
+        None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))],
+        Some(node) => {
+            if let Ok(ip) = node.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, port)]
+            } else {
+                match (node.as_str(), port).to_socket_addrs() {
+                    Ok(iter) => iter.collect(),
+                    Err(_) => return Ok(EAI_NONAME.into()),
+                }
+            }
+        }
+    };
+    let addresses: Vec<SocketAddr> = addresses
+        .into_iter()
+        .filter(|addr| {
+            hint_family == 0
+                || (hint_family == AF_INET && addr.is_ipv4())
+                || (hint_family == AF_INET6 && addr.is_ipv6())
+        })
+        .collect();
+    if addresses.is_empty() {
+        return Ok(EAI_NONAME.into());
+    }
+    let socktype = if hint_socktype == 0 {
+        SOCK_STREAM
+    } else {
+        hint_socktype
+    };
+    let mut allocs = Vec::new();
+    let mut head = 0u64;
+    let mut previous = 0u64;
+    for addr in &addresses {
+        let Some(entry) = context.heap.alloc(48) else {
+            return Ok(EAI_MEMORY.into());
+        };
+        let Some(sockaddr) = context.heap.alloc(28) else {
+            return Ok(EAI_MEMORY.into());
+        };
+        allocs.push(entry);
+        allocs.push(sockaddr);
+        context.write_bytes(entry, &[0u8; 48])?;
+        context.write_bytes(sockaddr, &[0u8; 28])?;
+        let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+        let addrlen = if addr.is_ipv4() { 16 } else { 28 };
+        context
+            .memory
+            .write_int(entry + 4, 4, u64::from(family as u32))?;
+        context
+            .memory
+            .write_int(entry + 8, 4, u64::from(socktype as u32))?;
+        context
+            .memory
+            .write_int(entry + 12, 4, u64::from(hint_protocol as u32))?;
+        context.memory.write_int(entry + 16, 4, addrlen)?;
+        context.memory.write_int(entry + 24, 8, sockaddr)?;
+        // sockaddr body (no length pointer: write_sockaddr with a
+        // fake capacity via a scratch length cell is overkill; write
+        // the fields directly).
+        match addr {
+            SocketAddr::V4(v4) => {
+                context
+                    .memory
+                    .write_int(sockaddr, 2, u64::from(AF_INET as u16))?;
+                context.write_bytes(sockaddr + 2, &v4.port().to_be_bytes())?;
+                context.write_bytes(sockaddr + 4, &v4.ip().octets())?;
+            }
+            SocketAddr::V6(v6) => {
+                context
+                    .memory
+                    .write_int(sockaddr, 2, u64::from(AF_INET6 as u16))?;
+                context.write_bytes(sockaddr + 2, &v6.port().to_be_bytes())?;
+                context.write_bytes(sockaddr + 8, &v6.ip().octets())?;
+            }
+        }
+        if head == 0 {
+            head = entry;
+        }
+        if previous != 0 {
+            context.memory.write_int(previous + 40, 8, entry)?;
+        }
+        previous = entry;
+    }
+    context.state.addrinfo_allocs.insert(head, allocs);
+    if context.arg(3) != 0 {
+        context.memory.write_int(context.arg(3), 8, head)?;
+    }
+    Ok(0i64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_freeaddrinfo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if let Some(allocs) = context.state.addrinfo_allocs.remove(&context.arg(0)) {
+        for alloc in allocs {
+            context.heap.free(alloc);
+        }
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_getnameinfo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Numeric form always (no reverse-DNS claim); NI_* flags that ask
+    // for names still get the numeric string, as getnameinfo does
+    // when no name exists.
+    let Ok(addr) = parse_sockaddr(context, context.arg(0), context.arg(1) as u32) else {
+        return Ok((-2i64).into());
+    };
+    if context.arg(2) != 0 && context.arg(3) > 0 {
+        let mut text = addr.ip().to_string().into_bytes();
+        text.push(0);
+        if text.len() > context.arg(3) as usize {
+            return Ok((-12i64).into()); // EAI_OVERFLOW
+        }
+        context.write_bytes(context.arg(2), &text)?;
+    }
+    if context.arg(4) != 0 && context.arg(5) > 0 {
+        let mut text = addr.port().to_string().into_bytes();
+        text.push(0);
+        if text.len() > context.arg(5) as usize {
+            return Ok((-12i64).into());
+        }
+        context.write_bytes(context.arg(4), &text)?;
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_gai_strerror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let message: &[u8] = match context.arg(0) as i64 {
+        0 => b"Success\0",
+        -2 => b"Name or service not known\0",
+        -8 => b"Servname not supported for ai_socktype\0",
+        -10 => b"Memory allocation failure\0",
+        -12 => b"Argument buffer overflow\0",
+        _ => b"Unknown error\0",
+    };
+    let Some(buffer) = context.heap.alloc(64) else {
+        return Ok(0u64.into());
+    };
+    context.write_bytes(buffer, message)?;
+    Ok(buffer.into())
+}
+
+fn builtin_gethostbyname(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = context.read_cstring_lossy(context.arg(0))?;
+    let addresses: Vec<Ipv4Addr> = if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        vec![ip]
+    } else {
+        match (name.as_str(), 0u16).to_socket_addrs() {
+            Ok(iter) => iter
+                .filter_map(|addr| match addr {
+                    SocketAddr::V4(v4) => Some(*v4.ip()),
+                    SocketAddr::V6(_) => None,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    };
+    if addresses.is_empty() {
+        return Ok(0u64.into());
+    }
+    for alloc in context.state.hostent_allocs.drain(..) {
+        context.heap.free(alloc);
+    }
+    let alloc = |context: &mut HostContext<'_>, size: usize| -> Option<u64> {
+        let address = context.heap.alloc(size)?;
+        context.state.hostent_allocs.push(address);
+        Some(address)
+    };
+    let Some(hostent) = alloc(context, 32) else {
+        return Ok(0u64.into());
+    };
+    let mut name_bytes = name.into_bytes();
+    name_bytes.push(0);
+    let Some(name_ptr) = alloc(context, name_bytes.len().max(16)) else {
+        return Ok(0u64.into());
+    };
+    context.write_bytes(name_ptr, &name_bytes)?;
+    let Some(aliases) = alloc(context, 8) else {
+        return Ok(0u64.into());
+    };
+    context.memory.write_int(aliases, 8, 0)?;
+    let Some(addr_list) = alloc(context, (addresses.len() + 1) * 8) else {
+        return Ok(0u64.into());
+    };
+    for (index, ip) in addresses.iter().enumerate() {
+        let Some(cell) = alloc(context, 16) else {
+            return Ok(0u64.into());
+        };
+        context.write_bytes(cell, &ip.octets())?;
+        context
+            .memory
+            .write_int(addr_list + (index as u64) * 8, 8, cell)?;
+    }
+    context
+        .memory
+        .write_int(addr_list + (addresses.len() as u64) * 8, 8, 0)?;
+    context.write_bytes(hostent, &[0u8; 32])?;
+    context.memory.write_int(hostent, 8, name_ptr)?;
+    context.memory.write_int(hostent + 8, 8, aliases)?;
+    context
+        .memory
+        .write_int(hostent + 16, 4, u64::from(AF_INET as u32))?;
+    context.memory.write_int(hostent + 20, 4, 4)?;
+    context.memory.write_int(hostent + 24, 8, addr_list)?;
+    Ok(hostent.into())
+}
+
+fn builtin_if_nametoindex(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = context.read_cstring_lossy(context.arg(0))?;
+    if name.is_empty() || name.contains('/') {
+        return Ok(0u64.into());
+    }
+    let index = fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok(u64::from(index).into())
+}
+
+// ---------------------------------------------------------------------------
+// mmap family: regions are page-aligned guest-heap allocations.
+// File mappings are snapshots copied in at mmap time; MAP_SHARED
+// file mappings are written back on munmap. PROT_EXEC is recorded
+// but the heap region stays RW in the interpreter memory model, so
+// executing from a mapping faults honestly instead of pretending.
+// MAP_FIXED is honoured only when it names the exact address a
+// previous mapping returned (replacement), otherwise ENOMEM.
+// ---------------------------------------------------------------------------
+
+fn builtin_mmap(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    let wanted = context.arg(0);
+    let len = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let prot = context.arg(2) as i32;
+    let flags = context.arg(3) as i32;
+    let fd = context.arg(4) as i32;
+    let offset = context.arg(5);
+    if len == 0 {
+        context.set_errno(EINVAL);
+        return Ok(u64::MAX.into()); // MAP_FAILED
+    }
+    let Some(page_len) = len.checked_add(4095).map(|n| n & !4095) else {
+        context.set_errno(ENOMEM);
+        return Ok(u64::MAX.into());
+    };
+    if flags & MAP_FIXED != 0 {
+        // Only exact replacement of a live mapping is supported.
+        if !context.state.mappings.contains_key(&wanted) {
+            context.set_errno(ENOMEM);
+            return Ok(u64::MAX.into());
+        }
+        let old = context.state.mappings.remove(&wanted).expect("checked");
+        context.heap.free(old.alloc);
+    }
+    let Some(alloc) = context.heap.alloc(page_len + 4096) else {
+        context.set_errno(ENOMEM);
+        return Ok(u64::MAX.into());
+    };
+    let address = (alloc + 4095) & !4095;
+    context.write_bytes(address, &vec![0u8; page_len])?;
+    if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
+        // Snapshot the file range into the mapping.
+        if let Some(GuestFd::File { file, .. }) = context.files.get_fd(fd) {
+            {
+                let file = match file.try_clone() {
+                    Ok(file) => file,
+                    Err(error) => {
+                        context.heap.free(alloc);
+                        context.set_errno(error.raw_os_error().unwrap_or(EIO));
+                        return Ok(u64::MAX.into());
+                    }
+                };
+                let mut done = 0usize;
+                let mut chunk = vec![0u8; COPY_CHUNK];
+                while done < len {
+                    let want = (len - done).min(COPY_CHUNK);
+                    match file.read_at(&mut chunk[..want], offset + done as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            context.write_bytes(address + done as u64, &chunk[..read])?;
+                            done += read;
+                            if read < want {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            context.heap.free(alloc);
+            context.set_errno(EBADF);
+            return Ok(u64::MAX.into());
+        }
+    }
+    let _ = MAP_SHARED;
+    context.state.mappings.insert(
+        address,
+        MappingState {
+            alloc,
+            len: page_len,
+            prot,
+            flags,
+            fd,
+            offset,
+        },
+    );
+    Ok(address.into())
+}
+
+fn builtin_munmap(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    let address = context.arg(0);
+    let Some(mapping) = context.state.mappings.remove(&address) else {
+        return context.fail(EINVAL);
+    };
+    // MAP_SHARED file mapping: write the snapshot back.
+    if mapping.flags & MAP_SHARED != 0 && mapping.flags & MAP_ANONYMOUS == 0 && mapping.fd >= 0 {
+        if let Some(GuestFd::File { file, .. }) = context.files.get_fd(mapping.fd) {
+            if let Ok(file) = file.try_clone() {
+                let bytes = context.read_bytes(address, mapping.len)?;
+                let _ = file.write_at(&bytes, mapping.offset);
+            }
+        }
+    }
+    context.heap.free(mapping.alloc);
+    Ok(0i64.into())
+}
+
+fn builtin_mprotect(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Recorded on the mapping; the interpreter heap region itself
+    // stays RW (see section docs), so this never grants EXEC.
+    let prot = context.arg(2) as i32;
+    match context.state.mappings.get_mut(&context.arg(0)) {
+        Some(mapping) => {
+            mapping.prot = prot;
+            Ok(0i64.into())
+        }
+        None => context.fail(EINVAL),
+    }
+}
+
+fn builtin_mlock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Guest memory is host RAM already; locking is a documented no-op
+    // for mapped ranges and EINVAL outside them.
+    let address = context.arg(0);
+    let len = context.arg(1);
+    let inside = context
+        .state
+        .mappings
+        .iter()
+        .any(|(base, m)| address >= *base && address + len <= base + m.len as u64);
+    if inside || len == 0 {
+        Ok(0i64.into())
+    } else {
+        context.fail(EINVAL)
+    }
+}
+
+fn builtin_madvise(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Advice accepted and recorded nowhere: no page-cache to advise.
+    if context.state.mappings.contains_key(&context.arg(0)) || context.arg(1) == 0 {
+        Ok(0i64.into())
+    } else {
+        context.fail(EINVAL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directories over the sandbox. dirent (AArch64): d_ino@0 u64,
+// d_off@8 i64, d_reclen@16 u16, d_type@18 u8, d_name@19.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_opendir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => {
+            context.set_errno(errno);
+            return Ok(0u64.into());
+        }
+    };
+    let read_dir = match fs::read_dir(&host_path) {
+        Ok(read_dir) => read_dir,
+        Err(error) => {
+            context.set_errno(error.raw_os_error().unwrap_or(EIO));
+            return Ok(0u64.into());
+        }
+    };
+    let mut entries: Vec<(Vec<u8>, u64, u8)> = vec![(b".".to_vec(), 1, 4), (b"..".to_vec(), 1, 4)];
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().as_bytes().to_vec();
+        let (ino, kind) = entry.metadata().map_or((0, 0), |m| {
+            (
+                m.ino(),
+                if m.is_dir() {
+                    4
+                } else if m.file_type().is_symlink() {
+                    10
+                } else {
+                    8
+                },
+            )
+        });
+        entries.push((name, ino, kind));
+    }
+    let Some(dir) = context.heap.alloc(64) else {
+        context.set_errno(ENOMEM);
+        return Ok(0u64.into());
+    };
+    let Some(dirent_buffer) = context.heap.alloc(280) else {
+        context.set_errno(ENOMEM);
+        return Ok(0u64.into());
+    };
+    context.state.dirs.insert(
+        dir,
+        DirState {
+            entries,
+            index: 0,
+            dirent_buffer,
+        },
+    );
+    Ok(dir.into())
+}
+
+fn builtin_readdir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dir = context.arg(0);
+    let Some(state) = context.state.dirs.get_mut(&dir) else {
+        context.set_errno(EBADF);
+        return Ok(0u64.into());
+    };
+    if state.index >= state.entries.len() {
+        return Ok(0u64.into());
+    }
+    let (name, ino, kind) = state.entries[state.index].clone();
+    let buffer = state.dirent_buffer;
+    let index = state.index;
+    state.index += 1;
+    context.write_bytes(buffer, &[0u8; 280])?;
+    context.memory.write_int(buffer, 8, ino)?;
+    context
+        .memory
+        .write_int(buffer + 8, 8, (index + 1) as u64)?;
+    let reclen = (19 + name.len() + 1 + 7) & !7;
+    context
+        .memory
+        .write_int(buffer + 16, 2, u64::from(reclen as u16))?;
+    context.memory.write_int(buffer + 18, 1, u64::from(kind))?;
+    context.write_bytes(buffer + 19, &name)?;
+    Ok(buffer.into())
+}
+
+fn builtin_closedir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.dirs.remove(&context.arg(0)) {
+        Some(state) => {
+            context.heap.free(state.dirent_buffer);
+            context.heap.free(context.arg(0));
+            Ok(0i64.into())
+        }
+        None => context.fail(EBADF),
+    }
+}
+
+fn builtin_chmod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    let mode = context.arg(1) as u32 & 0o7777;
+    match fs::set_permissions(&host_path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String/memory odds and ends, fnmatch, sscanf.
+// ---------------------------------------------------------------------------
+
+fn builtin_basename(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // POSIX basename may modify its argument; we return a pointer
+    // into the original string (after the last '/'), trimming
+    // trailing slashes by writing a NUL when there is a component.
+    let address = context.arg(0);
+    if address == 0 {
+        return Ok(0u64.into());
+    }
+    let bytes = context.read_cstring(address)?;
+    if bytes.is_empty() {
+        return Ok(address.into());
+    }
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end < bytes.len() {
+        context.write_bytes(address + end as u64, &[0])?;
+    }
+    let start = bytes[..end]
+        .iter()
+        .rposition(|b| *b == b'/')
+        .map_or(0, |index| index + 1);
+    Ok((address + start as u64).into())
+}
+
+fn fnmatch_here(pattern: &[u8], text: &[u8], pathname: bool, casefold: bool) -> bool {
+    let eq = |a: u8, b: u8| {
+        if casefold {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    match pattern[0] {
+        b'*' => {
+            for skip in 0..=text.len() {
+                if pathname && skip > 0 && text[skip - 1] == b'/' {
+                    break;
+                }
+                if fnmatch_here(&pattern[1..], &text[skip..], pathname, casefold) {
+                    return true;
+                }
+            }
+            false
+        }
+        b'?' => {
+            !text.is_empty()
+                && (!pathname || text[0] != b'/')
+                && fnmatch_here(&pattern[1..], &text[1..], pathname, casefold)
+        }
+        b'[' => {
+            if text.is_empty() || (pathname && text[0] == b'/') {
+                return false;
+            }
+            let mut index = 1;
+            let negate = matches!(pattern.get(index), Some(b'!' | b'^'));
+            if negate {
+                index += 1;
+            }
+            let mut matched = false;
+            let mut first = true;
+            while index < pattern.len() && (pattern[index] != b']' || first) {
+                first = false;
+                if index + 2 < pattern.len() && pattern[index + 1] == b'-' {
+                    if pattern[index] <= text[0] && text[0] <= pattern[index + 2] {
+                        matched = true;
+                    }
+                    index += 3;
+                } else {
+                    if eq(pattern[index], text[0]) {
+                        matched = true;
+                    }
+                    index += 1;
+                }
+            }
+            if index >= pattern.len() {
+                // Unterminated class: literal '['.
+                return eq(b'[', text[0])
+                    && fnmatch_here(&pattern[1..], &text[1..], pathname, casefold);
+            }
+            (matched != negate)
+                && fnmatch_here(&pattern[index + 1..], &text[1..], pathname, casefold)
+        }
+        b'\\' if pattern.len() > 1 => {
+            !text.is_empty()
+                && eq(pattern[1], text[0])
+                && fnmatch_here(&pattern[2..], &text[1..], pathname, casefold)
+        }
+        byte => {
+            !text.is_empty()
+                && eq(byte, text[0])
+                && fnmatch_here(&pattern[1..], &text[1..], pathname, casefold)
+        }
+    }
+}
+
+fn builtin_fnmatch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let pattern = context.read_cstring(context.arg(0))?;
+    let text = context.read_cstring(context.arg(1))?;
+    let flags = context.arg(2) as i32;
+    let matched = fnmatch_here(&pattern, &text, flags & 0x1 != 0, flags & 0x10 != 0);
+    Ok(i64::from(!matched).into())
+}
+
+fn builtin_memrchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let bytes = context.read_bytes(context.arg(0), count)?;
+    let needle = context.arg(1) as u8;
+    match bytes.iter().rposition(|b| *b == needle) {
+        Some(index) => Ok((context.arg(0) + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_stpcpy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(1))?;
+    context.write_bytes(context.arg(0), &bytes)?;
+    context.write_bytes(context.arg(0) + bytes.len() as u64, &[0])?;
+    Ok((context.arg(0) + bytes.len() as u64).into())
+}
+
+fn builtin_strcspn(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let text = context.read_cstring(context.arg(0))?;
+    let reject = context.read_cstring(context.arg(1))?;
+    let count = text
+        .iter()
+        .position(|b| reject.contains(b))
+        .unwrap_or(text.len());
+    Ok(count.into())
+}
+
+fn builtin_strspn(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let text = context.read_cstring(context.arg(0))?;
+    let accept = context.read_cstring(context.arg(1))?;
+    let count = text
+        .iter()
+        .position(|b| !accept.contains(b))
+        .unwrap_or(text.len());
+    Ok(count.into())
+}
+
+fn builtin_strpbrk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let text = context.read_cstring(context.arg(0))?;
+    let accept = context.read_cstring(context.arg(1))?;
+    match text.iter().position(|b| accept.contains(b)) {
+        Some(index) => Ok((context.arg(0) + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_strtok_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let delimiters = context.read_cstring(context.arg(1))?;
+    let save_ptr = context.arg(2);
+    let start = if context.arg(0) != 0 {
+        context.arg(0)
+    } else if save_ptr != 0 {
+        context.memory.read_int(save_ptr, 8).unwrap_or(0)
+    } else {
+        0
+    };
+    if start == 0 {
+        return Ok(0u64.into());
+    }
+    let bytes = context.read_cstring(start)?;
+    let mut index = 0;
+    while index < bytes.len() && delimiters.contains(&bytes[index]) {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        if save_ptr != 0 {
+            context
+                .memory
+                .write_int(save_ptr, 8, start + bytes.len() as u64)?;
+        }
+        return Ok(0u64.into());
+    }
+    let token_start = index;
+    while index < bytes.len() && !delimiters.contains(&bytes[index]) {
+        index += 1;
+    }
+    let next = if index < bytes.len() {
+        context.write_bytes(start + index as u64, &[0])?;
+        start + index as u64 + 1
+    } else {
+        start + bytes.len() as u64
+    };
+    if save_ptr != 0 {
+        context.memory.write_int(save_ptr, 8, next)?;
+    }
+    Ok((start + token_start as u64).into())
+}
+
+/// `sscanf` subset: `%d %i %u %x %X %o` (hh/h/l/ll), `%f %lf`,
+/// `%s` and `%c` with optional width, `%n`, `%%`, whitespace and
+/// literal matching, `*` suppression. `%[...]` is not supported and
+/// stops the scan (documented).
+fn builtin_sscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let input = context.read_cstring(context.arg(0))?;
+    let format = context.read_cstring(context.arg(1))?;
+    let args = varargs(context, 2);
+    let mut arg_index = 0usize;
+    let mut pos = 0usize;
+    let mut assigned = 0i64;
+    let mut index = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while *pos < input.len() && input[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    };
+    while index < format.len() {
+        let byte = format[index];
+        if byte.is_ascii_whitespace() {
+            skip_ws(&mut pos);
+            index += 1;
+            continue;
+        }
+        if byte != b'%' {
+            if pos >= input.len() || input[pos] != byte {
+                break;
+            }
+            pos += 1;
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if format.get(index) == Some(&b'%') {
+            if pos >= input.len() || input[pos] != b'%' {
+                break;
+            }
+            pos += 1;
+            index += 1;
+            continue;
+        }
+        let suppress = format.get(index) == Some(&b'*');
+        if suppress {
+            index += 1;
+        }
+        let mut width: Option<usize> = None;
+        while let Some(digit) = format.get(index).and_then(|b| (*b as char).to_digit(10)) {
+            width = Some(width.unwrap_or(0) * 10 + digit as usize);
+            index += 1;
+        }
+        let mut length = 0u8; // 0 int, 1 hh, 2 h, 3 l, 4 ll
+        match format.get(index) {
+            Some(b'h') => {
+                length = 2;
+                index += 1;
+                if format.get(index) == Some(&b'h') {
+                    length = 1;
+                    index += 1;
+                }
+            }
+            Some(b'l') => {
+                length = 3;
+                index += 1;
+                if format.get(index) == Some(&b'l') {
+                    length = 4;
+                    index += 1;
+                }
+            }
+            Some(b'z' | b'j' | b't') => {
+                length = 3;
+                index += 1;
+            }
+            _ => {}
+        }
+        let Some(&conversion) = format.get(index) else {
+            break;
+        };
+        index += 1;
+        let target = if suppress {
+            0
+        } else {
+            let target = args.get(arg_index).copied().unwrap_or(0);
+            arg_index += 1;
+            target
+        };
+        let write_int = |context: &mut HostContext<'_>, value: u64| -> HostResult<()> {
+            if target == 0 {
+                return Ok(());
+            }
+            let size = match length {
+                1 => 1,
+                2 => 2,
+                3 | 4 => 8,
+                _ => 4,
+            };
+            context.memory.write_int(target, size, value)?;
+            Ok(())
+        };
+        match conversion {
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                skip_ws(&mut pos);
+                let base = match conversion {
+                    b'x' | b'X' => 16,
+                    b'o' => 8,
+                    b'i' => 0,
+                    _ => 10,
+                };
+                let limit = width.map_or(input.len(), |w| (pos + w).min(input.len()));
+                let (value, consumed, negative) =
+                    parse_c_int(&input[pos..limit], base, conversion == b'u');
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                let value = if negative {
+                    (value as u64).wrapping_neg()
+                } else {
+                    value as u64
+                };
+                write_int(context, value)?;
+                if !suppress {
+                    assigned += 1;
+                }
+            }
+            b'f' | b'e' | b'E' | b'g' | b'G' | b'a' => {
+                skip_ws(&mut pos);
+                let text = String::from_utf8_lossy(&input[pos..]).into_owned();
+                let trimmed = text.trim_start();
+                let mut best: Option<(f64, usize)> = None;
+                for end in 1..=trimmed.len().min(width.unwrap_or(usize::MAX)) {
+                    if let Ok(value) = trimmed[..end].parse::<f64>() {
+                        best = Some((value, end));
+                    }
+                }
+                let Some((value, consumed)) = best else {
+                    break;
+                };
+                pos += consumed;
+                if target != 0 {
+                    if length >= 3 {
+                        context.memory.write_int(target, 8, value.to_bits())?;
+                    } else {
+                        context
+                            .memory
+                            .write_int(target, 4, u64::from((value as f32).to_bits()))?;
+                    }
+                }
+                if !suppress {
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                skip_ws(&mut pos);
+                let start = pos;
+                while pos < input.len()
+                    && !input[pos].is_ascii_whitespace()
+                    && width.map_or(true, |w| pos - start < w)
+                {
+                    pos += 1;
+                }
+                if pos == start {
+                    break;
+                }
+                if target != 0 {
+                    context.write_bytes(target, &input[start..pos])?;
+                    context.write_bytes(target + (pos - start) as u64, &[0])?;
+                }
+                if !suppress {
+                    assigned += 1;
+                }
+            }
+            b'c' => {
+                let count = width.unwrap_or(1);
+                if pos >= input.len() {
+                    break;
+                }
+                let take = count.min(input.len() - pos);
+                if target != 0 {
+                    context.write_bytes(target, &input[pos..pos + take])?;
+                }
+                pos += take;
+                if !suppress {
+                    assigned += 1;
+                }
+            }
+            b'n' => {
+                write_int(context, pos as u64)?;
+            }
+            b'p' => {
+                skip_ws(&mut pos);
+                let (value, consumed, _) = parse_c_int(&input[pos..], 16, true);
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                if target != 0 {
+                    context.memory.write_int(target, 8, value as u64)?;
+                }
+                if !suppress {
+                    assigned += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if assigned == 0 && pos == 0 && input.iter().all(u8::is_ascii_whitespace) {
+        return Ok((-1i64).into()); // EOF: no input available
+    }
+    Ok(assigned.into())
+}
+
+// ---------------------------------------------------------------------------
+// Time and ids: real host clock, civil-date conversion, host uid/gid
+// from /proc/self/status, hostname from /proc. localtime_r is UTC
+// (host timezone database is not parsed; documented, tm_gmtoff = 0).
+// ---------------------------------------------------------------------------
+
+fn builtin_time(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    if context.arg(0) != 0 {
+        context
+            .memory
+            .write_int(context.arg(0), 8, seconds as u64)?;
+    }
+    Ok(seconds.into())
+}
+
+fn builtin_gettimeofday(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    if context.arg(0) != 0 {
+        context.memory.write_int(context.arg(0), 8, now.as_secs())?;
+        context
+            .memory
+            .write_int(context.arg(0) + 8, 8, u64::from(now.subsec_micros()))?;
+    }
+    if context.arg(1) != 0 {
+        context.write_bytes(context.arg(1), &[0u8; 8])?;
+    }
+    Ok(0i64.into())
+}
+
+/// Days-from-civil inverse (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+fn write_tm(context: &mut HostContext<'_>, address: u64, seconds: i64) -> HostResult<()> {
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    // Day of year via days-from-civil of Jan 1.
+    let jan1 = {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = i64::from(if month <= 2 { month + 9 } else { month - 3 });
+        let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468 - doy
+    };
+    let fields: [i32; 9] = [
+        (day_seconds % 60) as i32,
+        ((day_seconds / 60) % 60) as i32,
+        (day_seconds / 3600) as i32,
+        day as i32,
+        month as i32 - 1,
+        (year - 1900) as i32,
+        ((days + 4).rem_euclid(7)) as i32, // 1970-01-01 was Thursday
+        (days - jan1) as i32,
+        0,
+    ];
+    context.write_bytes(address, &[0u8; 56])?;
+    for (index, value) in fields.iter().enumerate() {
+        context
+            .memory
+            .write_int(address + (index as u64) * 4, 4, u64::from(*value as u32))?;
+    }
+    Ok(())
+}
+
+fn builtin_gmtime_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 || context.arg(1) == 0 {
+        return Ok(0u64.into());
+    }
+    let seconds = context.memory.read_int(context.arg(0), 8)? as i64;
+    write_tm(context, context.arg(1), seconds)?;
+    Ok(context.arg(1).into())
+}
+
+fn builtin_localtime_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Documented: UTC (see section header).
+    builtin_gmtime_r(context)
+}
+
+fn proc_id(field: &str, index: usize) -> u32 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            let values: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            return values.get(index).copied().unwrap_or(0);
+        }
+    }
+    0
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_getuid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(proc_id("Uid:", 0)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_geteuid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(proc_id("Uid:", 1)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_getgid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(proc_id("Gid:", 0)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_getegid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(proc_id("Gid:", 1)).into())
+}
+
+fn builtin_gethostname(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = fs::read_to_string("/proc/sys/kernel/hostname")
+        .map_or_else(|_| "localhost".to_owned(), |text| text.trim().to_owned());
+    let capacity = usize::try_from(context.arg(1)).unwrap_or(0);
+    if capacity == 0 {
+        return context.fail(EINVAL);
+    }
+    let mut bytes = name.into_bytes();
+    bytes.push(0);
+    if bytes.len() > capacity {
+        context.write_bytes(context.arg(0), &bytes[..capacity])?;
+        return context.fail(ENAMETOOLONG);
+    }
+    context.write_bytes(context.arg(0), &bytes)?;
+    Ok(0i64.into())
+}
+
+/// `getpwuid_r`: minimal model for the host uid only (name/home from
+/// the guest environment when set, else documented placeholders);
+/// any other uid is "not found" (result NULL, return 0).
+fn builtin_getpwuid_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let uid = context.arg(0) as u32;
+    let result_ptr = context.arg(3);
+    if result_ptr != 0 {
+        context.memory.write_int(result_ptr, 8, 0)?;
+    }
+    if uid != proc_id("Uid:", 0) {
+        return Ok(0i64.into());
+    }
+    let passwd = context.arg(1);
+    let buffer = context.arg(2);
+    let capacity = usize::try_from(context.arg(4)).unwrap_or(0);
+    let name = context.files.env("USER").unwrap_or("app").to_owned();
+    let home = context
+        .files
+        .env("HOME")
+        .unwrap_or("/data/data/app/files")
+        .to_owned();
+    let strings: [&str; 5] = [&name, "x", &name, &home, "/bin/sh"];
+    let needed: usize = strings.iter().map(|s| s.len() + 1).sum();
+    if capacity < needed {
+        return Ok(i64::from(ERANGE).into());
+    }
+    let mut pointers = [0u64; 5];
+    let mut at = buffer;
+    for (index, text) in strings.iter().enumerate() {
+        pointers[index] = at;
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        context.write_bytes(at, &bytes)?;
+        at += bytes.len() as u64;
+    }
+    context.write_bytes(passwd, &[0u8; 48])?;
+    context.memory.write_int(passwd, 8, pointers[0])?;
+    context.memory.write_int(passwd + 8, 8, pointers[1])?;
+    context.memory.write_int(passwd + 16, 4, u64::from(uid))?;
+    context
+        .memory
+        .write_int(passwd + 20, 4, u64::from(proc_id("Gid:", 0)))?;
+    context.memory.write_int(passwd + 24, 8, pointers[2])?;
+    context.memory.write_int(passwd + 32, 8, pointers[3])?;
+    context.memory.write_int(passwd + 40, 8, pointers[4])?;
+    if result_ptr != 0 {
+        context.memory.write_int(result_ptr, 8, passwd)?;
+    }
+    Ok(0i64.into())
+}
+
+// ---------------------------------------------------------------------------
+// Signals: mask model + real sigsetjmp/siglongjmp register restore.
+// The jump buffer layout is ours inside Bionic's sigjmp_buf storage:
+// magic, x19..x30, sp, return pc, nzcv, saved mask, d8..d15.
+// Delivery stays synchronous (see raise); kill to self reuses it.
+// ---------------------------------------------------------------------------
+
+const SIGJMP_MAGIC: u64 = 0x6666_736a_6d70_7631; // "ffsjmpv1"
+
+fn sigset_write(context: &mut HostContext<'_>, set: u64, mask: u64) -> HostResult<()> {
+    context.write_bytes(set, &[0u8; 128])?;
+    context.memory.write_int(set, 8, mask)?;
+    Ok(())
+}
+
+fn sigset_read(context: &HostContext<'_>, set: u64) -> HostResult<u64> {
+    Ok(context.memory.read_int(set, 8)?)
+}
+
+fn builtin_sigfillset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EINVAL);
+    }
+    sigset_write(context, context.arg(0), u64::MAX)?;
+    Ok(0i64.into())
+}
+
+fn builtin_sigemptyset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EINVAL);
+    }
+    sigset_write(context, context.arg(0), 0)?;
+    Ok(0i64.into())
+}
+
+fn sig_bit(signum: i32) -> Option<u64> {
+    if (1..=64).contains(&signum) {
+        Some(1u64 << (signum - 1))
+    } else {
+        None
+    }
+}
+
+fn builtin_sigaddset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(bit) = sig_bit(context.arg(1) as i32) else {
+        return context.fail(EINVAL);
+    };
+    let mask = sigset_read(context, context.arg(0))? | bit;
+    context.memory.write_int(context.arg(0), 8, mask)?;
+    Ok(0i64.into())
+}
+
+fn builtin_sigdelset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(bit) = sig_bit(context.arg(1) as i32) else {
+        return context.fail(EINVAL);
+    };
+    let mask = sigset_read(context, context.arg(0))? & !bit;
+    context.memory.write_int(context.arg(0), 8, mask)?;
+    Ok(0i64.into())
+}
+
+fn builtin_sigismember(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(bit) = sig_bit(context.arg(1) as i32) else {
+        return context.fail(EINVAL);
+    };
+    let mask = sigset_read(context, context.arg(0))?;
+    Ok(i64::from(mask & bit != 0).into())
+}
+
+fn builtin_sigprocmask(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let how = context.arg(0) as i32;
+    if context.arg(2) != 0 {
+        sigset_write(context, context.arg(2), context.state.signal_mask)?;
+    }
+    if context.arg(1) != 0 {
+        let set = sigset_read(context, context.arg(1))?;
+        // SIGKILL/SIGSTOP can never be blocked.
+        let set = set & !((1u64 << 8) | (1u64 << 18));
+        context.state.signal_mask = match how {
+            0 => context.state.signal_mask | set,
+            1 => context.state.signal_mask & !set,
+            2 => set,
+            _ => return context.fail(EINVAL),
+        };
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_kill(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let pid = context.arg(0) as i32;
+    let signum = context.arg(1) as i32;
+    let own = std::process::id() as i32;
+    if pid != own && pid != 0 {
+        return context.fail(ESRCH);
+    }
+    if signum == 0 {
+        return Ok(0i64.into());
+    }
+    if sig_bit(signum).is_none() {
+        return context.fail(EINVAL);
+    }
+    // Deliver to self through the same synchronous path as raise.
+    context.cpu.x[0] = signum as u64;
+    builtin_raise(context)
+}
+
+fn builtin_sigsetjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let buffer = context.arg(0);
+    if buffer == 0 {
+        return Err(HostError::new("sigsetjmp with null buffer"));
+    }
+    context.memory.write_int(buffer, 8, SIGJMP_MAGIC)?;
+    for (index, register) in (19..=30usize).enumerate() {
+        context
+            .memory
+            .write_int(buffer + 8 + (index as u64) * 8, 8, context.cpu.x[register])?;
+    }
+    context.memory.write_int(buffer + 104, 8, context.cpu.sp)?;
+    // Return address: execution resumes in the caller of sigsetjmp,
+    // which then sees siglongjmp's value as the return value.
+    context
+        .memory
+        .write_int(buffer + 112, 8, context.cpu.x[30])?;
+    let nzcv = (u64::from(context.cpu.nzcv.n) << 31)
+        | (u64::from(context.cpu.nzcv.z) << 30)
+        | (u64::from(context.cpu.nzcv.c) << 29)
+        | (u64::from(context.cpu.nzcv.v) << 28);
+    context.memory.write_int(buffer + 120, 8, nzcv)?;
+    context
+        .memory
+        .write_int(buffer + 128, 8, context.state.signal_mask)?;
+    for (index, register) in (8..=15usize).enumerate() {
+        context.memory.write_int(
+            buffer + 136 + (index as u64) * 8,
+            8,
+            context.cpu.v[register] as u64,
+        )?;
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_siglongjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let buffer = context.arg(0);
+    if buffer == 0 || context.memory.read_int(buffer, 8).unwrap_or(0) != SIGJMP_MAGIC {
+        return Err(HostError::new(
+            "siglongjmp on a buffer sigsetjmp did not initialise",
+        ));
+    }
+    for (index, register) in (19..=30usize).enumerate() {
+        context.cpu.x[register] = context
+            .memory
+            .read_int(buffer + 8 + (index as u64) * 8, 8)?;
+    }
+    context.cpu.sp = context.memory.read_int(buffer + 104, 8)?;
+    context.cpu.pc = context.memory.read_int(buffer + 112, 8)?;
+    let nzcv = context.memory.read_int(buffer + 120, 8)?;
+    context.cpu.nzcv.n = nzcv & (1 << 31) != 0;
+    context.cpu.nzcv.z = nzcv & (1 << 30) != 0;
+    context.cpu.nzcv.c = nzcv & (1 << 29) != 0;
+    context.cpu.nzcv.v = nzcv & (1 << 28) != 0;
+    context.state.signal_mask = context.memory.read_int(buffer + 128, 8)?;
+    for (index, register) in (8..=15usize).enumerate() {
+        let low = context
+            .memory
+            .read_int(buffer + 136 + (index as u64) * 8, 8)?;
+        context.cpu.v[register] = u128::from(low);
+    }
+    let value = context.arg(1) as i64;
+    Ok(if value == 0 { 1 } else { value }.into())
+}
+
+// ---------------------------------------------------------------------------
+// pthread_rwlock: cooperative single-thread model. A lock that would
+// block (writer held, or readers present for wrlock) returns EDEADLK
+// instead of deadlocking the process, like the mutex model.
+// ---------------------------------------------------------------------------
+
+fn rwlock_state(context: &mut HostContext<'_>, address: u64) -> Option<RwLockState> {
+    if address == 0 {
+        return None;
+    }
+    Some(*context.state.rwlocks.entry(address).or_default())
+}
+
+fn builtin_rwlock_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return pthread_return(EINVAL);
+    }
+    context
+        .state
+        .rwlocks
+        .insert(context.arg(0), RwLockState::default());
+    context.memory.write_int(context.arg(0), 8, 0)?;
+    pthread_return(0)
+}
+
+fn builtin_rwlock_rdlock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(mut state) = rwlock_state(context, context.arg(0)) else {
+        return pthread_return(EINVAL);
+    };
+    if state.writer {
+        return pthread_return(EDEADLK);
+    }
+    state.readers += 1;
+    context.state.rwlocks.insert(context.arg(0), state);
+    pthread_return(0)
+}
+
+fn builtin_rwlock_wrlock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(mut state) = rwlock_state(context, context.arg(0)) else {
+        return pthread_return(EINVAL);
+    };
+    if state.writer || state.readers > 0 {
+        return pthread_return(EDEADLK);
+    }
+    state.writer = true;
+    context.state.rwlocks.insert(context.arg(0), state);
+    pthread_return(0)
+}
+
+fn builtin_rwlock_unlock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let Some(mut state) = rwlock_state(context, context.arg(0)) else {
+        return pthread_return(EINVAL);
+    };
+    if state.writer {
+        state.writer = false;
+    } else if state.readers > 0 {
+        state.readers -= 1;
+    } else {
+        return pthread_return(EPERM);
+    }
+    context.state.rwlocks.insert(context.arg(0), state);
+    pthread_return(0)
+}
+
+fn builtin_rwlock_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.rwlocks.get(&context.arg(0)) {
+        Some(state) if state.writer || state.readers > 0 => pthread_return(EBUSY),
+        _ => {
+            context.state.rwlocks.remove(&context.arg(0));
+            pthread_return(0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Honest dead ends: the guest cannot fork/exec (Crashlytics probes
+// this and must degrade), and there is no tty.
+// ---------------------------------------------------------------------------
+
+fn builtin_fork(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.fail(ENOSYS)
+}
+
+fn builtin_execl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.fail(ENOSYS)
+}
+
+fn builtin_waitpid(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.fail(ENOSYS)
+}
+
+fn builtin_tcgetattr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.files.get_fd(context.arg(0) as i32).is_none() {
+        return context.fail(EBADF);
+    }
+    context.fail(ENOTTY)
+}
+
+fn builtin_tcsetattr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.files.get_fd(context.arg(0) as i32).is_none() {
+        return context.fail(EBADF);
+    }
+    context.fail(ENOTTY)
+}
+
+fn builtin_ioctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const TCGETS: u64 = 0x5401;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const FIONREAD: u64 = 0x541b;
+    const FIONBIO: u64 = 0x5421;
+    let fd = context.arg(0) as i32;
+    if context.files.get_fd(fd).is_none() {
+        return context.fail(EBADF);
+    }
+    match context.arg(1) {
+        TCGETS | TIOCGWINSZ => context.fail(ENOTTY),
+        FIONREAD => {
+            let available = match context.files.get_fd(fd) {
+                Some(GuestFd::Stdin) => context.files.stdin.len(),
+                Some(GuestFd::File { file, .. }) => {
+                    let position = file
+                        .try_clone()
+                        .ok()
+                        .and_then(|mut file| file.stream_position().ok())
+                        .unwrap_or(0);
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    len.saturating_sub(position) as usize
+                }
+                _ => 0,
+            };
+            if context.arg(2) != 0 {
+                context
+                    .memory
+                    .write_int(context.arg(2), 4, u64::from(available as u32))?;
+            }
+            Ok(0i64.into())
+        }
+        FIONBIO => {
+            let on =
+                context.arg(2) != 0 && context.memory.read_int(context.arg(2), 4).unwrap_or(0) != 0;
+            if on {
+                context.files.fd_flags.insert(fd, O_NONBLOCK);
+            } else {
+                context.files.fd_flags.remove(&fd);
+            }
+            apply_nonblock(context, fd);
+            Ok(0i64.into())
+        }
+        _ => context.fail(ENOSYS),
     }
 }
 
@@ -9497,5 +12725,444 @@ mod tests {
             0
         );
         assert_eq!(process.read_u64(scratch + 512).unwrap() as u32, 1);
+    }
+
+    fn guest_cstring(process: &mut GuestProcess, text: &str) -> u64 {
+        let address = stub_call(process, "malloc", [256, 0, 0, 0, 0, 0, 0, 0]);
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        write_guest(process, address, &bytes);
+        address
+    }
+
+    #[test]
+    fn stdio_file_roundtrip_with_seek_and_eof() {
+        let mut process = load_minimal();
+        let path = guest_cstring(&mut process, "stdio.txt");
+        let mode_w = guest_cstring(&mut process, "w");
+        let stream = stub_call(&mut process, "fopen", [path, mode_w, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(stream, 0);
+        let content = guest_cstring(&mut process, "line-one\nline-two\n");
+        assert_eq!(
+            stub_call(&mut process, "fwrite", [content, 1, 18, stream, 0, 0, 0, 0]),
+            18
+        );
+        assert_eq!(
+            stub_call(&mut process, "ftell", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            18
+        );
+        assert_eq!(
+            stub_call(&mut process, "fclose", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        let mode_r = guest_cstring(&mut process, "r");
+        let stream = stub_call(&mut process, "fopen", [path, mode_r, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(stream, 0);
+        let buffer = stub_call(&mut process, "malloc", [256, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "fgets", [buffer, 64, stream, 0, 0, 0, 0, 0]),
+            buffer
+        );
+        assert_eq!(&read_guest(&process, buffer, 10), b"line-one\n\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "fseek",
+                [stream, 0, 2, 0, 0, 0, 0, 0] // SEEK_END
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "fread", [buffer, 1, 8, stream, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "feof", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "fileno", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            stub_call(&mut process, "fclose", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        // __sF resolves and stdout is the second FILE object.
+        let bridge = process.bridge().expect("bridge");
+        assert_eq!(bridge.stub_address("__sF"), Some(SF_ADDRESS));
+        assert_eq!(
+            process.read_u64(STDOUT_PTR_ADDRESS).unwrap(),
+            SF_ADDRESS + 64
+        );
+    }
+
+    #[test]
+    fn mmap_anonymous_roundtrip_and_munmap() {
+        let mut process = load_minimal();
+        // mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        let address = stub_call(&mut process, "mmap", [0, 8192, 3, 0x22, u64::MAX, 0, 0, 0]);
+        assert_ne!(address, u64::MAX);
+        assert_eq!(address % 4096, 0);
+        write_guest(&mut process, address, b"mapped!");
+        assert_eq!(&read_guest(&process, address, 7), b"mapped!");
+        assert_eq!(
+            stub_call(&mut process, "mprotect", [address, 8192, 1, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "munmap", [address, 8192, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "munmap", [address, 8192, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn opendir_readdir_lists_sandbox_files() {
+        let mut process = load_minimal();
+        for name in ["alpha.txt", "beta.txt"] {
+            let path = guest_cstring(&mut process, name);
+            let mode = guest_cstring(&mut process, "w");
+            let stream = stub_call(&mut process, "fopen", [path, mode, 0, 0, 0, 0, 0, 0]);
+            assert_ne!(stream, 0);
+            stub_call(&mut process, "fclose", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let root = guest_cstring(&mut process, "/");
+        let dir = stub_call(&mut process, "opendir", [root, 0, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(dir, 0);
+        let mut names = Vec::new();
+        loop {
+            let entry = stub_call(&mut process, "readdir", [dir, 0, 0, 0, 0, 0, 0, 0]);
+            if entry == 0 {
+                break;
+            }
+            let raw = read_guest(&process, entry + 19, 64);
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+            names.push(String::from_utf8_lossy(&raw[..end]).into_owned());
+        }
+        assert!(names.iter().any(|n| n == "alpha.txt"), "{names:?}");
+        assert!(names.iter().any(|n| n == "beta.txt"), "{names:?}");
+        assert_eq!(
+            stub_call(&mut process, "closedir", [dir, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+
+    #[test]
+    fn sscanf_parses_mixed_conversions() {
+        let mut process = load_minimal();
+        let input = guest_cstring(&mut process, "42 3.5 hello ff");
+        let format = guest_cstring(&mut process, "%d %f %s %x");
+        let scratch = stub_call(&mut process, "malloc", [512, 0, 0, 0, 0, 0, 0, 0]);
+        let assigned = stub_call(
+            &mut process,
+            "sscanf",
+            [
+                input,
+                format,
+                scratch,
+                scratch + 8,
+                scratch + 16,
+                scratch + 32,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(assigned, 4);
+        assert_eq!(process.read_u64(scratch).unwrap() as u32, 42);
+        let float_bits = process.read_u64(scratch + 8).unwrap() as u32;
+        assert_eq!(f32::from_bits(float_bits), 3.5);
+        assert_eq!(&read_guest(&process, scratch + 16, 6), b"hello\0");
+        assert_eq!(process.read_u64(scratch + 32).unwrap() as u32, 0xff);
+    }
+
+    #[test]
+    fn rwlock_cooperative_semantics() {
+        let mut process = load_minimal();
+        let lock = stub_call(&mut process, "malloc", [64, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, lock, &[0u8; 64]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_init",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_rdlock",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_rdlock",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // Writer while readers hold it: EDEADLK, never a hang.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_wrlock",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EDEADLK as u64
+        );
+        stub_call(
+            &mut process,
+            "pthread_rwlock_unlock",
+            [lock, 0, 0, 0, 0, 0, 0, 0],
+        );
+        stub_call(
+            &mut process,
+            "pthread_rwlock_unlock",
+            [lock, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_wrlock",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_rdlock",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            EDEADLK as u64
+        );
+        stub_call(
+            &mut process,
+            "pthread_rwlock_unlock",
+            [lock, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_rwlock_destroy",
+                [lock, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn inet_pton_ntop_and_getaddrinfo_localhost() {
+        let mut process = load_minimal();
+        let text = guest_cstring(&mut process, "127.0.0.1");
+        let scratch = stub_call(&mut process, "malloc", [512, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "inet_pton", [2, text, scratch, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(read_guest(&process, scratch, 4), vec![127, 0, 0, 1]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "inet_ntop",
+                [2, scratch, scratch + 64, 64, 0, 0, 0, 0]
+            ),
+            scratch + 64
+        );
+        assert_eq!(&read_guest(&process, scratch + 64, 10), b"127.0.0.1\0");
+
+        let node = guest_cstring(&mut process, "localhost");
+        let service = guest_cstring(&mut process, "80");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "getaddrinfo",
+                [node, service, 0, scratch + 128, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let head = process.read_u64(scratch + 128).unwrap();
+        assert_ne!(head, 0);
+        let family = process.read_u64(head + 4).unwrap() as u32;
+        assert!(family == 2 || family == 10, "family {family}");
+        stub_call(&mut process, "freeaddrinfo", [head, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn socketpair_send_recv_and_poll() {
+        let mut process = load_minimal();
+        let scratch = stub_call(&mut process, "malloc", [512, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "socketpair", [1, 1, 0, scratch, 0, 0, 0, 0]),
+            0
+        );
+        let fd_a = u64::from(process.read_u64(scratch).unwrap() as u32);
+        let fd_b = u64::from(process.read_u64(scratch + 4).unwrap() as u32);
+        let payload = guest_cstring(&mut process, "ping");
+        assert_eq!(
+            stub_call(&mut process, "send", [fd_a, payload, 4, 0, 0, 0, 0, 0]),
+            4
+        );
+        // pollfd {fd, events=POLLIN, revents} for fd_b.
+        write_guest(&mut process, scratch + 64, &[0u8; 8]);
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(scratch + 64, 4, fd_b)
+            .unwrap();
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(scratch + 68, 2, 1)
+            .unwrap();
+        assert_eq!(
+            stub_call(&mut process, "poll", [scratch + 64, 1, 100, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "recv",
+                [fd_b, scratch + 128, 16, 0, 0, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(&read_guest(&process, scratch + 128, 4), b"ping");
+    }
+
+    #[test]
+    fn sigsetjmp_siglongjmp_and_honest_dead_ends() {
+        let mut process = load_minimal();
+        let buffer = stub_call(&mut process, "malloc", [512, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "sigsetjmp", [buffer, 1, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        // Longjmp returns through the saved return address with the
+        // given value (the harness HALT address here).
+        assert_eq!(
+            stub_call(&mut process, "siglongjmp", [buffer, 7, 0, 0, 0, 0, 0, 0]),
+            7
+        );
+        assert_eq!(stub_call(&mut process, "fork", [0; 8]), u64::MAX);
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            ENOSYS
+        );
+        let scratch = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "tcgetattr", [1, scratch, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            ENOTTY
+        );
+    }
+
+    #[test]
+    fn all_87_free_fire_symbols_resolve() {
+        let process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        let symbols = [
+            "fread",
+            "__sF",
+            "fputc",
+            "fwrite",
+            "fseek",
+            "getsockname",
+            "siglongjmp",
+            "fopen",
+            "gettimeofday",
+            "inet_ntop",
+            "memrchr",
+            "opendir",
+            "sigfillset",
+            "kill",
+            "execl",
+            "if_nametoindex",
+            "getsockopt",
+            "inet_pton",
+            "fcntl",
+            "sscanf",
+            "waitpid",
+            "gethostname",
+            "stpcpy",
+            "chmod",
+            "getpeername",
+            "send",
+            "bind",
+            "feof",
+            "strcspn",
+            "fclose",
+            "pthread_rwlock_init",
+            "munmap",
+            "sendto",
+            "getaddrinfo",
+            "pthread_rwlock_rdlock",
+            "pthread_rwlock_unlock",
+            "socketpair",
+            "listen",
+            "strpbrk",
+            "ftell",
+            "ferror",
+            "freeaddrinfo",
+            "getegid",
+            "fnmatch",
+            "connect",
+            "sigdelset",
+            "gmtime_r",
+            "getpwuid_r",
+            "madvise",
+            "poll",
+            "sigprocmask",
+            "strspn",
+            "mmap",
+            "fileno",
+            "recvfrom",
+            "fdopen",
+            "fork",
+            "tcgetattr",
+            "getuid",
+            "ioctl",
+            "tcsetattr",
+            "setsockopt",
+            "vfprintf",
+            "shutdown",
+            "getgid",
+            "setvbuf",
+            "getnameinfo",
+            "strtok_r",
+            "gai_strerror",
+            "mprotect",
+            "basename",
+            "readdir",
+            "mlock",
+            "gethostbyname",
+            "recv",
+            "fflush",
+            "socket",
+            "time",
+            "accept",
+            "setbuf",
+            "fputs",
+            "fgets",
+            "pthread_rwlock_destroy",
+            "sigsetjmp",
+            "pthread_rwlock_wrlock",
+            "geteuid",
+            "closedir",
+        ];
+        assert_eq!(symbols.len(), 87);
+        for name in symbols {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
     }
 }
