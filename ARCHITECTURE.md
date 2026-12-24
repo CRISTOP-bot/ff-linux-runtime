@@ -16,15 +16,20 @@ es ficticia.
 
 1. **Inspección** — parser APK (ZIP/ZIP64, manifiesto binario, DEX) y parser
    ELF (`DT_NEEDED`, segmentos, alineación). Implementado.
-2. **Traducción de CPU** — traductor dinámico AArch64→x86_64 con caché de
-   bloques, manejo de memoria compartida, hilos, señales, TLS, atómicas y
-   barreras. Es el componente más grande y riesgoso. Bloqueado/pendiente:
-   primero hay que decidir alcance (¿solo AArch64?) y validar con binarios
-   de prueba propios, nunca con el juego como primer test.
-3. **Cargador ELF + Bionic** — mapeo de segmentos, relocalizaciones, TLS,
-   namespaces de enlazado, y superficie Bionic (`libc`, `libm`, `libdl`,
-   `liblog`, `libandroid`, propiedades Android, `/system` virtual mínimo).
-   Bionic no es glibc: ABI, TLS, `pthread`, DNS, locale y allocator difieren.
+2. **Traducción de CPU** — intérprete AArch64 seguro (base semántica) y
+   traductor/JIT dinámico AArch64→x86_64 experimental por bloques, ya
+   integrados al cargador guest. Siguen abiertos: manejo completo de
+   hilos/señales/TLS en el camino de arranque, cerrar la cobertura de
+   instrucciones que el APK real exija y validar contra binarios propios
+   antes que contra el juego. `unsafe` acotado vive solo en `ff-jit`.
+3. **Cargador ELF + Bionic** — cargador guest que mapea ET_DYN AArch64,
+   aplica relocalizaciones y ejecuta en el intérprete; puente Bionic
+   llamable desde guest (heap, archivos con sandbox, log, tiempo, errno,
+   stdio, sockets, mmap, subconjunto libm/libz) y registro honesto de la
+   superficie completa. Pendiente: carga multi-biblioteca `DT_NEEDED`
+   completa, TLS/IRELATIVE y la superficie exacta que el APK real pida al
+   arrancar. Bionic no es glibc: ABI, TLS, `pthread`, DNS, locale y
+   allocator difieren.
 4. **Java/Kotlin: ART o sustituto** — el APK contiene DEX y una Activity. El
    motor (presumiblemente Unity/IL2CPP, a confirmar con el APK real) se
    inicializa vía JNI desde la capa Java. Opciones: (a) integrar ART de AOSP
@@ -50,14 +55,18 @@ es ficticia.
 | Crate | Estado | Contenido real |
 |---|---|---|
 | `ff-apk-parser` | Implementado | ZIP/ZIP64, extracción stored/DEFLATE con CRC, manifiesto binario, cabeceras DEX, clasificación por ABI, rutas inseguras, bloque de firma |
-| `ff-elf-loader` | Parcial | Parser ELF32/64, segmentos, dinámico, dependencias, plan de carga y bloqueos. No mapea ni ejecuta |
+| `ff-elf-loader` | Parcial | Parser ELF32/64, segmentos, dinámico (símbolos/relocalizaciones), dependencias y plan de carga. El mapeo/ejecución guest vive en `ff-runtime-core` |
+| `ff-aarch64` | Implementado | Intérprete AArch64 seguro: enteros, FP/NEON básico, atómicas/exclusivas, traps SVC |
+| `ff-jit` | Experimental | JIT AArch64→x86_64 por bloques; único crate con `unsafe` (emisión/ejecución de código nativo) |
+| `ff-android-compat` | Parcial | Registro de superficie Bionic/JNI/syscalls con estados honestos y subconjunto puro implementado |
 | `ff-diagnostics` | Implementado | Host Linux vía `/proc`, `/sys`, ICDs Vulkan, GLES, audio, telemetría de frames, perfiles de rendimiento |
 | `ff-input` | Parcial | Perfiles TOML, bindings, conflictos, editor (mover/redimensionar/autoguardado), mapeo WASD/ratón→táctil. Sin GUI todavía |
-| `ff-runtime-core` | Implementado | Evaluación de compatibilidad con requisitos y bloqueos explícitos |
-| `ff-launcher` | Parcial | CLI de inspección/diagnóstico/perfiles/telemetría. Sin `run` |
+| `ff-runtime-core` | Parcial | Evaluación de compatibilidad + cargador guest + puentes Bionic/JNI/gráficos (grabador) + pipeline `run-apk` hasta `JNI_OnLoad` |
+| `ff-launcher` | Parcial | CLI: diagnose/inspect/elf/perfiles/telemetría/`run-apk`/`bench-cpu`. Sin `run` (explícito) |
 
-No se crean crates vacíos para Bionic/JNI/servicios/gráficos/audio hasta que
-el análisis del APK demuestre su superficie exacta.
+Los crates de traducción/compatibilidad viven ya en el workspace porque el
+pipeline los ejerce con tests; no se afirma que la superficie exacta del
+juego esté cerrada hasta inspeccionar un APK legítimo.
 
 ## Dependencias
 
@@ -68,9 +77,9 @@ el análisis del APK demuestre su superficie exacta.
 
 ## Decisiones
 
-- `unsafe` prohibido en el workspace por ahora (`unsafe_code = "forbid"`).
-  El traductor/cargador necesitará `unsafe` acotado y auditado; se habilitará
-  por crate, con justificación, cuando llegue ese hito.
+- `unsafe` prohibido en el workspace (`unsafe_code = "forbid"`) salvo
+   `ff-jit`, el único crate donde se permite para emitir y ejecutar código
+   nativo generado, con cada bloque aislado y comentado.
 - Sin procesos innecesarios: un solo proceso para launcher+runtime en el
   diseño final, salvo aislamiento que la seguridad exija.
 - El APK nunca se modifica; los datos del juego viven en un directorio de
