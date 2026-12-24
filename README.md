@@ -11,8 +11,8 @@ verificable: parser APK (incluido conjunto de splits), análisis ELF con
 símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro (base
 semántica del futuro traductor JIT), registro de compatibilidad
 Android/Bionic/JNI/syscalls con un subconjunto puro implementado,
-diagnóstico del host, telemetría de frames y el núcleo del sistema de
-controles personalizable. 46 tests verdes y clippy limpio. No hay comando
+cargador guest ELF con relocalizaciones y ejecución en el intérprete, diagnóstico del host, telemetría de frames y el núcleo del sistema de
+controles personalizable. 54 tests verdes y clippy limpio. No hay comando
 `run` funcional y el CLI lo dice explícitamente en vez de simularlo.
 
 El bloqueo central es físico, no de voluntad: las variantes Android actuales

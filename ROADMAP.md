@@ -30,8 +30,11 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
 ## Hito 5 — Interfaces de compatibilidad
 - [x] Intérprete AArch64 seguro con tests y encodings verificados contra
       clang (subconjunto entero; falta FP/SIMD, atómicas y el JIT).
-- [ ] Cargador guest: mapear ELF AArch64, aplicar relocalizaciones y
-      ejecutar código propio en el intérprete.
+- [x] Cargador guest: mapea ELF64 AArch64 ET_DYN, aplica relocalizaciones
+      (RELATIVE/GLOB_DAT/JUMP_SLOT/ABS/PREL), pila guest, init_array y
+      ejecución con traps SVC. TLS/IRELATIVE aún error explícito.
+- [ ] FP/SIMD en el intérprete y puente de funciones host/Bionic
+      llamables desde guest (malloc, memcpy, log...).
 - [ ] JIT AArch64→x86_64 con caché de bloques (rendimiento).
 - [x] Registro de superficie Bionic/JNI/syscalls con estados honestos y
       subconjunto puro implementado (log, propiedades, strerror...).
