@@ -48,12 +48,31 @@
 //!   `EOR`/`BSL`/`BIT`/`BIF`), FP vector `FADD`/`FSUB`/`FMUL`/`FDIV`
 //!   (.4S/.2S/.2D), `DUP` (GPR and element), `INS` (GPR and element),
 //!   `UMOV`/`SMOV`, `EXT`, and `ZIP`/`UZP`/`TRN` permutes.
+//! - NEON shift by immediate: `SHL`/`SSHR`/`USHR`/`SRSHR`/`URSHR`/
+//!   `SSRA`/`USRA`/`SRSRA`/`URSRA`/`SRI`/`SLI`, saturating `SQSHL`/
+//!   `UQSHL`/`SQSHLU`, and fixed-point `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU`.
+//! - NEON three-same compares and min/max: `CMEQ`/`CMTST`/`CMGT`/`CMGE`/
+//!   `CMHI`/`CMHS`, `SMAX`/`SMIN`/`UMAX`/`UMIN`, FP `FCMEQ`/`FCMGE`/
+//!   `FCMGT`, `FMLA`/`FMLS`, `FMULX`, `FMAXNM`/`FMINNM`, `FMAX`/`FMIN`.
+//! - NEON two-register misc: `ABS`/`NEG`, `CNT`, `CLS`/`CLZ`, integer and
+//!   FP compare-against-zero, `FCVTNS/PS/MS/ZS` (+unsigned) vector,
+//!   `SCVTF`/`UCVTF` vector, `FCVTL`/`FCVTN` (and upper-half forms);
+//!   across-lanes `ADDV`, `SADDLV`/`UADDLV`, `SMAXV`/`UMAXV`/`SMINV`/
+//!   `UMINV`.
+//! - NEON load/store structure: `LD1`/`ST1` (1-4 registers), `LD2`/`ST2`,
+//!   `LD3`/`ST3`, `LD4`/`ST4` deinterleave/interleave, `LD1R`..`LD4R`
+//!   replicate, and single-lane `LD1`/`ST1`, all with post-index forms.
+//! - Scalar FP rounding `FRINTN/P/M/Z/A/X/I` and `FCVT` to/from
+//!   half-precision (exact conversion, round-to-nearest-even,
+//!   subnormals). `FRINTX`/`FRINTI` use the modelled default rounding.
 //!
 //! # Not covered (explicit `Unsupported` outcome, never simulated)
 //!
-//! - Half-precision FP, FP rounding (`FRINT*`), most NEON (shifts by
-//!   immediate, widening/narrowing, reductions, compares, conversions,
-//!   load/store structure `LD1`/`ST1`...), and FP exception flags
+//! - Half-precision arithmetic (only `FCVT` to/from half), the FP
+//!   reciprocal estimates `FRECPE`/`FRSQRTE`/`FRECPS` (the ARM estimate
+//!   tables are not reproduced, so they stay `Unsupported` rather than
+//!   approximate), widening/narrowing NEON (`SSHLL`/`SHRN`...), scalar
+//!   NEON, `LD2`/`ST2` single-lane forms, and FP exception flags
 //!   (`FPCR`/`FPSR` are not modelled; default round-to-nearest assumed).
 //! - Cache maintenance, crypto, pointer authentication, SVE.
 //! - Exception levels, MMU translation, interrupts. Guest memory is a flat
@@ -691,6 +710,11 @@ impl Interpreter {
             return self.exec_load_store_indexed(pc, insn);
         }
 
+        // NEON load/store structure: 0 Q 00110x post L R Rm opcode size
+        // Rn Rt (bit 24 = 0 multi-register, 1 single-register).
+        if insn & 0x3e00_0000 == 0x0c00_0000 {
+            return self.exec_neon_ldst_structure(pc, insn);
+        }
         // FP/SIMD load/store pair (V=1): opc 101 1 mode L imm7 Rt2 Rn Rt.
         if insn & 0x3e00_0000 == 0x2c00_0000 {
             return self.exec_fp_pair(pc, insn);
@@ -721,6 +745,11 @@ impl Interpreter {
         }
         // NEON three-same / copy / permute / EXT: 0 Q U 01110 ...
         if insn & 0x1f00_0000 == 0x0e00_0000 {
+            // Two-register misc / across-lanes: bits 21..17 = 10000 or
+            // 11000 and bits 11..10 = 10 (three-same has bit 10 set).
+            if (insn >> 10) & 0x3 == 0b10 && matches!((insn >> 17) & 0x1f, 0b1_0000 | 0b1_1000) {
+                return self.exec_neon_two_reg_misc(pc, insn);
+            }
             if insn & 0x00e0_0000 == 0 {
                 return self.exec_neon_copy_or_permute(pc, insn);
             }
@@ -1445,11 +1474,15 @@ impl Interpreter {
             }
             return Self::unsupported(pc, insn);
         }
-        if ftype > 1 {
-            return Self::unsupported(pc, insn); // Half precision: not yet.
+        if ftype == 0b10 {
+            return Self::unsupported(pc, insn);
         }
+        // ftype 11 = half source, only valid for one-source FCVT below.
         let is_double = ftype == 1;
         if insn & 0x0000_fc00 == 0 {
+            if ftype == 0b11 {
+                return Self::unsupported(pc, insn);
+            }
             // FP <-> integer conversions and FMOV GPR<->FP:
             // sf 00 11110 type 1 rmode opcode 000000 Rn Rd.
             if (insn >> 21) & 1 == 0 {
@@ -1461,6 +1494,9 @@ impl Interpreter {
         }
         if sf || (insn >> 21) & 1 == 0 {
             return Self::unsupported(pc, insn);
+        }
+        if ftype == 0b11 && (insn >> 10) & 0x1f != 0b1_0000 {
+            return Self::unsupported(pc, insn); // Half: FCVT one-source only.
         }
         let rm = (insn >> 16) & 0x1f;
         // FMOV immediate: bits 12..10 = 100, imm8 in bits 20..13.
@@ -1532,7 +1568,7 @@ impl Interpreter {
                 // opcode bits 18..15.
                 let rmode = (insn >> 19) & 0x3;
                 let opcode = (insn >> 15) & 0xf;
-                self.exec_fp_one_source(pc, insn, is_double, rmode, opcode, rn, rd)
+                self.exec_fp_one_source(pc, insn, ftype, rmode, opcode, rn, rd)
             }
             0b00 if (insn >> 10) & 0xf == 0b1000 => {
                 // FCMP/FCMPE: bits 15..14 = 00, opcode2 bits 4..3
@@ -1590,15 +1626,16 @@ impl Interpreter {
         &mut self,
         pc: u64,
         insn: u32,
-        is_double: bool,
+        ftype: u32,
         rmode: u32,
         opcode: u32,
         rn: u32,
         rd: u32,
     ) -> StepOutcome {
+        let is_double = ftype == 1;
         match opcode {
             // FMOV register, FABS, FNEG, FSQRT (rmode must be 00).
-            0b0000..=0b0011 if rmode == 0 => {
+            0b0000..=0b0011 if rmode == 0 && ftype != 0b11 => {
                 if is_double {
                     let a = self.get_f64(rn);
                     let result = match opcode {
@@ -1620,18 +1657,49 @@ impl Interpreter {
                 }
                 self.advance(pc)
             }
-            // FCVT between S and D: opcode 0100 = to S, 0101 = to D.
-            0b0100 | 0b0101 if rmode == 0 => {
-                match (is_double, opcode) {
-                    (false, 0b0101) => {
-                        let value = f64::from(self.get_f32(rn));
-                        self.set_f64(rd, value);
-                    }
-                    (true, 0b0100) => {
+            // FCVT: opcode 0100 = to S, 0101 = to D, 0111 = to H.
+            // Source type is `ftype` (00 S, 01 D, 11 H).
+            0b0100 | 0b0101 | 0b0111 if rmode == 0 => {
+                match (ftype, opcode) {
+                    (0b01, 0b0100) => {
                         let value = self.get_f64(rn) as f32;
                         self.set_f32(rd, value);
                     }
+                    (0b11, 0b0100) => {
+                        let value = f16_to_f64(self.cpu.v[rn as usize] as u16) as f32;
+                        self.set_f32(rd, value);
+                    }
+                    (0b00, 0b0101) => {
+                        let value = f64::from(self.get_f32(rn));
+                        self.set_f64(rd, value);
+                    }
+                    (0b11, 0b0101) => {
+                        let value = f16_to_f64(self.cpu.v[rn as usize] as u16);
+                        self.set_f64(rd, value);
+                    }
+                    (0b00, 0b0111) => {
+                        let bits = f64_to_f16(f64::from(self.get_f32(rn)));
+                        self.cpu.v[rd as usize] = u128::from(bits);
+                    }
+                    (0b01, 0b0111) => {
+                        let bits = f64_to_f16(self.get_f64(rn));
+                        self.cpu.v[rd as usize] = u128::from(bits);
+                    }
                     _ => return Self::unsupported(pc, insn),
+                }
+                self.advance(pc)
+            }
+            // FRINTN/P/M/Z/A/X/I: opcodes 1000,1001,1010,1011,1100,
+            // 1110,1111. X (exact) and I (current mode) use the modelled
+            // default rounding, round-to-nearest-even, like N; the
+            // inexact flag is not modelled (no FPSR).
+            0b1000..=0b1100 | 0b1110 | 0b1111 if rmode == 0 && ftype != 0b11 => {
+                if is_double {
+                    let value = frint(self.get_f64(rn), opcode);
+                    self.set_f64(rd, value);
+                } else {
+                    let value = frint(f64::from(self.get_f32(rn)), opcode) as f32;
+                    self.set_f32(rd, value);
                 }
                 self.advance(pc)
             }
@@ -1903,8 +1971,13 @@ impl Interpreter {
 
     /// NEON modified immediate: MOVI/MVNI/ORR/BIC (bit 10 set).
     fn exec_neon_modified_imm(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        // Shift-by-immediate shares this space: its `immh` field
+        // (bits 22..19) is nonzero, modified-immediate has it zero.
+        if (insn >> 19) & 0xf != 0 {
+            return self.exec_neon_shift_imm(pc, insn);
+        }
         if (insn >> 10) & 1 == 0 {
-            return Self::unsupported(pc, insn); // Shift-by-immediate group.
+            return Self::unsupported(pc, insn);
         }
         let q = (insn >> 30) & 1 == 1;
         let op = (insn >> 29) & 1 == 1;
@@ -1939,8 +2012,6 @@ impl Interpreter {
         let u_bit = (insn >> 29) & 1 == 1;
         let size = (insn >> 22) & 0x3;
         let rm = (insn >> 16) & 0x1f;
-        let opcode = (insn >> 12) & 0xf;
-        let bit11 = (insn >> 11) & 1 == 1;
         let rn = (insn >> 5) & 0x1f;
         let rd = insn & 0x1f;
         let width: u32 = if is_128 { 128 } else { 64 };
@@ -1950,21 +2021,30 @@ impl Interpreter {
         // FP three-same: opcode bits 15..11 = 11010/11011/11111, with
         // size reinterpreted as a(bit 23):sz(bit 22).
         let fp_opcode = (insn >> 11) & 0x1f;
-        if matches!(fp_opcode, 0b1_1010 | 0b1_1011 | 0b1_1111) {
+        if matches!(
+            fp_opcode,
+            0b1_1000 | 0b1_1001 | 0b1_1010 | 0b1_1011 | 0b1_1100 | 0b1_1110 | 0b1_1111
+        ) {
             let a_bit = (insn >> 23) & 1 == 1;
             let sz = (insn >> 22) & 1 == 1;
             if sz && !is_128 {
                 return Self::unsupported(pc, insn); // No .1D FP arithmetic.
             }
-            let result = neon_fp_op(lhs, rhs, width, sz, u_bit, a_bit, fp_opcode);
+            let Some(result) =
+                neon_fp_three_same(lhs, rhs, old, width, sz, u_bit, a_bit, fp_opcode)
+            else {
+                return Self::unsupported(pc, insn);
+            };
             self.cpu.v[rd as usize] = result;
             return self.advance(pc);
         }
-        if bit11 && (insn >> 11) & 0x1f != 0b0_0011 {
-            return Self::unsupported(pc, insn);
-        }
-        let result = if opcode == 0b1000 && !bit11 {
-            // Integer ADD (U=0) / SUB (U=1) per lane.
+        let int_opcode = (insn >> 11) & 0x1f;
+        let result = if matches!(
+            int_opcode,
+            0b0_0110 | 0b0_0111 | 0b0_1100 | 0b0_1101 | 0b1_0000 | 0b1_0001
+        ) {
+            // Integer ADD/SUB, compares (CMEQ/CMTST/CMGT/CMGE/CMHI/CMHS)
+            // and SMAX/SMIN/UMAX/UMIN per lane.
             let lane_bits = 8u32 << size;
             let mut out = 0u128;
             let mut shift = 0;
@@ -1972,16 +2052,27 @@ impl Interpreter {
                 let mask = lane_mask(lane_bits);
                 let x = (lhs >> shift) & mask;
                 let y = (rhs >> shift) & mask;
-                let lane = if u_bit {
-                    x.wrapping_sub(y)
-                } else {
-                    x.wrapping_add(y)
+                let sx = sign_extend_lane(x, lane_bits);
+                let sy = sign_extend_lane(y, lane_bits);
+                let lane = match (int_opcode, u_bit) {
+                    (0b1_0000, false) => x.wrapping_add(y),
+                    (0b1_0000, true) => x.wrapping_sub(y),
+                    (0b1_0001, true) => lane_bool(x == y, lane_bits), // CMEQ
+                    (0b1_0001, false) => lane_bool(x & y != 0, lane_bits), // CMTST
+                    (0b0_0110, false) => lane_bool(sx > sy, lane_bits), // CMGT
+                    (0b0_0110, true) => lane_bool(x > y, lane_bits),  // CMHI
+                    (0b0_0111, false) => lane_bool(sx >= sy, lane_bits), // CMGE
+                    (0b0_0111, true) => lane_bool(x >= y, lane_bits), // CMHS
+                    (0b0_1100, false) => sx.max(sy) as u128,          // SMAX
+                    (0b0_1100, true) => x.max(y),                     // UMAX
+                    (0b0_1101, false) => sx.min(sy) as u128,          // SMIN
+                    _ => x.min(y),                                    // UMIN
                 } & mask;
                 out |= lane << shift;
                 shift += lane_bits;
             }
             out
-        } else if (insn >> 11) & 0x1f == 0b0_0011 {
+        } else if int_opcode == 0b0_0011 {
             // Logical three-same; size and U select the operation.
             match (u_bit, size) {
                 (false, 0) => lhs & rhs,                 // AND
@@ -2002,6 +2093,610 @@ impl Interpreter {
             result & u128::from(u64::MAX)
         };
         self.advance(pc)
+    }
+
+    /// NEON shift by immediate: `0 Q U 011110 immh immb opcode 1 Rn Rd`.
+    /// `immh`'s highest set bit gives the lane size; left shifts encode
+    /// `immh:immb = esize + shift`, right shifts `2*esize - shift`.
+    /// Also the fixed-point `SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU` forms.
+    fn exec_neon_shift_imm(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        if (insn >> 10) & 1 == 0 {
+            return Self::unsupported(pc, insn);
+        }
+        let is_128 = (insn >> 30) & 1 == 1;
+        let u_bit = (insn >> 29) & 1 == 1;
+        let immh = (insn >> 19) & 0xf;
+        let immb = (insn >> 16) & 0x7;
+        let opcode = (insn >> 11) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let esize: u32 = match immh {
+            0b0001 => 8,
+            0b0010..=0b0011 => 16,
+            0b0100..=0b0111 => 32,
+            0b1000..=0b1111 => 64,
+            _ => return Self::unsupported(pc, insn),
+        };
+        let imm7 = (immh << 3) | immb;
+        let width: u32 = if is_128 { 128 } else { 64 };
+        if esize > width {
+            return Self::unsupported(pc, insn);
+        }
+        let src = self.cpu.v[rn as usize];
+        let old = self.cpu.v[rd as usize];
+        // Right-shift amount (1..=esize) and left-shift amount
+        // (0..esize); exactly one is in range for a given encoding.
+        let right = 2 * esize as i32 - imm7 as i32;
+        let left = imm7 as i32 - esize as i32;
+        let mut out = 0u128;
+        let mut shift = 0;
+        while shift < width {
+            let mask = lane_mask(esize);
+            let x = (src >> shift) & mask;
+            let acc = (old >> shift) & mask;
+            let sx = sign_extend_lane(x, esize);
+            let lane: Option<u128> = match (opcode, u_bit) {
+                // SSHR / USHR, SRSHR / URSHR (rounding), SSRA / USRA,
+                // SRSRA / URSRA (accumulating).
+                (0b0_0000..=0b0_0111, _) if right >= 1 && right <= esize as i32 => {
+                    let s = right as u32;
+                    let rounding = opcode & 0b100 != 0;
+                    let accumulate = opcode & 0b010 != 0;
+                    let add = if rounding && s >= 1 {
+                        1u128 << (s - 1)
+                    } else {
+                        0
+                    };
+                    let shifted = if u_bit {
+                        (x + add) >> s
+                    } else {
+                        ((sx + add as i128) >> s) as u128
+                    };
+                    Some(if accumulate {
+                        acc.wrapping_add(shifted)
+                    } else {
+                        shifted
+                    })
+                }
+                // SRI: shift right, preserving the top `s` bits of Rd.
+                (0b0_1000, true) if right >= 1 && right <= esize as i32 => {
+                    let s = right as u32;
+                    let keep = if s >= esize {
+                        mask
+                    } else {
+                        mask ^ ((1u128 << (esize - s)) - 1)
+                    };
+                    Some((acc & keep) | (x >> s))
+                }
+                // SHL (U=0) / SLI (U=1, low `s` bits of Rd preserved).
+                (0b0_1010, _) if left >= 0 && (left as u32) < esize => {
+                    let s = left as u32;
+                    let shifted = x << s;
+                    Some(if u_bit {
+                        let keep = if s == 0 { 0 } else { (1u128 << s) - 1 };
+                        (acc & keep) | shifted
+                    } else {
+                        shifted
+                    })
+                }
+                // SQSHLU: signed input, unsigned saturating result.
+                (0b0_1100, true) if left >= 0 && (left as u32) < esize => {
+                    let value = sx << left as u32;
+                    Some(value.clamp(0, mask as i128) as u128)
+                }
+                // SQSHL (U=0) / UQSHL (U=1): saturating shift left.
+                (0b0_1110, _) if left >= 0 && (left as u32) < esize => {
+                    if u_bit {
+                        let value = (x as i128) << left as u32;
+                        Some(value.min(mask as i128) as u128)
+                    } else {
+                        let value = sx << left as u32;
+                        let max = (1i128 << (esize - 1)) - 1;
+                        let min = -(1i128 << (esize - 1));
+                        Some(value.clamp(min, max) as u128)
+                    }
+                }
+                // Fixed-point SCVTF/UCVTF (11100) and FCVTZS/FCVTZU
+                // (11111), 32/64-bit lanes only; fbits = right amount.
+                (0b1_1100 | 0b1_1111, _) if esize >= 32 && right >= 1 => {
+                    let fbits = right as u32;
+                    if opcode == 0b1_1100 {
+                        let value =
+                            if u_bit { x as f64 } else { sx as f64 } / 2f64.powi(fbits as i32);
+                        Some(if esize == 64 {
+                            u128::from(value.to_bits())
+                        } else {
+                            u128::from((value as f32).to_bits())
+                        })
+                    } else {
+                        let value = if esize == 64 {
+                            f64::from_bits(x as u64)
+                        } else {
+                            f64::from(f32::from_bits(x as u32))
+                        } * 2f64.powi(fbits as i32);
+                        Some(u128::from(fp_to_int_bits(value, esize == 64, !u_bit)))
+                    }
+                }
+                _ => None,
+            };
+            let Some(lane) = lane else {
+                return Self::unsupported(pc, insn);
+            };
+            out |= (lane & mask) << shift;
+            shift += esize;
+        }
+        self.cpu.v[rd as usize] = if is_128 {
+            out
+        } else {
+            out & u128::from(u64::MAX)
+        };
+        self.advance(pc)
+    }
+
+    /// NEON two-register misc and across-lanes reductions:
+    /// `0 Q U 01110 size 10000 opcode 10 Rn Rd` (misc) and
+    /// `0 Q U 01110 size 11000 opcode 10 Rn Rd` (across lanes).
+    fn exec_neon_two_reg_misc(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let is_128 = (insn >> 30) & 1 == 1;
+        let u_bit = (insn >> 29) & 1 == 1;
+        let size = (insn >> 22) & 0x3;
+        let across = (insn >> 17) & 0x1f == 0b1_1000;
+        let opcode = (insn >> 12) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let width: u32 = if is_128 { 128 } else { 64 };
+        let src = self.cpu.v[rn as usize];
+        if across {
+            return self.exec_neon_across_lanes(pc, insn, src, width, size, u_bit, opcode, rd);
+        }
+        // FCVTL/FCVTN (and the Q=1 upper-half forms): size must be 01.
+        if matches!(opcode, 0b1_0110 | 0b1_0111) {
+            if size != 0b01 || u_bit {
+                return Self::unsupported(pc, insn);
+            }
+            let mut out = 0u128;
+            if opcode == 0b1_0111 {
+                // FCVTL: two S lanes (low or high half) widen to D.
+                let base = if is_128 { 2 } else { 0 };
+                for i in 0..2 {
+                    let x = f32::from_bits(get_lane(src, 32, base + i) as u32);
+                    out = set_lane(out, 64, i, u128::from(f64::from(x).to_bits()));
+                }
+                self.cpu.v[rd as usize] = out;
+            } else {
+                // FCVTN: two D lanes narrow to S in the low/high half;
+                // the other half of Rd is preserved for FCVTN2.
+                let base = if is_128 { 2 } else { 0 };
+                out = if is_128 {
+                    self.cpu.v[rd as usize] & u128::from(u64::MAX)
+                } else {
+                    0
+                };
+                for i in 0..2 {
+                    let x = f64::from_bits(get_lane(src, 64, i) as u64);
+                    out = set_lane(out, 32, base + i, u128::from((x as f32).to_bits()));
+                }
+                self.cpu.v[rd as usize] = out;
+            }
+            return self.advance(pc);
+        }
+        // FP misc forms encode sz in size bit 0 (S/D lanes), not the
+        // integer lane-size logarithm.
+        let esize = if matches!(opcode, 0b0_1100..=0b0_1110 | 0b1_1010 | 0b1_1011 | 0b1_1101) {
+            if size & 1 == 1 {
+                64
+            } else {
+                32
+            }
+        } else {
+            8u32 << size
+        };
+        if esize > width {
+            return Self::unsupported(pc, insn);
+        }
+        let mut out = 0u128;
+        let mut shift = 0;
+        while shift < width {
+            let mask = lane_mask(esize);
+            let x = (src >> shift) & mask;
+            let sx = sign_extend_lane(x, esize);
+            let lane: Option<u128> = match opcode {
+                // ABS (U=0) / NEG (U=1).
+                0b0_1011 => Some(if u_bit {
+                    x.wrapping_neg()
+                } else if sx == -(1i128 << (esize - 1)) {
+                    x // ABS of the most negative value wraps to itself.
+                } else {
+                    sx.unsigned_abs()
+                }),
+                // CNT: population count per byte lane.
+                0b0_0101 if !u_bit && size == 0 => Some(u128::from(x.count_ones())),
+                // CLS (U=0) / CLZ (U=1).
+                0b0_0100 => Some(u128::from(if u_bit {
+                    (x as u64).leading_zeros() - (64 - esize)
+                } else {
+                    // Count leading bits equal to the sign bit, minus one.
+                    let sign = (x >> (esize - 1)) & 1;
+                    let mut count = 0u32;
+                    let mut bit = esize - 1;
+                    while bit > 0 && (x >> (bit - 1)) & 1 == sign {
+                        count += 1;
+                        bit -= 1;
+                    }
+                    count
+                })),
+                // Compare against zero, integer: CMGT/CMGE (01000),
+                // CMEQ/CMLE (01001), CMLT (01010, U=0).
+                0b0_1000 => Some(lane_bool(if u_bit { sx >= 0 } else { sx > 0 }, esize)),
+                0b0_1001 => Some(lane_bool(if u_bit { sx <= 0 } else { sx == 0 }, esize)),
+                0b0_1010 if !u_bit => Some(lane_bool(sx < 0, esize)),
+                // Compare against zero, FP: size bit 23 set, bit 22 = sz.
+                // FCMGT/FCMGE (01100), FCMEQ/FCMLE (01101), FCMLT (01110).
+                0b0_1100..=0b0_1110 if size & 0b10 != 0 => {
+                    let is_double = size & 1 == 1;
+                    if is_double && esize != 64 || !is_double && esize != 32 {
+                        None
+                    } else {
+                        let value = if is_double {
+                            f64::from_bits(x as u64)
+                        } else {
+                            f64::from(f32::from_bits(x as u32))
+                        };
+                        let holds = match (opcode, u_bit) {
+                            (0b0_1100, false) => value > 0.0,
+                            (0b0_1100, true) => value >= 0.0,
+                            (0b0_1101, false) => value == 0.0,
+                            (0b0_1101, true) => value <= 0.0,
+                            (0b0_1110, false) => value < 0.0,
+                            _ => return Self::unsupported(pc, insn),
+                        };
+                        Some(lane_bool(holds, esize))
+                    }
+                }
+                // FCVTNS/PS/MS/ZS and unsigned: opcode 1101x, size
+                // bit 23 selects the rounding pair, bit 22 = sz.
+                0b1_1010 | 0b1_1011 => {
+                    let is_double = size & 1 == 1;
+                    let rmode = match (opcode & 1, size >> 1) {
+                        (0, 0) => 0b00, // N: nearest even
+                        (0, _) => 0b01, // P: toward +inf
+                        (1, 0) => 0b10, // M: toward -inf
+                        _ => 0b11,      // Z: truncate
+                    };
+                    let value = if is_double {
+                        f64::from_bits(x as u64)
+                    } else {
+                        f64::from(f32::from_bits(x as u32))
+                    };
+                    Some(u128::from(fp_to_int_bits(
+                        round_fp(value, rmode),
+                        is_double,
+                        !u_bit,
+                    )))
+                }
+                // SCVTF/UCVTF vector: opcode 11101, size 00/01 only
+                // (size 1x is FRECPE/FRSQRTE, left unsupported: the ARM
+                // estimate tables are not reproduced here).
+                0b1_1101 if size & 0b10 == 0 => {
+                    let is_double = size & 1 == 1;
+                    if is_double {
+                        let value = if u_bit { x as f64 } else { sx as f64 };
+                        Some(u128::from(value.to_bits()))
+                    } else {
+                        let value = if u_bit { x as f32 } else { sx as f32 };
+                        Some(u128::from(value.to_bits()))
+                    }
+                }
+                _ => None,
+            };
+            let Some(lane) = lane else {
+                return Self::unsupported(pc, insn);
+            };
+            out |= (lane & mask) << shift;
+            shift += esize;
+        }
+        self.cpu.v[rd as usize] = if is_128 {
+            out
+        } else {
+            out & u128::from(u64::MAX)
+        };
+        self.advance(pc)
+    }
+
+    /// Across-lanes reductions: ADDV, SADDLV/UADDLV, SMAXV/UMAXV,
+    /// SMINV/UMINV. The result sits in the low lane, rest zero.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_neon_across_lanes(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        src: u128,
+        width: u32,
+        size: u32,
+        u_bit: bool,
+        opcode: u32,
+        rd: u32,
+    ) -> StepOutcome {
+        if size == 0b11 {
+            return Self::unsupported(pc, insn);
+        }
+        let esize = 8u32 << size;
+        let count = width / esize;
+        let lane = |i: u32| get_lane(src, esize, i);
+        let result: u128 = match opcode {
+            // ADDV: wrapping sum in esize bits.
+            0b1_1011 if !u_bit => {
+                let mut sum = 0u128;
+                for i in 0..count {
+                    sum = sum.wrapping_add(lane(i));
+                }
+                sum & lane_mask(esize)
+            }
+            // SADDLV (U=0) / UADDLV (U=1): sum widened to 2*esize.
+            0b0_0011 => {
+                if size == 0b10 && width != 128 {
+                    return Self::unsupported(pc, insn);
+                }
+                let mut sum: i128 = 0;
+                for i in 0..count {
+                    sum += if u_bit {
+                        lane(i) as i128
+                    } else {
+                        sign_extend_lane(lane(i), esize)
+                    };
+                }
+                (sum as u128) & lane_mask(esize * 2)
+            }
+            // SMAXV/UMAXV (01010), SMINV/UMINV (11010).
+            0b0_1010 | 0b1_1010 => {
+                let mut best = lane(0);
+                for i in 1..count {
+                    let x = lane(i);
+                    let better = match (opcode, u_bit) {
+                        (0b0_1010, false) => {
+                            sign_extend_lane(x, esize) > sign_extend_lane(best, esize)
+                        }
+                        (0b0_1010, true) => x > best,
+                        (_, false) => sign_extend_lane(x, esize) < sign_extend_lane(best, esize),
+                        _ => x < best,
+                    };
+                    if better {
+                        best = x;
+                    }
+                }
+                best
+            }
+            _ => return Self::unsupported(pc, insn),
+        };
+        self.cpu.v[rd as usize] = result;
+        self.advance(pc)
+    }
+
+    /// NEON load/store structure (LD1/ST1/LD2/ST2/LD3/ST3/LD4/ST4,
+    /// LD1R..LD4R replicate, and single-lane LD1/ST1):
+    /// `0 Q 00110x post L R Rm opcode size Rn Rt`.
+    fn exec_neon_ldst_structure(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let q = (insn >> 30) & 1 == 1;
+        let single = (insn >> 24) & 1 == 1;
+        let post = (insn >> 23) & 1 == 1;
+        let load = (insn >> 22) & 1 == 1;
+        let r_bit = (insn >> 21) & 1 == 1;
+        let rm = (insn >> 16) & 0x1f;
+        let opcode = (insn >> 12) & 0xf;
+        let size = (insn >> 10) & 0x3;
+        let rn = (insn >> 5) & 0x1f;
+        let rt = insn & 0x1f;
+        let base = self.cpu.reg_or_sp(rn);
+        let reg_bytes: u32 = if q { 16 } else { 8 };
+        if single {
+            return self.exec_neon_ldst_single(
+                pc, insn, base, post, load, r_bit, rm, opcode, size, rn, rt, q,
+            );
+        }
+        if r_bit {
+            return Self::unsupported(pc, insn);
+        }
+        // (registers, interleave count): LD1 forms load sequentially,
+        // LD2/LD3/LD4 deinterleave elements across registers.
+        let (regs, interleave): (u32, u32) = match opcode {
+            0b0111 => (1, 1), // LD1/ST1 one register
+            0b1010 => (2, 1), // LD1/ST1 two registers
+            0b0110 => (3, 1), // LD1/ST1 three registers
+            0b0010 => (4, 1), // LD1/ST1 four registers
+            0b1000 => (2, 2), // LD2/ST2
+            0b0100 => (3, 3), // LD3/ST3
+            0b0000 => (4, 4), // LD4/ST4
+            _ => return Self::unsupported(pc, insn),
+        };
+        let esize_bytes = 1u32 << size;
+        if esize_bytes > reg_bytes {
+            return Self::unsupported(pc, insn);
+        }
+        let total = (regs * reg_bytes) as usize;
+        let writeback = post.then(|| {
+            let amount = if rm == 31 {
+                total as u64
+            } else {
+                self.cpu.reg(rm)
+            };
+            (rn, base.wrapping_add(amount))
+        });
+        let result = if load {
+            let mut buf = vec![0u8; total];
+            match self.memory.read_bytes(base, &mut buf) {
+                Ok(()) => {
+                    let lanes = reg_bytes / esize_bytes;
+                    for reg in 0..regs {
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            // Memory element order: for interleave n,
+                            // element (lane, reg) sits at lane*n + reg;
+                            // sequential LD1 is reg-major.
+                            let element = if interleave == 1 {
+                                reg * lanes + lane
+                            } else {
+                                lane * interleave + reg
+                            };
+                            let start = (element * esize_bytes) as usize;
+                            let mut bytes = [0u8; 8];
+                            bytes[..esize_bytes as usize]
+                                .copy_from_slice(&buf[start..start + esize_bytes as usize]);
+                            value = set_lane(
+                                value,
+                                esize_bytes * 8,
+                                lane,
+                                u128::from(u64::from_le_bytes(bytes)),
+                            );
+                        }
+                        self.cpu.v[((rt + reg) % 32) as usize] = value;
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let lanes = reg_bytes / esize_bytes;
+            let mut buf = vec![0u8; total];
+            for reg in 0..regs {
+                let value = self.cpu.v[((rt + reg) % 32) as usize];
+                for lane in 0..lanes {
+                    let element = if interleave == 1 {
+                        reg * lanes + lane
+                    } else {
+                        lane * interleave + reg
+                    };
+                    let start = (element * esize_bytes) as usize;
+                    let bytes = get_lane(value, esize_bytes * 8, lane).to_le_bytes();
+                    buf[start..start + esize_bytes as usize]
+                        .copy_from_slice(&bytes[..esize_bytes as usize]);
+                }
+            }
+            self.memory.write_bytes(base, &buf)
+        };
+        match result {
+            Ok(()) => {
+                if let Some((rn, new_base)) = writeback {
+                    self.cpu.set_reg_or_sp(rn, new_base, true);
+                }
+                self.advance(pc)
+            }
+            Err(error) => StepOutcome::MemoryFault(error),
+        }
+    }
+
+    /// Single-register structure forms: LD1R..LD4R replicate and
+    /// single-lane LD1/ST1. Lane index bits are spread over Q, S and
+    /// size depending on the element size (see ARM ARM encoding).
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn exec_neon_ldst_single(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        base: u64,
+        post: bool,
+        load: bool,
+        r_bit: bool,
+        rm: u32,
+        opcode: u32,
+        size: u32,
+        rn: u32,
+        rt: u32,
+        q: bool,
+    ) -> StepOutcome {
+        let s_bit = u32::from((insn >> 12) & 1 == 1);
+        let q_bit = u32::from(q);
+        // Replicate: opcode 1100 = LD1R (R=0) / LD2R (R=1),
+        // 1110 = LD3R (R=0) / LD4R (R=1); size = element size log2.
+        if matches!(opcode, 0b1100 | 0b1110) {
+            if !load {
+                return Self::unsupported(pc, insn);
+            }
+            let regs = match (opcode, r_bit) {
+                (0b1100, false) => 1,
+                (0b1100, true) => 2,
+                (0b1110, false) => 3,
+                _ => 4,
+            };
+            let esize_bytes = 1u32 << size;
+            let reg_bytes: u32 = if q { 16 } else { 8 };
+            if esize_bytes > reg_bytes {
+                return Self::unsupported(pc, insn);
+            }
+            let mut buf = [0u8; 8];
+            if let Err(error) = self
+                .memory
+                .read_bytes(base, &mut buf[..esize_bytes as usize])
+            {
+                return StepOutcome::MemoryFault(error);
+            }
+            let element = u128::from(u64::from_le_bytes(buf));
+            let mut value = 0u128;
+            let mut shift = 0;
+            while shift < reg_bytes * 8 {
+                value |= element << shift;
+                shift += esize_bytes * 8;
+            }
+            for reg in 0..regs {
+                self.cpu.v[((rt + reg) % 32) as usize] = value;
+            }
+            if post {
+                let amount = if rm == 31 {
+                    u64::from(esize_bytes)
+                } else {
+                    self.cpu.reg(rm)
+                };
+                self.cpu.set_reg_or_sp(rn, base.wrapping_add(amount), true);
+            }
+            return self.advance(pc);
+        }
+        if r_bit {
+            return Self::unsupported(pc, insn); // LD2/ST2 single-lane etc.
+        }
+        // Single lane LD1/ST1: opcode[15:13] selects the element size.
+        let (esize_bytes, index): (u32, u32) = match opcode >> 1 {
+            0b000 => (1, (q_bit << 3) | (s_bit << 2) | size),
+            0b010 if size & 1 == 0 => (2, (q_bit << 2) | (s_bit << 1) | (size >> 1)),
+            0b100 if size == 0 => (4, (q_bit << 1) | s_bit),
+            0b100 if size == 1 && s_bit == 0 => (8, q_bit),
+            _ => return Self::unsupported(pc, insn),
+        };
+        let writeback = post.then(|| {
+            let amount = if rm == 31 {
+                u64::from(esize_bytes)
+            } else {
+                self.cpu.reg(rm)
+            };
+            (rn, base.wrapping_add(amount))
+        });
+        let result = if load {
+            let mut buf = [0u8; 8];
+            match self
+                .memory
+                .read_bytes(base, &mut buf[..esize_bytes as usize])
+            {
+                Ok(()) => {
+                    let element = u128::from(u64::from_le_bytes(buf));
+                    self.cpu.v[rt as usize] =
+                        set_lane(self.cpu.v[rt as usize], esize_bytes * 8, index, element);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let element = get_lane(self.cpu.v[rt as usize], esize_bytes * 8, index);
+            let bytes = element.to_le_bytes();
+            self.memory
+                .write_bytes(base, &bytes[..esize_bytes as usize])
+        };
+        match result {
+            Ok(()) => {
+                if let Some((rn, new_base)) = writeback {
+                    self.cpu.set_reg_or_sp(rn, new_base, true);
+                }
+                self.advance(pc)
+            }
+            Err(error) => StepOutcome::MemoryFault(error),
+        }
     }
 
     /// NEON copy group (bits 23..21 = 000): DUP/INS/UMOV/SMOV, plus EXT
@@ -2527,6 +3222,115 @@ fn fp_to_int_bits(value: f64, is_64: bool, signed: bool) -> u64 {
     }
 }
 
+/// Sign-extend a NEON lane of `lane_bits` to `i128`.
+fn sign_extend_lane(value: u128, lane_bits: u32) -> i128 {
+    let shift = 128 - lane_bits;
+    (((value & lane_mask(lane_bits)) << shift) as i128) >> shift
+}
+
+/// All-ones lane when `holds`, else zero (NEON compare result).
+fn lane_bool(holds: bool, lane_bits: u32) -> u128 {
+    if holds {
+        lane_mask(lane_bits)
+    } else {
+        0
+    }
+}
+
+/// FRINT rounding modes by one-source opcode: 8 N (nearest even),
+/// 9 P (+inf), 10 M (-inf), 11 Z (truncate), 12 A (nearest, ties
+/// away), 14 X and 15 I (modelled default: nearest even).
+fn frint(value: f64, opcode: u32) -> f64 {
+    match opcode {
+        0b1001 => value.ceil(),
+        0b1010 => value.floor(),
+        0b1011 => value.trunc(),
+        0b1100 => {
+            // Round to nearest, ties away from zero, keeping -0.
+            let rounded = (value.abs() + 0.5).floor();
+            if value.is_sign_negative() {
+                -rounded
+            } else {
+                rounded
+            }
+        }
+        _ => round_fp(value, 0b00),
+    }
+}
+
+/// Convert IEEE half-precision bits to `f64` (exact).
+fn f16_to_f64(bits: u16) -> f64 {
+    let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 };
+    let exp = (bits >> 10) & 0x1f;
+    let frac = f64::from(bits & 0x3ff);
+    match exp {
+        0 => sign * (frac / 1024.0) * 2f64.powi(-14),
+        0x1f => {
+            if frac == 0.0 {
+                sign * f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f64.powi(i32::from(exp) - 15),
+    }
+}
+
+/// Convert `f64` to IEEE half-precision bits, round-to-nearest-even,
+/// with subnormals and overflow to infinity (ARM FCVT to half).
+fn f64_to_f16(value: f64) -> u16 {
+    if value.is_nan() {
+        return 0x7e00; // Quiet NaN.
+    }
+    let sign: u16 = if value.is_sign_negative() { 0x8000 } else { 0 };
+    let magnitude = value.abs();
+    if magnitude.is_infinite() || magnitude >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if magnitude == 0.0 {
+        return sign;
+    }
+    // Decompose into exponent and 53-bit mantissa via bit pattern.
+    let bits = magnitude.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    // Round a 53-bit mantissa to `keep` bits, ties to even.
+    let round = |mantissa: u64, drop: u32| -> u64 {
+        if drop == 0 {
+            return mantissa;
+        }
+        let kept = mantissa >> drop;
+        let remainder = mantissa & ((1u64 << drop) - 1);
+        let halfway = 1u64 << (drop - 1);
+        if remainder > halfway || (remainder == halfway && kept & 1 == 1) {
+            kept + 1
+        } else {
+            kept
+        }
+    };
+    if exp < -14 {
+        // Subnormal half (or zero): value = mantissa * 2^(exp-52),
+        // half subnormal unit is 2^-24.
+        let shift = (-14 - exp) as u32 + 42;
+        if shift > 53 {
+            return sign;
+        }
+        let frac = round(mantissa, shift);
+        return sign | (frac as u16);
+    }
+    let mut half_exp = exp + 15;
+    let mut frac = round(mantissa, 42) & 0x3ff;
+    if round(mantissa, 42) >> 10 == 2 {
+        // Mantissa rounded up to 2.0: bump exponent.
+        half_exp += 1;
+        frac = 0;
+        if half_exp >= 0x1f {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((half_exp as u16) << 10) | (frac as u16)
+}
+
 fn lane_mask(lane_bits: u32) -> u128 {
     if lane_bits >= 128 {
         u128::MAX
@@ -2604,26 +3408,61 @@ fn movi_pattern(cmode: u32, expand_64: bool, imm8: u64) -> Option<u128> {
     }
 }
 
-/// NEON FP three-same arithmetic (FADD/FSUB/FMUL/FDIV, .4S/.2S/.2D).
-fn neon_fp_op(
+/// NEON FP three-same: arithmetic, FMLA/FMLS, FMULX, FMAXNM/FMINNM,
+/// FMAX/FMIN and compares (FCMEQ/FCMGE/FCMGT). `opcode` is bits
+/// 15..11; `a_bit` is bit 23, `sz` bit 22 (0 = S lanes, 1 = D lanes).
+/// Returns `None` for encodings outside the subset (e.g. FRECPS).
+#[allow(clippy::too_many_arguments, clippy::float_cmp)]
+fn neon_fp_three_same(
     lhs: u128,
     rhs: u128,
+    acc: u128,
     width: u32,
     is_double: bool,
     u_bit: bool,
     a_bit: bool,
     opcode: u32,
-) -> u128 {
+) -> Option<u128> {
+    // Validate the (opcode, U, a) combination once.
+    let valid = match opcode {
+        // FADD/FSUB, FMLA/FMLS, FMAXNM/FMINNM, FMAX/FMIN (a selects).
+        0b1_1010 | 0b1_1001 | 0b1_1000 | 0b1_1110 => !u_bit,
+        0b1_1011 => !a_bit,          // FMUL (U=1) / FMULX (U=0)
+        0b1_1111 => u_bit && !a_bit, // FDIV
+        0b1_1100 => true,            // FCMEQ / FCMGE / FCMGT
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
     let mut out = 0u128;
     if is_double {
         for i in 0..(width / 64) {
             let x = f64::from_bits(get_lane(lhs, 64, i) as u64);
             let y = f64::from_bits(get_lane(rhs, 64, i) as u64);
-            let result = match (opcode, u_bit, a_bit) {
-                (0b1_1010, false, false) => x + y,
-                (0b1_1010, false, true) => x - y,
-                (0b1_1011, true, false) => x * y,
-                _ => x / y,
+            let a = f64::from_bits(get_lane(acc, 64, i) as u64);
+            let result = match opcode {
+                0b1_1010 if !a_bit => x + y,
+                0b1_1010 => x - y,
+                0b1_1011 if u_bit => x * y,
+                0b1_1011 => fmulx(x, y),
+                0b1_1111 => x / y,
+                0b1_1001 if !a_bit => x.mul_add(y, a),
+                0b1_1001 => (-x).mul_add(y, a),
+                0b1_1000 if !a_bit => fp_maxnm(x, y),
+                0b1_1000 => fp_minnm(x, y),
+                0b1_1110 if !a_bit => fp_max(x, y),
+                0b1_1110 => fp_min(x, y),
+                _ => {
+                    // FCMEQ (U=0), FCMGE (U=1,a=0), FCMGT (U=1,a=1).
+                    let holds = match (u_bit, a_bit) {
+                        (false, _) => x == y,
+                        (true, false) => x >= y,
+                        _ => x > y,
+                    };
+                    out = set_lane(out, 64, i, lane_bool(holds, 64));
+                    continue;
+                }
             };
             out = set_lane(out, 64, i, u128::from(result.to_bits()));
         }
@@ -2631,17 +3470,65 @@ fn neon_fp_op(
         for i in 0..(width / 32) {
             let x = f32::from_bits(get_lane(lhs, 32, i) as u32);
             let y = f32::from_bits(get_lane(rhs, 32, i) as u32);
-            let result = match (opcode, u_bit, a_bit) {
-                (0b1_1010, false, false) => x + y,
-                (0b1_1010, false, true) => x - y,
-                (0b1_1011, true, false) => x * y,
-                _ => x / y,
+            let a = f32::from_bits(get_lane(acc, 32, i) as u32);
+            let result = match opcode {
+                0b1_1010 if !a_bit => x + y,
+                0b1_1010 => x - y,
+                0b1_1011 if u_bit => x * y,
+                0b1_1011 => fmulx(x, y),
+                0b1_1111 => x / y,
+                0b1_1001 if !a_bit => x.mul_add(y, a),
+                0b1_1001 => (-x).mul_add(y, a),
+                0b1_1000 if !a_bit => fp_maxnm(x, y),
+                0b1_1000 => fp_minnm(x, y),
+                0b1_1110 if !a_bit => fp_max(x, y),
+                0b1_1110 => fp_min(x, y),
+                _ => {
+                    let holds = match (u_bit, a_bit) {
+                        (false, _) => x == y,
+                        (true, false) => x >= y,
+                        _ => x > y,
+                    };
+                    out = set_lane(out, 32, i, lane_bool(holds, 32));
+                    continue;
+                }
             };
             out = set_lane(out, 32, i, u128::from(result.to_bits()));
         }
     }
-    out
+    Some(out)
 }
+
+/// FMULX: like FMUL, but 0 * infinity yields +/-2 instead of NaN.
+fn fmulx<T: FpMulx>(x: T, y: T) -> T {
+    x.fmulx(y)
+}
+
+trait FpMulx: Copy {
+    fn fmulx(self, other: Self) -> Self;
+}
+
+#[allow(clippy::float_cmp)]
+macro_rules! impl_fmulx {
+    ($t:ty) => {
+        impl FpMulx for $t {
+            fn fmulx(self, other: Self) -> Self {
+                if (self == 0.0 && other.is_infinite()) || (other == 0.0 && self.is_infinite()) {
+                    let sign = if self.is_sign_negative() ^ other.is_sign_negative() {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    sign * 2.0
+                } else {
+                    self * other
+                }
+            }
+        }
+    };
+}
+impl_fmulx!(f32);
+impl_fmulx!(f64);
 
 #[cfg(test)]
 mod tests {
@@ -3492,5 +4379,437 @@ mod tests {
         assert_eq!(vm.cpu.x[3], 0x651f_2550);
         assert_eq!(vm.cpu.x[6], 0xf26b_8303);
         assert_eq!(vm.cpu.x[9], 0x09c5_0b11);
+    }
+
+    // Encodings below were assembled with
+    // `clang --target=aarch64-linux-gnu` and copied from its output.
+
+    #[test]
+    fn neon_shift_by_immediate() {
+        let program = [
+            0x4f27_5420, // shl v0.4s, v1.4s, #7
+            0x4f0d_0420, // sshr v0.16b, v1.16b, #3
+            0x6f1b_0420, // ushr v0.8h, v1.8h, #5
+            0x4f39_2420, // srshr v0.4s, v1.4s, #7
+            0x4f0d_1420, // ssra v0.16b, v1.16b, #3 (accumulates into v0)
+            0x6f39_4420, // sri v0.4s, v1.4s, #7
+            0x6f49_5420, // sli v0.2d, v1.2d, #9
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        // v1 lanes: S = [1, 0x8000_0000, ..], B = 0xf0.., H = 0x8000..
+        vm.cpu.v[1] = 0x0000_0001_8000_0000_0000_0000_0000_0001;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 0x80);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 3), 0x80);
+        vm.cpu.v[1] = u128::from_le_bytes([0xf0; 16]);
+        vm.step(); // sshr byte 0xf0 >> 3 arithmetic = 0xfe
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 0xfe);
+        vm.cpu.v[1] = 0x8000_8000_8000_8000_8000_8000_8000_8000;
+        vm.step(); // ushr half 0x8000 >> 5 = 0x0400
+        assert_eq!(get_lane(vm.cpu.v[0], 16, 0), 0x0400);
+        vm.cpu.v[1] = u128::from(0x7fff_ffffu32);
+        vm.step(); // srshr rounding: (0x7fffffff + 64) >> 7 = 0x0100_0000
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 0x0100_0000);
+        vm.cpu.v[0] = u128::from_le_bytes([10; 16]);
+        vm.cpu.v[1] = u128::from_le_bytes([0xf0; 16]);
+        vm.step(); // ssra: 10 + (0xf0 as i8 >> 3) = 10 - 2 = 8
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 8);
+        vm.cpu.v[0] = u128::from(0x8000_0000u32);
+        vm.cpu.v[1] = u128::from(0x7fff_ffffu32);
+        vm.step(); // sri #7: top 7 bits kept, rest = 0x7fffffff >> 7
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 0x80ff_ffff);
+        vm.cpu.v[0] = 0x1ff;
+        vm.cpu.v[1] = 1;
+        vm.step(); // sli #9: low 9 bits kept, 1 << 9 inserted above
+        assert_eq!(get_lane(vm.cpu.v[0], 64, 0), 0x200 | 0x1ff);
+    }
+
+    #[test]
+    fn neon_saturating_shift_and_fixed_point() {
+        let program = [
+            0x4f0b_7420, // sqshl v0.16b, v1.16b, #3
+            0x6f15_7420, // uqshl v0.8h, v1.8h, #5
+            0x6f27_6420, // sqshlu v0.4s, v1.4s, #7
+            0x4f38_e420, // scvtf v0.4s, v1.4s, #8
+            0x4f38_fc20, // fcvtzs v0.4s, v1.4s, #8
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from_le_bytes([0x40; 16]); // 64 << 3 saturates to 127
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 127);
+        vm.cpu.v[1] = 0x0800; // 0x800 << 5 = 0x10000 saturates to 0xffff
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 16, 0), 0xffff);
+        vm.cpu.v[1] = u128::from(0xffff_ffffu32); // -1 -> saturates to 0
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 0);
+        vm.cpu.v[1] = u128::from(256u32); // 256 / 2^8 = 1.0
+        vm.step();
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 0) as u32), 1.0);
+        vm.cpu.v[1] = u128::from(1.5f32.to_bits());
+        vm.step(); // 1.5 * 2^8 = 384
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 384);
+    }
+
+    #[test]
+    fn neon_ldst_structure_multi() {
+        let program = [
+            0x4c40_7000, // ld1 {v0.16b}, [x0]
+            0x4c40_a000, // ld1 {v0.16b, v1.16b}, [x0]
+            0x4c40_8000, // ld2 {v0.16b, v1.16b}, [x0]
+            0x4c40_4000, // ld3 {v0.16b, v1.16b, v2.16b}, [x0]
+            0x4c9f_ac00, // st1 {v0.2d, v1.2d}, [x0], #32
+            0x0cdf_7000, // ld1 {v0.8b}, [x0], #8
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = DATA;
+        let data: Vec<u8> = (0..64u8).collect();
+        vm.memory.write_bytes(DATA, &data).expect("seed");
+        vm.step();
+        assert_eq!(
+            vm.cpu.v[0],
+            u128::from_le_bytes(data[0..16].try_into().unwrap())
+        );
+        vm.step();
+        assert_eq!(
+            vm.cpu.v[1],
+            u128::from_le_bytes(data[16..32].try_into().unwrap())
+        );
+        vm.step(); // ld2 deinterleaves even/odd bytes
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 0);
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 1), 2);
+        assert_eq!(get_lane(vm.cpu.v[1], 8, 0), 1);
+        assert_eq!(get_lane(vm.cpu.v[1], 8, 15), 31);
+        vm.step(); // ld3: v2 gets bytes 2, 5, 8, ...
+        assert_eq!(get_lane(vm.cpu.v[2], 8, 0), 2);
+        assert_eq!(get_lane(vm.cpu.v[2], 8, 1), 5);
+        vm.cpu.v[0] = 0xaaaa;
+        vm.cpu.v[1] = 0xbbbb;
+        vm.step(); // st1 pair post-index
+        assert_eq!(vm.memory.read_int(DATA, 8).expect("read"), 0xaaaa);
+        assert_eq!(vm.memory.read_int(DATA + 16, 8).expect("read"), 0xbbbb);
+        assert_eq!(vm.cpu.x[0], DATA + 32);
+        vm.step(); // ld1 8b post #8 from DATA+32
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 32);
+        assert_eq!(vm.cpu.v[0] >> 64, 0);
+        assert_eq!(vm.cpu.x[0], DATA + 40);
+    }
+
+    #[test]
+    fn neon_ldst_structure_single_and_replicate() {
+        let program = [
+            0x4d40_c000, // ld1r {v0.16b}, [x0]
+            0x4d40_c800, // ld1r {v0.4s}, [x0]
+            0x0d40_0c00, // ld1 {v0.b}[3], [x0]
+            0x0d00_5000, // st1 {v0.h}[2], [x0]
+            0x4d40_9000, // ld1 {v0.s}[3], [x0]
+            0x4d60_c000, // ld2r {v0.16b, v1.16b}, [x0]
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = DATA;
+        vm.memory
+            .write_bytes(DATA, &[0x5a, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+            .expect("seed");
+        vm.step();
+        assert_eq!(vm.cpu.v[0], u128::from_le_bytes([0x5a; 16]));
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 2), 0x3322_115a);
+        vm.cpu.v[0] = 0;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 3), 0x5a);
+        vm.cpu.v[0] = 0x1234 << 32;
+        vm.step(); // st1 h[2] stores 0x1234 at DATA
+        assert_eq!(vm.memory.read_int(DATA, 2).expect("read"), 0x1234);
+        vm.cpu.v[0] = 0;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 3), 0x3322_1234);
+        vm.step();
+        assert_eq!(vm.cpu.v[0], vm.cpu.v[1]);
+        assert_eq!(get_lane(vm.cpu.v[1], 8, 0), 0x34);
+    }
+
+    #[test]
+    fn neon_compare_max_min_three_same() {
+        let program = [
+            0x6e22_8c20, // cmeq v0.16b, v1.16b, v2.16b
+            0x4e62_3420, // cmgt v0.8h, v1.8h, v2.8h
+            0x6e22_3420, // cmhi v0.16b, v1.16b, v2.16b
+            0x6ee2_3c20, // cmhs v0.2d, v1.2d, v2.2d
+            0x6e22_6420, // umax v0.16b, v1.16b, v2.16b
+            0x4ea2_6420, // smax v0.4s, v1.4s, v2.4s
+            0x4e22_6c20, // smin v0.16b, v1.16b, v2.16b
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from_le_bytes([5; 16]);
+        vm.cpu.v[2] = u128::from_le_bytes([5; 16]);
+        vm.step();
+        assert_eq!(vm.cpu.v[0], u128::MAX);
+        vm.cpu.v[1] = 0xffff; // -1 as i16
+        vm.cpu.v[2] = 1;
+        vm.step(); // -1 > 1 signed is false
+        assert_eq!(get_lane(vm.cpu.v[0], 16, 0), 0);
+        vm.cpu.v[1] = 0xff;
+        vm.cpu.v[2] = 1;
+        vm.step(); // 255 > 1 unsigned true
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 0xff);
+        vm.cpu.v[1] = 7;
+        vm.cpu.v[2] = 7;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 64, 0), u128::from(u64::MAX));
+        vm.cpu.v[1] = 200;
+        vm.cpu.v[2] = 100;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 200);
+        vm.cpu.v[1] = u128::from(0xffff_ffffu32); // -1
+        vm.cpu.v[2] = 3;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 3);
+        vm.cpu.v[1] = 0x80; // -128
+        vm.cpu.v[2] = 0x7f;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 0x80);
+    }
+
+    #[test]
+    fn neon_two_reg_misc_and_across_lanes() {
+        let program = [
+            0x4ea0_b820, // abs v0.4s, v1.4s
+            0x6e60_b820, // neg v0.8h, v1.8h
+            0x4e20_5820, // cnt v0.16b, v1.16b
+            0x6ea0_4820, // clz v0.4s, v1.4s
+            0x4e60_4820, // cls v0.8h, v1.8h
+            0x4e31_b820, // addv b0, v1.16b
+            0x6e30_3820, // uaddlv h0, v1.16b
+            0x4eb0_3820, // saddlv d0, v1.4s
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(0xffff_fff6u32); // -10
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 10);
+        vm.cpu.v[1] = 5;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 16, 0), 0xfffb);
+        vm.cpu.v[1] = u128::from_le_bytes([0xf0; 16]);
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 8, 0), 4);
+        vm.cpu.v[1] = 1;
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 31);
+        vm.cpu.v[1] = 0xff00; // sign bit set, next 7 bits set
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 16, 0), 7);
+        vm.cpu.v[1] = u128::from_le_bytes([1; 16]);
+        vm.step();
+        assert_eq!(vm.cpu.v[0], 16);
+        vm.cpu.v[1] = u128::from_le_bytes([0xff; 16]);
+        vm.step(); // 16 * 255 = 4080
+        assert_eq!(vm.cpu.v[0], 4080);
+        vm.cpu.v[1] = u128::from_le_bytes([0xff; 16]); // four -1 S lanes
+        vm.step(); // saddlv d0 = -4
+        assert_eq!(vm.cpu.v[0], u128::from((-4i64) as u64));
+    }
+
+    #[test]
+    fn neon_fp_three_same_extended() {
+        let program = [
+            0x4e22_e420, // fcmeq v0.4s, v1.4s, v2.4s
+            0x6ea2_e420, // fcmgt v0.4s, v1.4s, v2.4s
+            0x6e62_e420, // fcmge v0.2d, v1.2d, v2.2d
+            0x4e22_dc20, // fmulx v0.4s, v1.4s, v2.4s
+            0x4e22_cc20, // fmla v0.4s, v1.4s, v2.4s
+            0x4ee2_cc20, // fmls v0.2d, v1.2d, v2.2d
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        let set_s = |vm: &mut Interpreter, reg: usize, values: [f32; 4]| {
+            let mut v = 0u128;
+            for (i, x) in values.iter().enumerate() {
+                v = set_lane(v, 32, i as u32, u128::from(x.to_bits()));
+            }
+            vm.cpu.v[reg] = v;
+        };
+        set_s(&mut vm, 1, [1.0, 2.0, f32::NAN, -0.0]);
+        set_s(&mut vm, 2, [1.0, 3.0, 1.0, 0.0]);
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 0xffff_ffff);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 1), 0);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 2), 0);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 3), 0xffff_ffff);
+        vm.step(); // fcmgt: only lane 3? -0 > 0 false; all false here
+        assert_eq!(vm.cpu.v[0], 0);
+        vm.cpu.v[1] = u128::from(2.0f64.to_bits());
+        vm.cpu.v[2] = u128::from(2.0f64.to_bits());
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 64, 0), u128::from(u64::MAX));
+        set_s(&mut vm, 1, [0.0, 3.0, 1.0, 1.0]);
+        set_s(&mut vm, 2, [f32::INFINITY, 4.0, 1.0, 1.0]);
+        vm.step(); // fmulx 0*inf = 2, 3*4 = 12
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 0) as u32), 2.0);
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 1) as u32), 12.0);
+        set_s(&mut vm, 0, [10.0, 0.0, 0.0, 0.0]);
+        set_s(&mut vm, 1, [2.0, 0.0, 0.0, 0.0]);
+        set_s(&mut vm, 2, [3.0, 0.0, 0.0, 0.0]);
+        vm.step(); // fmla: 10 + 2*3 = 16
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 0) as u32), 16.0);
+        vm.cpu.v[0] = u128::from(10.0f64.to_bits());
+        vm.cpu.v[1] = u128::from(2.0f64.to_bits());
+        vm.cpu.v[2] = u128::from(3.0f64.to_bits());
+        vm.step(); // fmls: 10 - 2*3 = 4
+        assert_eq!(f64::from_bits(get_lane(vm.cpu.v[0], 64, 0) as u64), 4.0);
+    }
+
+    #[test]
+    fn neon_fp_convert_vector() {
+        let program = [
+            0x0e61_7820, // fcvtl v0.2d, v1.2s
+            0x0e61_6820, // fcvtn v0.2s, v1.2d
+            0x4ea1_b820, // fcvtzs v0.4s, v1.4s
+            0x4e21_d820, // scvtf v0.4s, v1.4s
+            0x6ee1_b820, // fcvtzu v0.2d, v1.2d
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(1.5f32.to_bits()) | (u128::from((-2.5f32).to_bits()) << 32);
+        vm.step();
+        assert_eq!(f64::from_bits(get_lane(vm.cpu.v[0], 64, 0) as u64), 1.5);
+        assert_eq!(f64::from_bits(get_lane(vm.cpu.v[0], 64, 1) as u64), -2.5);
+        vm.cpu.v[1] = u128::from(3.25f64.to_bits());
+        vm.step();
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 0) as u32), 3.25);
+        vm.cpu.v[1] = u128::from((-7.9f32).to_bits());
+        vm.step();
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), u128::from((-7i32) as u32));
+        vm.cpu.v[1] = u128::from(42u32);
+        vm.step();
+        assert_eq!(f32::from_bits(get_lane(vm.cpu.v[0], 32, 0) as u32), 42.0);
+        vm.cpu.v[1] = u128::from((-1.0f64).to_bits());
+        vm.step(); // unsigned saturates at 0
+        assert_eq!(get_lane(vm.cpu.v[0], 64, 0), 0);
+    }
+
+    #[test]
+    fn frint_and_half_convert() {
+        let program = [
+            0x1e24_4020, // frintn s0, s1
+            0x1e64_c020, // frintp d0, d1
+            0x1e25_4020, // frintm s0, s1
+            0x1e65_c020, // frintz d0, d1
+            0x1e26_4020, // frinta s0, s1
+            0x1e23_c020, // fcvt h0, s1
+            0x1ee2_4020, // fcvt s0, h1
+            0x1e63_c020, // fcvt h0, d1
+            0x1ee2_c020, // fcvt d0, h1
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(2.5f32.to_bits());
+        vm.step(); // ties to even -> 2
+        assert_eq!(f32_of(&vm, 0), 2.0);
+        vm.cpu.v[1] = u128::from((-2.5f64).to_bits());
+        vm.step(); // ceil -> -2
+        assert_eq!(f64_of(&vm, 0), -2.0);
+        vm.cpu.v[1] = u128::from((-2.5f32).to_bits());
+        vm.step(); // floor -> -3
+        assert_eq!(f32_of(&vm, 0), -3.0);
+        vm.cpu.v[1] = u128::from((-2.9f64).to_bits());
+        vm.step(); // trunc -> -2
+        assert_eq!(f64_of(&vm, 0), -2.0);
+        vm.cpu.v[1] = u128::from(2.5f32.to_bits());
+        vm.step(); // ties away -> 3
+        assert_eq!(f32_of(&vm, 0), 3.0);
+        vm.cpu.v[1] = u128::from(1.5f32.to_bits());
+        vm.step(); // half 1.5 = 0x3e00
+        assert_eq!(vm.cpu.v[0] as u16, 0x3e00);
+        vm.cpu.v[1] = 0x3e00;
+        vm.step();
+        assert_eq!(f32_of(&vm, 0), 1.5);
+        vm.cpu.v[1] = u128::from((-0.25f64).to_bits());
+        vm.step(); // half -0.25 = 0xb400
+        assert_eq!(vm.cpu.v[0] as u16, 0xb400);
+        vm.cpu.v[1] = 0x0001; // smallest subnormal half = 2^-24
+        vm.step();
+        assert_eq!(f64_of(&vm, 0), 2f64.powi(-24));
+        // Half conversion helper edge cases.
+        assert_eq!(f64_to_f16(65504.0), 0x7bff);
+        assert_eq!(f64_to_f16(1e9), 0x7c00);
+        assert_eq!(f64_to_f16(2f64.powi(-25)), 0x0000); // ties to even zero
+        assert_eq!(f64_to_f16(3.0 * 2f64.powi(-25)), 0x0002);
+        assert_eq!(f16_to_f64(0x7c00), f64::INFINITY);
+        assert!(f16_to_f64(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn neon_new_encodings_all_execute() {
+        // Every word assembled by clang --target=aarch64-linux-gnu;
+        // none may fall through to Unsupported.
+        let program: &[u32] = &[
+            0x4f0b_5420, // shl v0.16b, v1.16b, #3
+            0x4f49_5420, // shl v0.2d, v1.2d, #9
+            0x6f77_2420, // urshr v0.2d, v1.2d, #9
+            0x6f1b_1420, // usra v0.8h, v1.8h, #5
+            0x4f3d_3420, // srsra v0.4s, v1.4s, #3
+            0x6f49_7420, // uqshl v0.2d, v1.2d, #9
+            0x6f78_e420, // ucvtf v0.2d, v1.2d, #8
+            0x6f78_fc20, // fcvtzu v0.2d, v1.2d, #8
+            0x4c40_6000, // ld1 {v0.16b, v1.16b, v2.16b}, [x0]
+            0x4c40_2000, // ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0]
+            0x4cc1_a800, // ld1 {v0.4s, v1.4s}, [x0], x1
+            0x4c00_7000, // st1 {v0.16b}, [x0]
+            0x4c9f_8400, // st2 {v0.8h, v1.8h}, [x0], #32
+            0x4c40_0000, // ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x0]
+            0x4d40_c400, // ld1r {v0.8h}, [x0]
+            0x4d40_cc00, // ld1r {v0.2d}, [x0]
+            0x4d40_1c00, // ld1 {v0.b}[15], [x0]
+            0x4d40_5800, // ld1 {v0.h}[7], [x0]
+            0x4d40_8400, // ld1 {v0.d}[1], [x0]
+            0x4d00_8400, // st1 {v0.d}[1], [x0]
+            0x4d40_e000, // ld3r {v0.16b, v1.16b, v2.16b}, [x0]
+            0x4ea2_3c20, // cmge v0.4s, v1.4s, v2.4s
+            0x4e22_8c20, // cmtst v0.16b, v1.16b, v2.16b
+            0x6e62_6c20, // umin v0.8h, v1.8h, v2.8h
+            0x4e62_e420, // fcmeq v0.2d, v1.2d, v2.2d
+            0x4e22_f420, // fmax v0.4s, v1.4s, v2.4s
+            0x4ee2_f420, // fmin v0.2d, v1.2d, v2.2d
+            0x4e22_c420, // fmaxnm v0.4s, v1.4s, v2.4s
+            0x6ee0_b820, // neg v0.2d, v1.2d
+            0x6e20_4820, // clz v0.16b, v1.16b
+            0x4e20_9820, // cmeq v0.16b, v1.16b, #0
+            0x4ea0_8820, // cmgt v0.4s, v1.4s, #0
+            0x6e20_8820, // cmge v0.16b, v1.16b, #0
+            0x4ea0_c820, // fcmgt v0.4s, v1.4s, #0.0
+            0x4ee0_d820, // fcmeq v0.2d, v1.2d, #0.0
+            0x4e61_7820, // fcvtl2 v0.2d, v1.4s
+            0x4e61_6820, // fcvtn2 v0.4s, v1.2d
+            0x4ee1_b820, // fcvtzs v0.2d, v1.2d
+            0x4e21_a820, // fcvtns v0.4s, v1.4s
+            0x4ea1_a820, // fcvtps v0.4s, v1.4s
+            0x4e61_d820, // scvtf v0.2d, v1.2d
+            0x4e71_b820, // addv h0, v1.8h
+            0x6eb0_3820, // uaddlv d0, v1.4s
+            0x4e30_a820, // smaxv b0, v1.16b
+            0x6eb1_a820, // uminv s0, v1.4s
+            0x1e67_4020, // frintx d0, d1
+            0x1e27_c020, // frinti s0, s1
+        ];
+        let mut vm = machine(program);
+        vm.cpu.x[0] = DATA;
+        vm.cpu.x[1] = 0;
+        for (i, _) in program.iter().enumerate() {
+            // Structure loads/stores use x0; keep it in the data region.
+            vm.cpu.x[0] = DATA;
+            let outcome = vm.step();
+            assert_eq!(
+                outcome,
+                StepOutcome::Executed,
+                "instruction {i} ({:#010x}) must execute",
+                program[i]
+            );
+        }
     }
 }
