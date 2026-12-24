@@ -25,11 +25,13 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
 - [x] Parser ELF, dependencias, plan de carga y bloqueos. Tests.
 - [x] Símbolos dinámicos y relocalizaciones (análisis): importados,
       exportados, REL/RELA/PLT, nombres `R_AARCH64_*`.
-- [ ] Mapeo real de un ELF de prueba propio same-arch en un proceso hijo.
+- [x] Mapeo guest real de ELFs AArch64 ET_DYN propios en el cargador guest
+      (proceso en memoria del host vía intérprete; no es un proceso hijo
+      same-arch nativo y no debe venderse como tal).
 
 ## Hito 5 — Interfaces de compatibilidad
 - [x] Intérprete AArch64 seguro con tests y encodings verificados contra
-      clang (subconjunto entero; falta FP/SIMD, atómicas y el JIT).
+      clang (subconjunto entero + FP/NEON básico + atómicas; ver ítems abajo).
 - [x] Cargador guest: mapea ELF64 AArch64 ET_DYN, aplica relocalizaciones
       (RELATIVE/GLOB_DAT/JUMP_SLOT/ABS/PREL), pila guest, init_array y
       ejecución con traps SVC. TLS/IRELATIVE aún error explícito.
@@ -39,14 +41,20 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
       errno real.
 - [ ] Carga multi-biblioteca DT_NEEDED + TLS/IRELATIVE.
 - [ ] Resto NEON/FP (LD1/ST1, shifts imm, FRINT, half).
-- [ ] JIT AArch64→x86_64 con caché de bloques (rendimiento).
+- [x] JIT AArch64→x86_64 experimental por bloques, integrado a `run-apk --jit`
+      y `bench-cpu --jit` (con fallback honesto al intérprete).
+- [ ] Endurecer el JIT para el camino de arranque completo (hoy los
+      inicializadores `DT_INIT_ARRAY` corren en el intérprete durante la carga).
 - [x] Registro de superficie Bionic/JNI/syscalls con estados honestos y
       subconjunto puro implementado (log, propiedades, strerror...).
+- [x] Pipeline `run-apk`: splits → cargador guest → puentes Bionic/JNI/
+      gráficos → `JNI_OnLoad`, con reporte honesto (exit 0 ≠ juego corriendo).
 - [ ] Bionic completo según superficie real del APK.
 - [ ] JNI/framework mínimo según arranque real del motor.
 
 ## Hito 6 — Gráficos y audio
 - [ ] Ventana Wayland/X11 + EGL/GLES sobre Mesa con un triángulo propio.
+      (La superficie gráfica actual es grabadora: no hay ventana real.)
 - [ ] Audio PipeWire con tono de prueba propio.
 
 ## Hito 7 — Entrada y controles
