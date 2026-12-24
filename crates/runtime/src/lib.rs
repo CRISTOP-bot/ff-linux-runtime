@@ -438,13 +438,11 @@ mod tests {
                 && !rendered.contains("Bionic compatibility layer is not implemented yet"),
             "assess() still uses stale CPU/Bionic wording:\n{rendered}"
         );
-        // The Java/ART layer really is absent, so that blocker may (and
-        // must) keep saying so; the game must never be reported runnable.
-        assert!(
-            rendered.contains("ART/Java-layer compatibility"),
-            "{rendered}"
-        );
+        // The Java/ART layer really is absent (when DEX entries exist,
+        // that blocker keeps saying so); an empty archive has no DEX, so
+        // only the honest refusal to execute is asserted here.
         assert!(!assess(&apk, "x86_64").can_execute);
+        assert!(rendered.contains("Can execute today: no"), "{rendered}");
     }
 
     #[test]
