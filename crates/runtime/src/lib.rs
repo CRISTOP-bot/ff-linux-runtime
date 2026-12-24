@@ -168,8 +168,21 @@ pub fn assess(apk: &ApkArchive, host_arch: &str) -> CompatibilityAssessment {
                     .join(", ")
             ),
         });
-        blockers
-            .push("instruction translation (ARM -> host) is required and not implemented".into());
+        requirements.push(Requirement {
+            component: "AArch64 translation/execution",
+            status: FeatureStatus::Experimental,
+            detail: "AArch64 interpreter is implemented and the experimental \
+                     AArch64->x86_64 block JIT is integrated (`run-apk --jit`, \
+                     `bench-cpu --jit`); neither is the validated default for \
+                     a full game boot (initializers still run in the interpreter)"
+                .into(),
+        });
+        blockers.push(
+            "full game execution still requires the Bionic/JNI/graphics bridges \
+             below plus real rendering, audio and a Java/Activity layer; \
+             instruction translation exists but is not a finished boot path"
+                .into(),
+        );
     }
 
     // Android system libraries the compatibility layer must provide.
@@ -188,13 +201,20 @@ pub fn assess(apk: &ApkArchive, host_arch: &str) -> CompatibilityAssessment {
     if !system_libs.is_empty() {
         requirements.push(Requirement {
             component: "Bionic / Android system libraries",
-            status: FeatureStatus::Pending,
+            status: FeatureStatus::Partial,
             detail: format!(
-                "must provide: {}",
+                "host bridge implements a subset of these system libraries \
+                 (heap, files with sandbox, log, time, sockets, errno, stdio, \
+                 libm/libz subset, properties); still missing for a full boot: \
+                 must provide: {}",
                 system_libs.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
         });
-        blockers.push("Bionic compatibility layer is not implemented yet".into());
+        blockers.push(
+            "Bionic/Android compatibility is partial: the exact surface the \
+             real APK needs at boot has not been validated end-to-end"
+                .into(),
+        );
     }
     if system_libs.contains("libEGL.so")
         || system_libs.contains("libGLESv2.so")
@@ -203,15 +223,20 @@ pub fn assess(apk: &ApkArchive, host_arch: &str) -> CompatibilityAssessment {
     {
         requirements.push(Requirement {
             component: "Graphics (EGL/GLES/Vulkan -> Mesa)",
-            status: FeatureStatus::Pending,
-            detail: "Android graphics entry points must be bridged to Mesa/Wayland or X11".into(),
+            status: FeatureStatus::Partial,
+            detail: "recording graphics surface records buffers, shaders, \
+                     textures, uniforms and draw calls; no real Wayland/X11 \
+                     window or Mesa rendering exists yet"
+                .into(),
         });
     }
     if system_libs.contains("libOpenSLES.so") || system_libs.contains("libaaudio.so") {
         requirements.push(Requirement {
             component: "Audio (OpenSL ES / AAudio -> PipeWire)",
             status: FeatureStatus::Pending,
-            detail: "Android audio APIs must be bridged to PipeWire/ALSA".into(),
+            detail: "Android audio APIs must be bridged to PipeWire/ALSA; \
+                     no audio output exists yet"
+                .into(),
         });
     }
 
@@ -221,15 +246,16 @@ pub fn assess(apk: &ApkArchive, host_arch: &str) -> CompatibilityAssessment {
             component: "DEX / ART / JNI",
             status: FeatureStatus::Blocked,
             detail: format!(
-                "{} DEX file(s), {classes} class definitions; the Java/Kotlin \
-                 layer (Activity lifecycle, JNI registration, Android framework \
+                "{} DEX file(s), {classes} class definitions; the JNI bridge \
+                 supports JNI_OnLoad/RegisterNatives for native libraries, but \
+                 the Java/Kotlin layer (Activity lifecycle, Android framework \
                  calls) has no implementation yet",
                 report.dex_entries.len()
             ),
         });
         blockers.push(
-            "ART/JNI compatibility (or an equivalent Java-layer implementation) \
-             is required and not implemented"
+            "ART/Java-layer compatibility is required and not implemented \
+             (JNI_OnLoad via the bridge does not replace it)"
                 .into(),
         );
     }
@@ -396,6 +422,27 @@ impl CompatibilityAssessment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assessment_no_longer_claims_translation_unimplemented() {
+        // Regression guard: the interpreter/JIT exist (run-apk/bench-cpu),
+        // so assess() must not report them as "not implemented". It must
+        // still refuse to claim a real game APK can execute today.
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 18]);
+        let apk = ApkArchive::from_bytes(zip).expect("empty zip parses");
+        let rendered = assess(&apk, "x86_64").render();
+        assert!(
+            !rendered.contains("translation (ARM -> host) is required")
+                && !rendered.contains("Bionic compatibility layer is not implemented yet"),
+            "assess() still uses stale CPU/Bionic wording:\n{rendered}"
+        );
+        // The Java/ART layer really is absent, so that blocker may (and
+        // must) keep saying so; the game must never be reported runnable.
+        assert!(rendered.contains("ART/Java-layer compatibility"), "{rendered}");
+        assert!(!assess(&apk, "x86_64").can_execute);
+    }
 
     #[test]
     fn empty_archive_cannot_execute() {
