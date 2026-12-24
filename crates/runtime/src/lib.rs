@@ -8,10 +8,17 @@
 
 use std::collections::BTreeSet;
 
+pub mod graphics;
 pub mod guest;
 pub mod host;
 pub mod jni_bridge;
 
+pub use graphics::{
+    AttribState, BufferInfo, DrawCall, FramebufferInfo, GraphicsBridge, GraphicsError,
+    GraphicsResult, NativeWindow, ProgramInfo, ShaderInfo, TextureInfo, UniformUpload,
+    UniformValue, GRAPHICS_BASE, GRAPHICS_FUNCTIONS, MODEL_MAX_TEXTURE_SIZE,
+    WINDOW_FORMAT_RGBA_8888, WINDOW_FORMAT_RGBX_8888, WINDOW_FORMAT_RGB_565,
+};
 pub use guest::{
     CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, LoadedLibrary, SvcDecision,
     SymbolResolver, DEFAULT_LOAD_BASE, DEFAULT_STACK_SIZE, DEFAULT_STACK_TOP, TLSDESC_BASE,
