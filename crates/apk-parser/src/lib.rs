@@ -411,6 +411,194 @@ impl ApkArchive {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Split APK sets (base + configuration/feature/asset splits)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitInfo {
+    pub index: usize,
+    /// Value of the manifest `split` attribute; `None` for the base APK.
+    pub split_name: Option<String>,
+    pub is_base: bool,
+    pub package: Option<String>,
+    pub version_code: Option<String>,
+    pub version_name: Option<String>,
+    pub entry_count: usize,
+    pub native_libraries: BTreeMap<Abi, Vec<String>>,
+    pub dex_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateNativeLibrary {
+    pub abi: Abi,
+    pub library: String,
+    pub archive_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApkSetReport {
+    pub package: Option<String>,
+    pub version_code: Option<String>,
+    pub version_name: Option<String>,
+    pub base_index: Option<usize>,
+    pub base_manifest: Option<ManifestInfo>,
+    pub splits: Vec<SplitInfo>,
+    /// Union of native libraries across all archives, deduplicated.
+    pub native_libraries: BTreeMap<Abi, Vec<String>>,
+    pub duplicate_native_libraries: Vec<DuplicateNativeLibrary>,
+    pub total_dex_files: usize,
+    pub total_class_defs: u64,
+    pub total_entries: usize,
+    pub warnings: Vec<String>,
+}
+
+impl ApkSetReport {
+    #[must_use]
+    pub fn abis(&self) -> Vec<Abi> {
+        self.native_libraries.keys().copied().collect()
+    }
+}
+
+/// A base APK plus its splits, treated as one logical application.
+#[derive(Debug, Default)]
+pub struct ApkSet {
+    archives: Vec<ApkArchive>,
+}
+
+impl ApkSet {
+    #[must_use]
+    pub fn new(archives: Vec<ApkArchive>) -> Self {
+        Self { archives }
+    }
+
+    pub fn push(&mut self, archive: ApkArchive) {
+        self.archives.push(archive);
+    }
+
+    #[must_use]
+    pub fn archives(&self) -> &[ApkArchive] {
+        &self.archives
+    }
+
+    /// Combined report. Inconsistencies become warnings; nothing is hidden.
+    #[must_use]
+    pub fn report(&self) -> ApkSetReport {
+        let mut report = ApkSetReport::default();
+        if self.archives.is_empty() {
+            report.warnings.push("empty APK set".into());
+            return report;
+        }
+        let reports: Vec<ApkReport> = self.archives.iter().map(ApkArchive::report).collect();
+
+        // Base = archive whose manifest has no `split` attribute.
+        let mut base_candidates: Vec<usize> = Vec::new();
+        for (index, apk_report) in reports.iter().enumerate() {
+            match &apk_report.manifest {
+                Some(manifest) if manifest.split.is_none() => base_candidates.push(index),
+                Some(_) => {}
+                None => report
+                    .warnings
+                    .push(format!("archive {index}: manifest not parsed")),
+            }
+        }
+        match base_candidates.len() {
+            0 => report
+                .warnings
+                .push("no base APK found (every archive declares a split)".into()),
+            1 => report.base_index = Some(base_candidates[0]),
+            n => {
+                report.base_index = Some(base_candidates[0]);
+                report.warnings.push(format!(
+                    "{n} archives look like base APKs; using index {}",
+                    base_candidates[0]
+                ));
+            }
+        }
+        let reference_index = report.base_index.unwrap_or(0);
+        if let Some(manifest) = &reports[reference_index].manifest {
+            report.package = manifest.package.clone();
+            report.version_code = manifest.version_code.clone();
+            report.version_name = manifest.version_name.clone();
+            report.base_manifest = Some(manifest.clone());
+        }
+
+        // Library -> archives providing it, for duplicate detection.
+        let mut providers: BTreeMap<(Abi, String), Vec<usize>> = BTreeMap::new();
+        for (index, apk_report) in reports.iter().enumerate() {
+            report.total_entries += apk_report.entry_count;
+            report.total_dex_files += apk_report.dex_entries.len();
+            report.total_class_defs += apk_report
+                .dex
+                .iter()
+                .map(|d| u64::from(d.class_defs))
+                .sum::<u64>();
+            for warning in &apk_report.warnings {
+                report.warnings.push(format!("archive {index}: {warning}"));
+            }
+            let manifest = apk_report.manifest.as_ref();
+            if let Some(manifest) = manifest {
+                if manifest.package != report.package {
+                    report.warnings.push(format!(
+                        "archive {index}: package {:?} differs from base {:?}",
+                        manifest.package, report.package
+                    ));
+                }
+                if manifest.version_code != report.version_code {
+                    report.warnings.push(format!(
+                        "archive {index}: versionCode {:?} differs from base {:?}",
+                        manifest.version_code, report.version_code
+                    ));
+                }
+                if manifest.version_name != report.version_name {
+                    report.warnings.push(format!(
+                        "archive {index}: versionName {:?} differs from base {:?}",
+                        manifest.version_name, report.version_name
+                    ));
+                }
+            }
+            for (abi, libraries) in &apk_report.native_libraries {
+                for library in libraries {
+                    providers
+                        .entry((*abi, library.clone()))
+                        .or_default()
+                        .push(index);
+                    let union = report.native_libraries.entry(*abi).or_default();
+                    if !union.contains(library) {
+                        union.push(library.clone());
+                    }
+                }
+            }
+            report.splits.push(SplitInfo {
+                index,
+                split_name: manifest.and_then(|m| m.split.clone()),
+                is_base: report.base_index == Some(index),
+                package: manifest.and_then(|m| m.package.clone()),
+                version_code: manifest.and_then(|m| m.version_code.clone()),
+                version_name: manifest.and_then(|m| m.version_name.clone()),
+                entry_count: apk_report.entry_count,
+                native_libraries: apk_report.native_libraries.clone(),
+                dex_files: apk_report.dex_entries.len(),
+            });
+        }
+        for libraries in report.native_libraries.values_mut() {
+            libraries.sort();
+        }
+        for ((abi, library), indices) in providers {
+            if indices.len() > 1 {
+                report
+                    .duplicate_native_libraries
+                    .push(DuplicateNativeLibrary {
+                        abi,
+                        library,
+                        archive_indices: indices,
+                    });
+            }
+        }
+        report
+    }
+}
+
 fn is_dex_entry(name: &str) -> bool {
     // classes.dex, classes2.dex, ... at archive root.
     let Some(stem) = name.strip_suffix(".dex") else {
@@ -889,6 +1077,100 @@ mod tests {
         out
     }
 
+    /// Minimal binary AndroidManifest.xml with a UTF-8 string pool and one
+    /// `<manifest>` element carrying the given string attributes.
+    fn binary_manifest(attrs: &[(&str, &str)]) -> Vec<u8> {
+        let mut strings: Vec<String> = vec!["manifest".to_owned()];
+        let mut index_of = |value: &str, strings: &mut Vec<String>| -> u32 {
+            if let Some(pos) = strings.iter().position(|s| s == value) {
+                pos as u32
+            } else {
+                strings.push(value.to_owned());
+                (strings.len() - 1) as u32
+            }
+        };
+        let mut attr_indices = Vec::new();
+        for (name, value) in attrs {
+            let name_idx = index_of(name, &mut strings);
+            let value_idx = index_of(value, &mut strings);
+            attr_indices.push((name_idx, value_idx));
+        }
+
+        // String pool chunk.
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::new();
+        for string in &strings {
+            offsets.push(pool_data.len() as u32);
+            pool_data.push(string.len() as u8); // UTF-16 length
+            pool_data.push(string.len() as u8); // UTF-8 length
+            pool_data.extend_from_slice(string.as_bytes());
+            pool_data.push(0);
+        }
+        while pool_data.len() % 4 != 0 {
+            pool_data.push(0);
+        }
+        let pool_header = 28usize;
+        let pool_size = pool_header + offsets.len() * 4 + pool_data.len();
+        let mut pool = Vec::new();
+        pool.extend_from_slice(&0x0001u16.to_le_bytes());
+        pool.extend_from_slice(&(pool_header as u16).to_le_bytes());
+        pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+        pool.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes()); // style count
+        pool.extend_from_slice(&0x100u32.to_le_bytes()); // UTF-8 flag
+        pool.extend_from_slice(&((pool_header + offsets.len() * 4) as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes()); // styles start
+        for offset in &offsets {
+            pool.extend_from_slice(&offset.to_le_bytes());
+        }
+        pool.extend_from_slice(&pool_data);
+
+        // Start element chunk.
+        let element_size = 36 + attr_indices.len() * 20;
+        let mut element = Vec::new();
+        element.extend_from_slice(&0x0102u16.to_le_bytes());
+        element.extend_from_slice(&16u16.to_le_bytes());
+        element.extend_from_slice(&(element_size as u32).to_le_bytes());
+        element.extend_from_slice(&1u32.to_le_bytes()); // line
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // comment
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // ns
+        element.extend_from_slice(&0u32.to_le_bytes()); // name = "manifest"
+        element.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+        element.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+        element.extend_from_slice(&(attr_indices.len() as u16).to_le_bytes());
+        element.extend_from_slice(&0u16.to_le_bytes()); // id index
+        element.extend_from_slice(&0u16.to_le_bytes()); // class index
+        element.extend_from_slice(&0u16.to_le_bytes()); // style index
+        for (name_idx, value_idx) in attr_indices {
+            element.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // ns
+            element.extend_from_slice(&name_idx.to_le_bytes());
+            element.extend_from_slice(&value_idx.to_le_bytes()); // raw value
+            element.extend_from_slice(&8u16.to_le_bytes()); // typed size
+            element.push(0); // res0
+            element.push(0x03); // TYPE_STRING
+            element.extend_from_slice(&value_idx.to_le_bytes());
+        }
+
+        let total = 8 + pool.len() + element.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0003u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&pool);
+        out.extend_from_slice(&element);
+        out
+    }
+
+    fn dex_bytes(class_defs: u32) -> Vec<u8> {
+        let mut d = vec![0u8; 112];
+        d[0..4].copy_from_slice(b"dex\n");
+        d[4..7].copy_from_slice(b"039");
+        d[32..36].copy_from_slice(&112u32.to_le_bytes());
+        d[36..40].copy_from_slice(&112u32.to_le_bytes());
+        d[96..100].copy_from_slice(&class_defs.to_le_bytes());
+        d
+    }
+
     #[test]
     fn parses_and_classifies_apk() {
         let dex = {
@@ -931,5 +1213,74 @@ mod tests {
         assert!(Abi::X86_64.runs_natively_on("x86_64"));
         assert!(!Abi::Arm64V8a.runs_natively_on("x86_64"));
         assert!(Abi::Arm64V8a.runs_natively_on("aarch64"));
+    }
+    #[test]
+    fn apk_set_combines_base_and_splits() {
+        let base_manifest = binary_manifest(&[
+            ("package", "com.example.game"),
+            ("versionCode", "42"),
+            ("versionName", "1.2.3"),
+        ]);
+        let split_manifest = binary_manifest(&[
+            ("package", "com.example.game"),
+            ("versionCode", "42"),
+            ("versionName", "1.2.3"),
+            ("split", "config.arm64_v8a"),
+        ]);
+        let stale_manifest = binary_manifest(&[
+            ("package", "com.example.game"),
+            ("versionCode", "41"),
+            ("versionName", "1.2.2"),
+            ("split", "config.xxhdpi"),
+        ]);
+        let dex = dex_bytes(10);
+        let base = ApkArchive::from_bytes(stored_zip(&[
+            ("AndroidManifest.xml", &base_manifest),
+            ("classes.dex", &dex),
+            ("lib/arm64-v8a/libunity.so", b"\x7fELF-a"),
+        ]))
+        .expect("base parses");
+        let split = ApkArchive::from_bytes(stored_zip(&[
+            ("AndroidManifest.xml", &split_manifest),
+            ("classes2.dex", &dex),
+            ("lib/arm64-v8a/libunity.so", b"\x7fELF-b"),
+            ("lib/arm64-v8a/libil2cpp.so", b"\x7fELF-c"),
+        ]))
+        .expect("split parses");
+        let stale = ApkArchive::from_bytes(stored_zip(&[
+            ("AndroidManifest.xml", &stale_manifest),
+            ("lib/armeabi-v7a/libunity.so", b"\x7fELF-d"),
+        ]))
+        .expect("stale split parses");
+
+        let report = ApkSet::new(vec![base, split, stale]).report();
+        assert_eq!(report.base_index, Some(0));
+        assert_eq!(report.package.as_deref(), Some("com.example.game"));
+        assert_eq!(report.version_code.as_deref(), Some("42"));
+        assert_eq!(report.splits.len(), 3);
+        assert!(report.splits[0].is_base);
+        assert_eq!(
+            report.splits[1].split_name.as_deref(),
+            Some("config.arm64_v8a")
+        );
+        assert_eq!(report.abis(), vec![Abi::Arm64V8a, Abi::ArmeabiV7a]);
+        assert_eq!(
+            report.native_libraries[&Abi::Arm64V8a],
+            vec!["libil2cpp.so".to_owned(), "libunity.so".to_owned()]
+        );
+        assert_eq!(report.total_dex_files, 2);
+        assert_eq!(report.total_class_defs, 20);
+        // libunity.so for arm64 ships in both base and split.
+        assert_eq!(report.duplicate_native_libraries.len(), 1);
+        assert_eq!(report.duplicate_native_libraries[0].library, "libunity.so");
+        assert_eq!(
+            report.duplicate_native_libraries[0].archive_indices,
+            vec![0, 1]
+        );
+        // The stale split disagrees on version.
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("versionCode") && w.contains("archive 2")));
     }
 }

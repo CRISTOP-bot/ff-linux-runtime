@@ -9,6 +9,7 @@
 //! Android code requires a Bionic-compatible environment. Both are separate,
 //! explicitly tracked milestones — nothing here simulates them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,13 +156,138 @@ pub struct DynamicInfo {
     pub flags_1: u64,
     pub has_text_relocations: bool,
     pub symbol_table_address: Option<u64>,
+    pub symbol_entry_size: Option<u64>,
     pub string_table_address: Option<u64>,
+    pub string_table_size: Option<u64>,
     pub hash_address: Option<u64>,
     pub gnu_hash_address: Option<u64>,
     pub init_array_address: Option<u64>,
     pub init_array_size: u64,
     pub fini_array_address: Option<u64>,
     pub fini_array_size: u64,
+    pub rel_address: Option<u64>,
+    pub rel_size: u64,
+    pub rel_entry_size: Option<u64>,
+    pub rela_address: Option<u64>,
+    pub rela_size: u64,
+    pub rela_entry_size: Option<u64>,
+    pub jmprel_address: Option<u64>,
+    pub jmprel_size: u64,
+    /// `DT_PLTREL`: 7 = RELA, 17 = REL.
+    pub pltrel_type: Option<u64>,
+    pub relacount: Option<u64>,
+    pub relcount: Option<u64>,
+}
+
+/// One entry of the dynamic symbol table (`.dynsym`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicSymbol {
+    pub index: usize,
+    pub name: String,
+    pub info: u8,
+    pub other: u8,
+    pub section_index: u16,
+    pub value: u64,
+    pub size: u64,
+}
+
+impl DynamicSymbol {
+    #[must_use]
+    pub const fn binding(&self) -> u8 {
+        self.info >> 4
+    }
+    #[must_use]
+    pub const fn symbol_type(&self) -> u8 {
+        self.info & 0xf
+    }
+    #[must_use]
+    pub const fn is_undefined(&self) -> bool {
+        self.section_index == 0
+    }
+    /// Defined, named and not local: visible to other objects.
+    #[must_use]
+    pub fn is_exported(&self) -> bool {
+        !self.is_undefined() && !self.name.is_empty() && self.binding() != 0
+    }
+    /// Undefined and named: must be provided by a dependency.
+    #[must_use]
+    pub fn is_imported(&self) -> bool {
+        self.is_undefined() && !self.name.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocationSource {
+    Rel,
+    Rela,
+    Plt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relocation {
+    pub offset: u64,
+    pub symbol_index: usize,
+    pub kind: u32,
+    pub type_name: String,
+    pub symbol_name: Option<String>,
+    /// Present for RELA entries; REL entries store the addend in place.
+    pub addend: Option<i64>,
+    pub source: RelocationSource,
+}
+
+/// Human-readable relocation type name for the machines we care about.
+#[must_use]
+pub fn relocation_type_name(machine: Machine, kind: u32) -> String {
+    let name = match machine {
+        Machine::Aarch64 => match kind {
+            0 => "R_AARCH64_NONE",
+            257 => "R_AARCH64_ABS64",
+            258 => "R_AARCH64_ABS32",
+            259 => "R_AARCH64_ABS16",
+            260 => "R_AARCH64_PREL64",
+            261 => "R_AARCH64_PREL32",
+            1024 => "R_AARCH64_COPY",
+            1025 => "R_AARCH64_GLOB_DAT",
+            1026 => "R_AARCH64_JUMP_SLOT",
+            1027 => "R_AARCH64_RELATIVE",
+            1028 => "R_AARCH64_TLS_DTPMOD64",
+            1029 => "R_AARCH64_TLS_DTPREL64",
+            1030 => "R_AARCH64_TLS_TPREL64",
+            1031 => "R_AARCH64_TLSDESC",
+            1032 => "R_AARCH64_IRELATIVE",
+            _ => return format!("R_AARCH64_{kind}"),
+        },
+        Machine::X86_64 => match kind {
+            0 => "R_X86_64_NONE",
+            1 => "R_X86_64_64",
+            2 => "R_X86_64_PC32",
+            4 => "R_X86_64_GOT32",
+            6 => "R_X86_64_GLOB_DAT",
+            7 => "R_X86_64_JUMP_SLOT",
+            8 => "R_X86_64_RELATIVE",
+            9 => "R_X86_64_GOTPCREL",
+            10 => "R_X86_64_32",
+            11 => "R_X86_64_32S",
+            24 => "R_X86_64_PC64",
+            32 => "R_X86_64_GOT64",
+            37 => "R_X86_64_IRELATIVE",
+            41 => "R_X86_64_GOTPCRELX",
+            42 => "R_X86_64_REX_GOTPCRELX",
+            _ => return format!("R_X86_64_{kind}"),
+        },
+        Machine::Arm => match kind {
+            0 => "R_ARM_NONE",
+            2 => "R_ARM_ABS32",
+            3 => "R_ARM_REL32",
+            21 => "R_ARM_GLOB_DAT",
+            22 => "R_ARM_JUMP_SLOT",
+            23 => "R_ARM_RELATIVE",
+            25 => "R_ARM_BASE_PREL",
+            _ => return format!("R_ARM_{kind}"),
+        },
+        _ => return format!("R_{kind}"),
+    };
+    name.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +302,8 @@ pub struct ElfInfo {
     pub interpreter: Option<String>,
     pub segments: Vec<Segment>,
     pub dynamic: DynamicInfo,
+    pub symbols: Vec<DynamicSymbol>,
+    pub relocations: Vec<Relocation>,
     /// Highest `PT_LOAD` virtual end; a loader must reserve at least this span.
     pub load_span: u64,
     /// Largest `PT_LOAD` alignment (page-size compatibility signal).
@@ -200,6 +328,25 @@ impl ElfInfo {
             .map(String::as_str)
             .filter(|name| is_android_system_library(name))
             .collect()
+    }
+
+    #[must_use]
+    pub fn imported_symbols(&self) -> Vec<&DynamicSymbol> {
+        self.symbols.iter().filter(|s| s.is_imported()).collect()
+    }
+
+    #[must_use]
+    pub fn exported_symbols(&self) -> Vec<&DynamicSymbol> {
+        self.symbols.iter().filter(|s| s.is_exported()).collect()
+    }
+
+    #[must_use]
+    pub fn relocation_counts_by_type(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for relocation in &self.relocations {
+            *counts.entry(relocation.type_name.clone()).or_insert(0) += 1;
+        }
+        counts
     }
 
     #[must_use]
@@ -370,7 +517,7 @@ pub fn parse_elf(bytes: &[u8]) -> Result<ElfInfo> {
             Some(String::from_utf8_lossy(&raw[..end]).into_owned())
         });
 
-    let dynamic = parse_dynamic(bytes, &reader, class, &segments)?;
+    let (dynamic, symbols, relocations) = parse_dynamic(bytes, &reader, class, machine, &segments)?;
     let load_span = segments
         .iter()
         .filter(|s| s.is_load())
@@ -399,6 +546,8 @@ pub fn parse_elf(bytes: &[u8]) -> Result<ElfInfo> {
         interpreter,
         segments,
         dynamic,
+        symbols,
+        relocations,
         load_span,
         max_load_alignment,
         has_tls,
@@ -426,11 +575,12 @@ fn parse_dynamic(
     bytes: &[u8],
     reader: &Reader<'_>,
     class: ElfClass,
+    machine: Machine,
     segments: &[Segment],
-) -> Result<DynamicInfo> {
+) -> Result<(DynamicInfo, Vec<DynamicSymbol>, Vec<Relocation>)> {
     let mut info = DynamicInfo::default();
     let Some(segment) = segments.iter().find(|s| s.kind == Segment::PT_DYNAMIC) else {
-        return Ok(info);
+        return Ok((info, Vec::new(), Vec::new()));
     };
     let entry_size = match class {
         ElfClass::Elf64 => 16,
@@ -481,6 +631,19 @@ fn parse_dynamic(
             0x6fff_fffb => info.flags_1 = value,
             22 => info.has_text_relocations = true,
             6 => info.symbol_table_address = Some(value),
+            11 => info.symbol_entry_size = Some(value),
+            10 => info.string_table_size = Some(value),
+            17 => info.rel_address = Some(value),
+            18 => info.rel_size = value,
+            19 => info.rel_entry_size = Some(value),
+            7 => info.rela_address = Some(value),
+            8 => info.rela_size = value,
+            9 => info.rela_entry_size = Some(value),
+            23 => info.jmprel_address = Some(value),
+            2 => info.jmprel_size = value,
+            20 => info.pltrel_type = Some(value),
+            0x6fff_fff9 => info.relacount = Some(value),
+            0x6fff_ffa => info.relcount = Some(value),
             4 => info.hash_address = Some(value),
             0x6fff_ef65 => info.gnu_hash_address = Some(value),
             25 => info.init_array_address = Some(value),
@@ -490,7 +653,254 @@ fn parse_dynamic(
             _ => {}
         }
     }
-    Ok(info)
+    let symbols = parse_symbols(bytes, reader, class, segments, &info, strtab_offset);
+    let relocations = parse_relocations(bytes, reader, class, machine, segments, &info, &symbols);
+    Ok((info, symbols, relocations))
+}
+
+fn symbol_count(
+    reader: &Reader<'_>,
+    class: ElfClass,
+    segments: &[Segment],
+    info: &DynamicInfo,
+) -> Option<usize> {
+    // DT_HASH: nbucket, nchain (= symbol count).
+    if let Some(hash) = info.hash_address {
+        if let Some(offset) = virtual_to_offset(segments, hash) {
+            if let Ok(nchain) = reader.u32(offset + 4) {
+                return Some(nchain as usize);
+            }
+        }
+    }
+    // DT_GNU_HASH: nbuckets, symoffset, bloom_size, bloom_shift, bloom[],
+    // buckets[], chain[]. The largest bucket + chain walk gives the count.
+    if let Some(gnu_hash) = info.gnu_hash_address {
+        if let Some(offset) = virtual_to_offset(segments, gnu_hash) {
+            let parsed = (|| -> Option<usize> {
+                let nbuckets = reader.u32(offset).ok()? as usize;
+                let symoffset = reader.u32(offset + 4).ok()? as usize;
+                let bloom_size = reader.u32(offset + 8).ok()? as usize;
+                let word = match class {
+                    ElfClass::Elf64 => 8,
+                    ElfClass::Elf32 => 4,
+                };
+                let buckets_at = offset + 16 + bloom_size * word;
+                let mut max_symbol = 0usize;
+                for i in 0..nbuckets {
+                    let bucket = reader.u32(buckets_at + i * 4).ok()? as usize;
+                    max_symbol = max_symbol.max(bucket);
+                }
+                if max_symbol < symoffset {
+                    return Some(symoffset);
+                }
+                let chain_at = buckets_at + nbuckets * 4;
+                let mut index = max_symbol;
+                loop {
+                    let hash = reader.u32(chain_at + (index - symoffset) * 4).ok()?;
+                    index += 1;
+                    if hash & 1 != 0 || index > max_symbol + 2_000_000 {
+                        break;
+                    }
+                }
+                Some(index)
+            })();
+            if parsed.is_some() {
+                return parsed;
+            }
+        }
+    }
+    // Fallback: string table usually follows the symbol table.
+    let symtab = info.symbol_table_address?;
+    let strtab = info.string_table_address?;
+    let entry = info.symbol_entry_size.unwrap_or(match class {
+        ElfClass::Elf64 => 24,
+        ElfClass::Elf32 => 16,
+    });
+    if strtab > symtab && entry > 0 {
+        return Some(((strtab - symtab) / entry) as usize);
+    }
+    None
+}
+
+fn parse_symbols(
+    bytes: &[u8],
+    reader: &Reader<'_>,
+    class: ElfClass,
+    segments: &[Segment],
+    info: &DynamicInfo,
+    strtab_offset: Option<usize>,
+) -> Vec<DynamicSymbol> {
+    let (Some(symtab), Some(count)) = (
+        info.symbol_table_address
+            .and_then(|addr| virtual_to_offset(segments, addr)),
+        symbol_count(reader, class, segments, info),
+    ) else {
+        return Vec::new();
+    };
+    if count > 2_000_000 {
+        return Vec::new();
+    }
+    let entry_size = info.symbol_entry_size.unwrap_or(match class {
+        ElfClass::Elf64 => 24,
+        ElfClass::Elf32 => 16,
+    }) as usize;
+    let mut symbols = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = symtab + index * entry_size;
+        let parsed = (|| -> Option<DynamicSymbol> {
+            let name_index = reader.u32(at).ok()?;
+            let (info_byte, other, section_index, value, size) = match class {
+                ElfClass::Elf64 => (
+                    *bytes.get(at + 4)?,
+                    *bytes.get(at + 5)?,
+                    reader.u16(at + 6).ok()?,
+                    reader.u64(at + 8).ok()?,
+                    reader.u64(at + 16).ok()?,
+                ),
+                ElfClass::Elf32 => (
+                    *bytes.get(at + 12)?,
+                    *bytes.get(at + 13)?,
+                    reader.u16(at + 14).ok()?,
+                    u64::from(reader.u32(at + 4).ok()?),
+                    u64::from(reader.u32(at + 8).ok()?),
+                ),
+            };
+            let name = if name_index == 0 {
+                String::new()
+            } else {
+                strtab_offset
+                    .and_then(|base| read_c_string(bytes, base + name_index as usize))
+                    .unwrap_or_default()
+            };
+            Some(DynamicSymbol {
+                index,
+                name,
+                info: info_byte,
+                other,
+                section_index,
+                value,
+                size,
+            })
+        })();
+        match parsed {
+            Some(symbol) => symbols.push(symbol),
+            None => break,
+        }
+    }
+    symbols
+}
+
+fn parse_relocations(
+    bytes: &[u8],
+    reader: &Reader<'_>,
+    class: ElfClass,
+    machine: Machine,
+    segments: &[Segment],
+    info: &DynamicInfo,
+    symbols: &[DynamicSymbol],
+) -> Vec<Relocation> {
+    let _ = bytes;
+    let mut tables: Vec<(Option<u64>, u64, Option<u64>, RelocationSource, bool)> = vec![
+        (
+            info.rel_address,
+            info.rel_size,
+            info.rel_entry_size,
+            RelocationSource::Rel,
+            false,
+        ),
+        (
+            info.rela_address,
+            info.rela_size,
+            info.rela_entry_size,
+            RelocationSource::Rela,
+            true,
+        ),
+    ];
+    if info.jmprel_address.is_some() && info.jmprel_size > 0 {
+        let has_addend = info.pltrel_type != Some(17);
+        let entry = if has_addend {
+            info.rela_entry_size
+        } else {
+            info.rel_entry_size
+        };
+        tables.push((
+            info.jmprel_address,
+            info.jmprel_size,
+            entry,
+            RelocationSource::Plt,
+            has_addend,
+        ));
+    }
+    let mut relocations = Vec::new();
+    for (address, size, entry_size, source, has_addend) in tables {
+        let Some(offset) = address.and_then(|addr| virtual_to_offset(segments, addr)) else {
+            continue;
+        };
+        let default_entry = match (class, has_addend) {
+            (ElfClass::Elf64, true) => 24,
+            (ElfClass::Elf64, false) => 16,
+            (ElfClass::Elf32, true) => 12,
+            (ElfClass::Elf32, false) => 8,
+        };
+        let entry_size = entry_size.unwrap_or(default_entry) as usize;
+        if entry_size == 0 {
+            continue;
+        }
+        let count = (size as usize) / entry_size;
+        if count > 4_000_000 {
+            continue;
+        }
+        for i in 0..count {
+            let at = offset + i * entry_size;
+            let parsed = (|| -> Option<Relocation> {
+                let (rel_offset, symbol_index, kind, addend) = match class {
+                    ElfClass::Elf64 => {
+                        let info_word = reader.u64(at + 8).ok()?;
+                        (
+                            reader.u64(at).ok()?,
+                            (info_word >> 32) as usize,
+                            (info_word & 0xffff_ffff) as u32,
+                            if has_addend {
+                                Some(reader.u64(at + 16).ok()? as i64)
+                            } else {
+                                None
+                            },
+                        )
+                    }
+                    ElfClass::Elf32 => {
+                        let info_word = reader.u32(at + 4).ok()?;
+                        (
+                            u64::from(reader.u32(at).ok()?),
+                            (info_word >> 8) as usize,
+                            info_word & 0xff,
+                            if has_addend {
+                                Some(i64::from(reader.u32(at + 8).ok()? as i32))
+                            } else {
+                                None
+                            },
+                        )
+                    }
+                };
+                Some(Relocation {
+                    offset: rel_offset,
+                    symbol_index,
+                    kind,
+                    type_name: relocation_type_name(machine, kind),
+                    symbol_name: symbols
+                        .get(symbol_index)
+                        .map(|s| s.name.clone())
+                        .filter(|n| !n.is_empty()),
+                    addend,
+                    source,
+                })
+            })();
+            match parsed {
+                Some(relocation) => relocations.push(relocation),
+                None => break,
+            }
+        }
+    }
+    relocations
 }
 
 /// A validated plan for mapping an ELF object. Producing the plan is real
@@ -502,6 +912,8 @@ pub struct LoadPlan {
     pub load_segments: usize,
     pub writable_executable_segments: usize,
     pub blockers: Vec<String>,
+    /// Work a loader must perform (not blockers): relocations, init arrays.
+    pub loader_work: Vec<String>,
 }
 
 #[must_use]
@@ -539,12 +951,42 @@ pub fn plan_load(info: &ElfInfo, host_arch: &str, host_page_size: u64) -> LoadPl
             "{writable_executable_segments} writable+executable PT_LOAD segment(s)"
         ));
     }
+    let mut loader_work = Vec::new();
+    if !info.relocations.is_empty() {
+        let counts = info.relocation_counts_by_type();
+        let summary = counts
+            .iter()
+            .map(|(name, count)| format!("{name} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        loader_work.push(format!(
+            "apply {} relocation(s): {summary}",
+            info.relocations.len()
+        ));
+    }
+    if info.dynamic.init_array_size > 0 {
+        loader_work.push(format!(
+            "run {} init_array entr(ies)",
+            info.dynamic.init_array_size
+                / match info.class {
+                    ElfClass::Elf64 => 8,
+                    ElfClass::Elf32 => 4,
+                }
+        ));
+    }
+    if !info.imported_symbols().is_empty() {
+        loader_work.push(format!(
+            "resolve {} imported symbol(s) from dependencies",
+            info.imported_symbols().len()
+        ));
+    }
     LoadPlan {
         machine: info.machine,
         reserve_bytes: info.load_span,
         load_segments: info.segments.iter().filter(|s| s.is_load()).count(),
         writable_executable_segments,
         blockers,
+        loader_work,
     }
 }
 
@@ -575,26 +1017,73 @@ mod tests {
         bytes[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes());
         bytes[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
 
+        // String table at 0x400.
+        let strings = b"\0libc.so\0libunity.so\0libtest.so\0imported_fn\0exported_fn\0";
+        bytes[0x400..0x400 + strings.len()].copy_from_slice(strings);
+        let imported_at = 32u64;
+        let exported_at = 44u64;
+
+        // DT_HASH at 0x600: nbucket=1, nchain=3.
+        bytes[0x600..0x604].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x604..0x608].copy_from_slice(&3u32.to_le_bytes());
+
+        // .dynsym at 0x500: null, imported (undef), exported (defined).
+        let sym = |bytes: &mut [u8],
+                   index: usize,
+                   name: u32,
+                   info: u8,
+                   shndx: u16,
+                   value: u64,
+                   size: u64| {
+            let at = 0x500 + index * 24;
+            bytes[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            bytes[at + 4] = info;
+            bytes[at + 6..at + 8].copy_from_slice(&shndx.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            bytes[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+        };
+        sym(&mut bytes, 1, imported_at as u32, 0x12, 0, 0, 0); // GLOBAL FUNC undef
+        sym(&mut bytes, 2, exported_at as u32, 0x12, 1, 0x1234, 16); // GLOBAL FUNC defined
+
+        // .rela.dyn at 0x700: JUMP_SLOT for imported_fn (addend -8),
+        // RELATIVE with addend 0x900.
+        let rela =
+            |bytes: &mut [u8], at: usize, offset: u64, symbol: u64, kind: u64, addend: i64| {
+                bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&((symbol << 32) | kind).to_le_bytes());
+                bytes[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
+            };
+        rela(&mut bytes, 0x700, 0x800, 1, 1026, -8);
+        rela(&mut bytes, 0x718, 0x808, 0, 1027, 0x900);
+        // .rela.plt at 0x780: one more JUMP_SLOT.
+        rela(&mut bytes, 0x780, 0x810, 1, 1026, 0);
+
+        let dynamic: [(i64, u64); 16] = [
+            (5, 0x400),                 // DT_STRTAB
+            (10, strings.len() as u64), // DT_STRSZ
+            (6, 0x500),                 // DT_SYMTAB
+            (11, 24),                   // DT_SYMENT
+            (4, 0x600),                 // DT_HASH
+            (1, 1),                     // DT_NEEDED libc.so
+            (1, 9),                     // DT_NEEDED libunity.so
+            (14, 21),                   // DT_SONAME libtest.so
+            (7, 0x700),                 // DT_RELA
+            (8, 48),                    // DT_RELASZ
+            (9, 24),                    // DT_RELAENT
+            (0x6fff_fff9, 1),           // DT_RELACOUNT
+            (23, 0x780),                // DT_JMPREL
+            (2, 24),                    // DT_PLTRELSZ
+            (20, 7),                    // DT_PLTREL = RELA
+            (0, 0),                     // DT_NULL
+        ];
         // PT_DYNAMIC at file offset 0x200.
         let ph2 = ph + 56;
         bytes[ph2..ph2 + 4].copy_from_slice(&2u32.to_le_bytes());
         bytes[ph2 + 4..ph2 + 8].copy_from_slice(&6u32.to_le_bytes());
         bytes[ph2 + 8..ph2 + 16].copy_from_slice(&0x200u64.to_le_bytes());
         bytes[ph2 + 16..ph2 + 24].copy_from_slice(&0x200u64.to_le_bytes());
-        bytes[ph2 + 32..ph2 + 40].copy_from_slice(&(5 * 16u64).to_le_bytes());
-        bytes[ph2 + 40..ph2 + 48].copy_from_slice(&(5 * 16u64).to_le_bytes());
-
-        // String table at 0x300: "\0libc.so\0libunity.so\0libtest.so\0"
-        let strings = b"\0libc.so\0libunity.so\0libtest.so\0";
-        bytes[0x300..0x300 + strings.len()].copy_from_slice(strings);
-
-        let dynamic: [(i64, u64); 5] = [
-            (5, 0x300), // DT_STRTAB
-            (1, 1),     // DT_NEEDED libc.so
-            (1, 9),     // DT_NEEDED libunity.so
-            (14, 21),   // DT_SONAME libtest.so
-            (0, 0),     // DT_NULL
-        ];
+        bytes[ph2 + 32..ph2 + 40].copy_from_slice(&((dynamic.len() * 16) as u64).to_le_bytes());
+        bytes[ph2 + 40..ph2 + 48].copy_from_slice(&((dynamic.len() * 16) as u64).to_le_bytes());
         for (i, (tag, value)) in dynamic.iter().enumerate() {
             let at = 0x200 + i * 16;
             bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
@@ -621,6 +1110,46 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.contains("instruction translation")));
+    }
+
+    #[test]
+    fn parses_symbols_and_relocations() {
+        let info = parse_elf(&synthetic_elf64(183)).expect("elf parses");
+        assert_eq!(info.symbols.len(), 3);
+        let imported: Vec<&str> = info
+            .imported_symbols()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(imported, vec!["imported_fn"]);
+        let exported: Vec<&str> = info
+            .exported_symbols()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(exported, vec!["exported_fn"]);
+        assert_eq!(info.exported_symbols()[0].value, 0x1234);
+
+        assert_eq!(info.relocations.len(), 3);
+        let jump = &info.relocations[0];
+        assert_eq!(jump.type_name, "R_AARCH64_JUMP_SLOT");
+        assert_eq!(jump.symbol_name.as_deref(), Some("imported_fn"));
+        assert_eq!(jump.addend, Some(-8));
+        assert_eq!(jump.source, RelocationSource::Rela);
+        let relative = &info.relocations[1];
+        assert_eq!(relative.type_name, "R_AARCH64_RELATIVE");
+        assert_eq!(relative.addend, Some(0x900));
+        assert_eq!(info.relocations[2].source, RelocationSource::Plt);
+        assert_eq!(info.dynamic.relacount, Some(1));
+        let counts = info.relocation_counts_by_type();
+        assert_eq!(counts["R_AARCH64_JUMP_SLOT"], 2);
+        assert_eq!(counts["R_AARCH64_RELATIVE"], 1);
+
+        let plan = plan_load(&info, "aarch64", 4096);
+        assert!(plan
+            .loader_work
+            .iter()
+            .any(|w| w.contains("relocation") && w.contains("R_AARCH64_JUMP_SLOT")));
     }
 
     #[test]
