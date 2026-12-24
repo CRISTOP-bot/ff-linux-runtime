@@ -33,8 +33,12 @@ Regla: un hito no se marca terminado sin pruebas que lo demuestren.
 - [x] Cargador guest: mapea ELF64 AArch64 ET_DYN, aplica relocalizaciones
       (RELATIVE/GLOB_DAT/JUMP_SLOT/ABS/PREL), pila guest, init_array y
       ejecución con traps SVC. TLS/IRELATIVE aún error explícito.
-- [ ] FP/SIMD en el intérprete y puente de funciones host/Bionic
-      llamables desde guest (malloc, memcpy, log...).
+- [x] FP escalar + NEON básico y atómicas/exclusivas en el intérprete.
+- [x] Puente host/Bionic llamable desde guest: heap propio, memoria,
+      cadenas, log con printf, reloj, archivos con sandbox de rutas y
+      errno real.
+- [ ] Carga multi-biblioteca DT_NEEDED + TLS/IRELATIVE.
+- [ ] Resto NEON/FP (LD1/ST1, shifts imm, FRINT, half).
 - [ ] JIT AArch64→x86_64 con caché de bloques (rendimiento).
 - [x] Registro de superficie Bionic/JNI/syscalls con estados honestos y
       subconjunto puro implementado (log, propiedades, strerror...).

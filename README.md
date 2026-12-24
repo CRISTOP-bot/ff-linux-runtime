@@ -8,11 +8,11 @@ sin Waydroid y sin máquinas virtuales.
 
 **El juego todavía no se puede ejecutar.** Este repositorio contiene la base
 verificable: parser APK (incluido conjunto de splits), análisis ELF con
-símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro (base
+símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro con FP/NEON y atómicas (base
 semántica del futuro traductor JIT), registro de compatibilidad
 Android/Bionic/JNI/syscalls con un subconjunto puro implementado,
-cargador guest ELF con relocalizaciones y ejecución en el intérprete, diagnóstico del host, telemetría de frames y el núcleo del sistema de
-controles personalizable. 54 tests verdes y clippy limpio. No hay comando
+cargador guest ELF con relocalizaciones y ejecución en el intérprete, puente Bionic llamable desde guest (heap, memoria, log, archivos con sandbox y errno), diagnóstico del host, telemetría de frames y el núcleo del sistema de
+controles personalizable. 86 tests verdes y clippy limpio. No hay comando
 `run` funcional y el CLI lo dice explícitamente en vez de simularlo.
 
 El bloqueo central es físico, no de voluntad: las variantes Android actuales
