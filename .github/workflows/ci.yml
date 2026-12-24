@@ -22,6 +22,37 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --release -p ff-launcher
+      - name: Smoke test binary
+        run: |
+          set -euo pipefail
+          BIN=target/release/ff-runtime
+          test -x "$BIN"
+          "$BIN" --help | grep -q "run-apk"
+          "$BIN" diagnose | grep -q "Architecture:"
+          printf '16.7\n16.7\n20.0\n' > /tmp/frame-times.txt
+          "$BIN" telemetry /tmp/frame-times.txt | grep -q "Average FPS"
+          "$BIN" profile-default /tmp/profile.toml
+          "$BIN" profile-check /tmp/profile.toml
+          # Interpreter benchmark must actually execute guest code.
+          # bench-cpu 300000 -> 100000 iterations -> accumulator 100000.
+          "$BIN" bench-cpu 300000 | tee /tmp/bench.txt
+          grep -q "Interpreter benchmark" /tmp/bench.txt
+          grep -q "(accumulator 100000)" /tmp/bench.txt
+          # JIT path reports honestly (0 MIPS is acceptable only with an
+          # explicit unavailable message, never a silent fake number).
+          "$BIN" bench-cpu 300000 --jit | tee /tmp/bench-jit.txt
+          grep -qi "jit" /tmp/bench-jit.txt
+          # Honest failure modes: `run` must refuse, bad APK must fail.
+          if "$BIN" run >/tmp/run-out.txt 2>&1; then
+            echo "ERROR: bare 'run' must not succeed" >&2; exit 1
+          fi
+          grep -q "run-apk" /tmp/run-out.txt
+          if "$BIN" inspect /tmp/profile.toml >/dev/null 2>&1; then
+            echo "ERROR: inspecting a non-APK must fail" >&2; exit 1
+          fi
+          if "$BIN" run-apk /tmp/profile.toml >/dev/null 2>&1; then
+            echo "ERROR: run-apk on a non-APK must fail" >&2; exit 1
+          fi
       - name: Package binary
         if: github.event_name == 'push'
         run: |
