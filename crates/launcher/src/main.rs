@@ -29,8 +29,9 @@ fn usage() -> &'static str {
      \x20 ff-runtime profile-check <profile.toml>\n\
      \x20 ff-runtime telemetry <frame-times-ms.txt>\n\
      \n\
-     There is no working `run` command yet: ARM instruction translation and\n\
-     the Android/Bionic/JNI compatibility layer are not implemented, and this\n\
+     There is no working `run` command yet: the AArch64 interpreter, guest\n\
+     ELF loader and Bionic host bridge exist and are tested, but JNI/ART,\n\
+     graphics/audio and a legitimate game APK are still missing, and this\n\
      tool will not simulate launching the game.\n"
 }
 
