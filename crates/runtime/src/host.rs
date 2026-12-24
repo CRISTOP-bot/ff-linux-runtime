@@ -13852,7 +13852,7 @@ mod tests {
         let stack = base + 0x1200;
         let old = base + 0x1280;
         for (at, value) in [
-            (stack, u64::from(0x5000)),
+            (stack, 0x5000u64),
             (stack + 8, 0),
             (stack + 16, 8192),
         ] {
