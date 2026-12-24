@@ -153,7 +153,10 @@ fn cmd_elf(path: Option<&String>) -> Result<(), String> {
         plan.load_segments, plan.reserve_bytes
     );
     if plan.blockers.is_empty() {
-        println!("Load blockers: none known (mapping itself is not implemented yet)");
+        println!(
+            "Load blockers: none known (note: this command only plans; \
+             guest mapping/execution lives in `run-apk`)"
+        );
     } else {
         println!("Load blockers:");
         for blocker in &plan.blockers {
