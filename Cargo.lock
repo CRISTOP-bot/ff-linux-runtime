@@ -76,6 +76,7 @@ name = "ff-runtime-core"
 version = "0.1.0"
 dependencies = [
  "ff-aarch64",
+ "ff-android-compat",
  "ff-apk-parser",
  "ff-elf-loader",
 ]

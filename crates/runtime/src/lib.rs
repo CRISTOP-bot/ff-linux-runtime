@@ -9,9 +9,13 @@
 use std::collections::BTreeSet;
 
 pub mod guest;
+pub mod host;
 
 pub use guest::{
     CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, SvcDecision, SymbolResolver,
+};
+pub use host::{
+    GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult, HostReturn,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};

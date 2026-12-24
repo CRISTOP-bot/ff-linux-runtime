@@ -30,6 +30,8 @@ use std::fmt;
 use ff_aarch64::{Cpu, Interpreter, MemoryError, Permissions, StepOutcome, HALT_ADDRESS};
 use ff_elf_loader::{parse_elf, ElfClass, ElfError, ElfInfo, Endianness, Machine, Segment};
 
+use crate::host::{DispatchOutcome, HostBridge, HOST_SVC_IMM};
+
 /// Default guest load base for the first library.
 pub const DEFAULT_LOAD_BASE: u64 = 0x1000_0000;
 /// Default guest stack size (1 MiB).
@@ -173,6 +175,14 @@ pub enum CallOutcome {
     InstructionLimit {
         instructions: u64,
     },
+    /// Guest called `exit`/`abort` through the host bridge.
+    Exited(i32),
+    /// A host bridge handler returned an error. Execution stopped;
+    /// nothing was silently patched over.
+    HostError {
+        name: String,
+        message: String,
+    },
 }
 
 /// What an SVC callback decides after servicing (or refusing) a trap.
@@ -190,6 +200,7 @@ pub struct GuestProcess {
     interpreter: Interpreter,
     elf: ElfInfo,
     config: GuestConfig,
+    bridge: Option<HostBridge>,
 }
 
 impl GuestProcess {
@@ -228,7 +239,54 @@ impl GuestProcess {
             interpreter,
             elf,
             config,
+            bridge: None,
         })
+    }
+
+    /// Load resolving imports through `bridge` (stub addresses), then
+    /// attach it: stub page and guest heap are mapped and bridge `SVC`s
+    /// dispatch automatically in [`Self::call`]. Unknown imports still
+    /// fail the load with [`GuestError::UnresolvedSymbols`].
+    pub fn load_with_bridge(bytes: &[u8], bridge: HostBridge) -> GuestResult<Self> {
+        Self::load_with_bridge_config(bytes, GuestConfig::default(), bridge)
+    }
+
+    pub fn load_with_bridge_config(
+        bytes: &[u8],
+        config: GuestConfig,
+        bridge: HostBridge,
+    ) -> GuestResult<Self> {
+        let mut process = {
+            let mut resolver = bridge.resolver();
+            Self::load_with_config(bytes, config, &mut resolver)?
+        };
+        process.attach_bridge(bridge)?;
+        Ok(process)
+    }
+
+    /// Map the bridge stub page + heap and start dispatching bridge
+    /// `SVC`s. Fails if a bridge is already attached or the regions
+    /// overlap existing mappings.
+    pub fn attach_bridge(&mut self, bridge: HostBridge) -> GuestResult<()> {
+        if self.bridge.is_some() {
+            return Err(GuestError::Invalid(
+                "a host bridge is already attached".into(),
+            ));
+        }
+        bridge.map_into(&mut self.interpreter.memory)?;
+        self.bridge = Some(bridge);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn bridge(&self) -> Option<&HostBridge> {
+        self.bridge.as_ref()
+    }
+
+    /// Register more host functions after loading; the stub page is
+    /// pre-filled, so late registration works.
+    pub fn bridge_mut(&mut self) -> Option<&mut HostBridge> {
+        self.bridge.as_mut()
     }
 
     #[must_use]
@@ -330,16 +388,44 @@ impl GuestProcess {
                 StepOutcome::Halted => {
                     return CallOutcome::Returned(self.interpreter.cpu.x[0]);
                 }
-                StepOutcome::TrapSvc { imm, pc } => match on_svc(imm, &mut self.interpreter.cpu) {
-                    SvcDecision::Continue => {
-                        if remaining == 0 {
-                            return CallOutcome::InstructionLimit {
-                                instructions: executed_total,
-                            };
+                StepOutcome::TrapSvc { imm, pc } => {
+                    if imm == HOST_SVC_IMM {
+                        // Bridge call: dispatch to the Rust handler and
+                        // resume at the stub's `ret`. Foreign SVCs fall
+                        // through to the caller callback below.
+                        if let Some(mut bridge) = self.bridge.take() {
+                            let outcome = bridge
+                                .dispatch(&mut self.interpreter.cpu, &mut self.interpreter.memory);
+                            self.bridge = Some(bridge);
+                            match outcome {
+                                DispatchOutcome::Continue => {
+                                    if remaining == 0 {
+                                        return CallOutcome::InstructionLimit {
+                                            instructions: executed_total,
+                                        };
+                                    }
+                                    continue;
+                                }
+                                DispatchOutcome::Exited(code) => {
+                                    return CallOutcome::Exited(code);
+                                }
+                                DispatchOutcome::Error { name, message } => {
+                                    return CallOutcome::HostError { name, message };
+                                }
+                            }
                         }
                     }
-                    SvcDecision::Stop => return CallOutcome::TrapSvc { imm, pc },
-                },
+                    match on_svc(imm, &mut self.interpreter.cpu) {
+                        SvcDecision::Continue => {
+                            if remaining == 0 {
+                                return CallOutcome::InstructionLimit {
+                                    instructions: executed_total,
+                                };
+                            }
+                        }
+                        SvcDecision::Stop => return CallOutcome::TrapSvc { imm, pc },
+                    }
+                }
                 StepOutcome::Breakpoint { imm, pc } => {
                     return CallOutcome::Breakpoint { imm, pc };
                 }
