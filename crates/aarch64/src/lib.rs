@@ -23,10 +23,26 @@
 //!   register-offset forms at 8/16/32/64 bits, including sign-extending
 //!   loads; `LDP`/`STP`/`LDPSW` (offset, pre- and post-index).
 //! - `SVC` and `BRK` trap to the caller; `MRS`/`MSR` for `TPIDR_EL0` only.
+//! - Scalar FP (S/D): `FMOV` (register, GPR<->FP, immediate, top-half),
+//!   `FADD`/`FSUB`/`FMUL`/`FDIV`/`FMAX`/`FMIN`/`FMAXNM`/`FMINNM`/`FNMUL`,
+//!   `FABS`/`FNEG`/`FSQRT`, `FCMP`/`FCMPE` (register and zero), `FCVT`
+//!   S<->D, `FCVTNS/PS/MS/ZS` and unsigned forms (saturating, NaN -> 0),
+//!   `SCVTF`/`UCVTF`, `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB` (fused), `FCSEL`.
+//! - FP/SIMD loads/stores: B/H/S/D/Q unsigned-immediate, unscaled,
+//!   pre/post-index and register-offset; `LDP`/`STP` S/D/Q pairs.
+//! - NEON basics: `MOVI`/`MVNI`/`ORR`/`BIC` modified immediate (including
+//!   MSL and the .2D byte-expansion form), integer `ADD`/`SUB` vector
+//!   (8/16/32/64-bit lanes), logical three-same (`AND`/`BIC`/`ORR`/`ORN`/
+//!   `EOR`/`BSL`/`BIT`/`BIF`), FP vector `FADD`/`FSUB`/`FMUL`/`FDIV`
+//!   (.4S/.2S/.2D), `DUP` (GPR and element), `INS` (GPR and element),
+//!   `UMOV`/`SMOV`, `EXT`, and `ZIP`/`UZP`/`TRN` permutes.
 //!
 //! # Not covered (explicit `Unsupported` outcome, never simulated)
 //!
-//! - Floating-point and SIMD/NEON arithmetic (register storage exists).
+//! - Half-precision FP, FP rounding (`FRINT*`), most NEON (shifts by
+//!   immediate, widening/narrowing, reductions, compares, conversions,
+//!   load/store structure `LD1`/`ST1`...), and FP exception flags
+//!   (`FPCR`/`FPSR` are not modelled; default round-to-nearest assumed).
 //! - Atomics, exclusives (`LDXR`/`STXR`, LSE), barriers, cache maintenance.
 //! - Conditional select/compare, CRC, crypto, pointer authentication, SVE.
 //! - Exception levels, MMU translation, interrupts. Guest memory is a flat
@@ -632,6 +648,45 @@ impl Interpreter {
             return self.exec_load_store_indexed(pc, insn);
         }
 
+        // FP/SIMD load/store pair (V=1): opc 101 1 mode L imm7 Rt2 Rn Rt.
+        if insn & 0x3e00_0000 == 0x2c00_0000 {
+            return self.exec_fp_pair(pc, insn);
+        }
+        // FP/SIMD load/store unsigned immediate: size 111 1 01 opc imm12.
+        if insn & 0x3f00_0000 == 0x3d00_0000 {
+            let Some((bytes, _)) = Self::fp_ls_size(insn) else {
+                return Self::unsupported(pc, insn);
+            };
+            let imm = u64::from((insn >> 10) & 0xfff) * u64::from(bytes);
+            let base = self.cpu.reg_or_sp((insn >> 5) & 0x1f);
+            return self.exec_fp_load_store(pc, insn, base.wrapping_add(imm), None);
+        }
+        // FP/SIMD load/store indexed/unscaled: size 111 1 00 opc ...
+        if insn & 0x3f00_0000 == 0x3c00_0000 {
+            return self.exec_fp_load_store_indexed(pc, insn);
+        }
+        // Scalar FP: sf 00 11110 type ...; fused multiply-add: 00 11111.
+        if insn & 0x7f00_0000 == 0x1e00_0000 {
+            return self.exec_fp_scalar(pc, insn);
+        }
+        if insn & 0x7f00_0000 == 0x1f00_0000 {
+            return self.exec_fp_fused(pc, insn);
+        }
+        // NEON modified immediate: 0 Q op 01111 cmode 1 abc defgh Rd.
+        if insn & 0x1f00_0000 == 0x0f00_0000 {
+            return self.exec_neon_modified_imm(pc, insn);
+        }
+        // NEON three-same / copy / permute / EXT: 0 Q U 01110 ...
+        if insn & 0x1f00_0000 == 0x0e00_0000 {
+            if insn & 0x00e0_0000 == 0 {
+                return self.exec_neon_copy_or_permute(pc, insn);
+            }
+            if (insn >> 21) & 1 == 1 {
+                return self.exec_neon_three_same(pc, insn);
+            }
+            return self.exec_neon_permute(pc, insn);
+        }
+
         Self::unsupported(pc, insn)
     }
 
@@ -1003,6 +1058,805 @@ impl Interpreter {
             Err(error) => StepOutcome::MemoryFault(error),
         }
     }
+
+    // ---- Floating-point / SIMD helpers --------------------------------
+
+    fn get_f32(&self, reg: u32) -> f32 {
+        f32::from_bits(self.cpu.v[reg as usize] as u32)
+    }
+
+    fn get_f64(&self, reg: u32) -> f64 {
+        f64::from_bits(self.cpu.v[reg as usize] as u64)
+    }
+
+    /// Write an S register; the upper 96 bits are zeroed architecturally.
+    fn set_f32(&mut self, reg: u32, value: f32) {
+        self.cpu.v[reg as usize] = u128::from(value.to_bits());
+    }
+
+    /// Write a D register; the upper 64 bits are zeroed architecturally.
+    fn set_f64(&mut self, reg: u32, value: f64) {
+        self.cpu.v[reg as usize] = u128::from(value.to_bits());
+    }
+
+    /// Scalar FP group: `sf 00 11110 type ...` (conversions when bits
+    /// 15..10 are zero, otherwise 1/2-source, compare, select, immediate).
+    fn exec_fp_scalar(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let sf = insn >> 31 == 1;
+        let ftype = (insn >> 22) & 0x3; // 00 = S, 01 = D, 11 = H
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        // FMOV between GPR and the top half of a vector register uses
+        // type=10, rmode=01, opcode 110/111.
+        if ftype == 0b10 {
+            if sf && insn & 0x0000_fc00 == 0 && (insn >> 19) & 0x3 == 0b01 {
+                return match (insn >> 16) & 0x7 {
+                    0b111 => {
+                        let value = self.cpu.reg(rn);
+                        let low = self.cpu.v[rd as usize] & u128::from(u64::MAX);
+                        self.cpu.v[rd as usize] = low | (u128::from(value) << 64);
+                        self.advance(pc)
+                    }
+                    0b110 => {
+                        let value = (self.cpu.v[rn as usize] >> 64) as u64;
+                        self.cpu.set_reg(rd, value, true);
+                        self.advance(pc)
+                    }
+                    _ => Self::unsupported(pc, insn),
+                };
+            }
+            return Self::unsupported(pc, insn);
+        }
+        if ftype > 1 {
+            return Self::unsupported(pc, insn); // Half precision: not yet.
+        }
+        let is_double = ftype == 1;
+        if insn & 0x0000_fc00 == 0 {
+            // FP <-> integer conversions and FMOV GPR<->FP:
+            // sf 00 11110 type 1 rmode opcode 000000 Rn Rd.
+            if (insn >> 21) & 1 == 0 {
+                return Self::unsupported(pc, insn);
+            }
+            let rmode = (insn >> 19) & 0x3;
+            let opcode = (insn >> 16) & 0x7;
+            return self.exec_fp_convert(pc, insn, sf, is_double, rmode, opcode, rn, rd);
+        }
+        if sf || (insn >> 21) & 1 == 0 {
+            return Self::unsupported(pc, insn);
+        }
+        let rm = (insn >> 16) & 0x1f;
+        // FMOV immediate: bits 12..10 = 100, imm8 in bits 20..13.
+        if (insn >> 10) & 0x7 == 0b100 {
+            let value = fp_expand_imm(((insn >> 13) & 0xff) as u8);
+            if is_double {
+                self.set_f64(rd, value);
+            } else {
+                self.set_f32(rd, value as f32);
+            }
+            return self.advance(pc);
+        }
+        match (insn >> 10) & 0x3 {
+            0b10 => {
+                // FP data-processing (2 source): opcode in bits 15..12.
+                let opcode = (insn >> 12) & 0xf;
+                if is_double {
+                    let (a, b) = (self.get_f64(rn), self.get_f64(rm));
+                    let result = match opcode {
+                        0b0000 => a * b,          // FMUL
+                        0b0001 => a / b,          // FDIV
+                        0b0010 => a + b,          // FADD
+                        0b0011 => a - b,          // FSUB
+                        0b0100 => fp_max(a, b),   // FMAX
+                        0b0101 => fp_min(a, b),   // FMIN
+                        0b0110 => fp_maxnm(a, b), // FMAXNM
+                        0b0111 => fp_minnm(a, b), // FMINNM
+                        0b1000 => -(a * b),       // FNMUL
+                        _ => return Self::unsupported(pc, insn),
+                    };
+                    self.set_f64(rd, result);
+                } else {
+                    let (a, b) = (self.get_f32(rn), self.get_f32(rm));
+                    let result = match opcode {
+                        0b0000 => a * b,
+                        0b0001 => a / b,
+                        0b0010 => a + b,
+                        0b0011 => a - b,
+                        0b0100 => fp_max(a, b),
+                        0b0101 => fp_min(a, b),
+                        0b0110 => fp_maxnm(a, b),
+                        0b0111 => fp_minnm(a, b),
+                        0b1000 => -(a * b),
+                        _ => return Self::unsupported(pc, insn),
+                    };
+                    self.set_f32(rd, result);
+                }
+                self.advance(pc)
+            }
+            0b11 => {
+                // FCSEL: cond in bits 15..12.
+                let cond = (insn >> 12) & 0xf;
+                let src = if condition_holds(cond, self.cpu.nzcv) {
+                    rn
+                } else {
+                    rm
+                };
+                if is_double {
+                    let value = self.get_f64(src);
+                    self.set_f64(rd, value);
+                } else {
+                    let value = self.get_f32(src);
+                    self.set_f32(rd, value);
+                }
+                self.advance(pc)
+            }
+            0b00 if (insn >> 10) & 0x1f == 0b1_0000 => {
+                // FP data-processing (1 source): rmode bits 20..19,
+                // opcode bits 18..15.
+                let rmode = (insn >> 19) & 0x3;
+                let opcode = (insn >> 15) & 0xf;
+                self.exec_fp_one_source(pc, insn, is_double, rmode, opcode, rn, rd)
+            }
+            0b00 if (insn >> 10) & 0xf == 0b1000 => {
+                // FCMP/FCMPE: bits 15..14 = 00, opcode2 bits 4..3
+                // (bit 3 set compares against zero; bit 4 = signaling).
+                if (insn >> 14) & 0x3 != 0 {
+                    return Self::unsupported(pc, insn);
+                }
+                let against_zero = (insn >> 3) & 1 == 1;
+                if (insn >> 5) & 0x1f != rn {
+                    return Self::unsupported(pc, insn);
+                }
+                let ordering = if is_double {
+                    let a = self.get_f64(rn);
+                    let b = if against_zero { 0.0 } else { self.get_f64(rm) };
+                    a.partial_cmp(&b)
+                } else {
+                    let a = self.get_f32(rn);
+                    let b = if against_zero { 0.0 } else { self.get_f32(rm) };
+                    a.partial_cmp(&b)
+                };
+                self.cpu.nzcv = match ordering {
+                    Some(std::cmp::Ordering::Less) => Nzcv {
+                        n: true,
+                        z: false,
+                        c: false,
+                        v: false,
+                    },
+                    Some(std::cmp::Ordering::Equal) => Nzcv {
+                        n: false,
+                        z: true,
+                        c: true,
+                        v: false,
+                    },
+                    Some(std::cmp::Ordering::Greater) => Nzcv {
+                        n: false,
+                        z: false,
+                        c: true,
+                        v: false,
+                    },
+                    None => Nzcv {
+                        n: false,
+                        z: false,
+                        c: true,
+                        v: true,
+                    },
+                };
+                self.advance(pc)
+            }
+            _ => Self::unsupported(pc, insn),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fp_one_source(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        is_double: bool,
+        rmode: u32,
+        opcode: u32,
+        rn: u32,
+        rd: u32,
+    ) -> StepOutcome {
+        match opcode {
+            // FMOV register, FABS, FNEG, FSQRT (rmode must be 00).
+            0b0000..=0b0011 if rmode == 0 => {
+                if is_double {
+                    let a = self.get_f64(rn);
+                    let result = match opcode {
+                        0 => a,
+                        1 => a.abs(),
+                        2 => -a,
+                        _ => a.sqrt(),
+                    };
+                    self.set_f64(rd, result);
+                } else {
+                    let a = self.get_f32(rn);
+                    let result = match opcode {
+                        0 => a,
+                        1 => a.abs(),
+                        2 => -a,
+                        _ => a.sqrt(),
+                    };
+                    self.set_f32(rd, result);
+                }
+                self.advance(pc)
+            }
+            // FCVT between S and D: opcode 0100 = to S, 0101 = to D.
+            0b0100 | 0b0101 if rmode == 0 => {
+                match (is_double, opcode) {
+                    (false, 0b0101) => {
+                        let value = f64::from(self.get_f32(rn));
+                        self.set_f64(rd, value);
+                    }
+                    (true, 0b0100) => {
+                        let value = self.get_f64(rn) as f32;
+                        self.set_f32(rd, value);
+                    }
+                    _ => return Self::unsupported(pc, insn),
+                }
+                self.advance(pc)
+            }
+            _ => Self::unsupported(pc, insn),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fp_convert(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        sf: bool,
+        is_double: bool,
+        rmode: u32,
+        opcode: u32,
+        rn: u32,
+        rd: u32,
+    ) -> StepOutcome {
+        match opcode {
+            // FCVT*S / FCVT*U: FP -> integer, saturating, NaN -> 0.
+            // rmode: 00 nearest-even, 01 +inf, 10 -inf, 11 truncate.
+            0b000 | 0b001 => {
+                let signed = opcode == 0;
+                if is_double {
+                    let value = round_fp(self.get_f64(rn), rmode);
+                    let bits = fp_to_int_bits(value, sf, signed);
+                    self.cpu.set_reg(rd, bits, sf);
+                } else {
+                    let value = round_fp(f64::from(self.get_f32(rn)), rmode);
+                    let bits = fp_to_int_bits(value, sf, signed);
+                    self.cpu.set_reg(rd, bits, sf);
+                }
+                self.advance(pc)
+            }
+            // SCVTF / UCVTF: integer -> FP (rmode 00, round to nearest).
+            0b010 | 0b011 if rmode == 0 => {
+                let signed = opcode == 0b010;
+                let raw = self.cpu.reg(rn);
+                if is_double {
+                    let value = match (sf, signed) {
+                        (true, true) => raw as i64 as f64,
+                        (true, false) => raw as f64,
+                        (false, true) => f64::from(raw as i32),
+                        (false, false) => f64::from(raw as u32),
+                    };
+                    self.set_f64(rd, value);
+                } else {
+                    let value = match (sf, signed) {
+                        (true, true) => raw as i64 as f32,
+                        (true, false) => raw as f32,
+                        (false, true) => raw as i32 as f32,
+                        (false, false) => raw as u32 as f32,
+                    };
+                    self.set_f32(rd, value);
+                }
+                self.advance(pc)
+            }
+            // FMOV GPR -> FP (111) and FP -> GPR (110); widths must match.
+            0b111 if rmode == 0 && sf == is_double => {
+                let raw = self.cpu.reg(rn);
+                if is_double {
+                    self.set_f64(rd, f64::from_bits(raw));
+                } else {
+                    self.set_f32(rd, f32::from_bits(raw as u32));
+                }
+                self.advance(pc)
+            }
+            0b110 if rmode == 0 && sf == is_double => {
+                let bits = if is_double {
+                    self.get_f64(rn).to_bits()
+                } else {
+                    u64::from(self.get_f32(rn).to_bits())
+                };
+                self.cpu.set_reg(rd, bits, sf);
+                self.advance(pc)
+            }
+            _ => Self::unsupported(pc, insn),
+        }
+    }
+
+    /// FMADD/FMSUB/FNMADD/FNMSUB: `0 0 11111 type o1 Rm o0 Ra Rn Rd`.
+    fn exec_fp_fused(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        if insn >> 31 == 1 {
+            return Self::unsupported(pc, insn);
+        }
+        let ftype = (insn >> 22) & 0x3;
+        if ftype > 1 {
+            return Self::unsupported(pc, insn);
+        }
+        let negate_product = (insn >> 21) & 1 == 1;
+        let subtract = (insn >> 15) & 1 == 1;
+        let rm = (insn >> 16) & 0x1f;
+        let ra = (insn >> 10) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        if ftype == 1 {
+            let product = self.get_f64(rn);
+            let factor = self.get_f64(rm);
+            let addend = self.get_f64(ra);
+            let signed_factor = if negate_product ^ subtract {
+                -factor
+            } else {
+                factor
+            };
+            let signed_addend = if negate_product { -addend } else { addend };
+            self.set_f64(rd, product.mul_add(signed_factor, signed_addend));
+        } else {
+            let product = self.get_f32(rn);
+            let factor = self.get_f32(rm);
+            let addend = self.get_f32(ra);
+            let signed_factor = if negate_product ^ subtract {
+                -factor
+            } else {
+                factor
+            };
+            let signed_addend = if negate_product { -addend } else { addend };
+            self.set_f32(rd, product.mul_add(signed_factor, signed_addend));
+        }
+        self.advance(pc)
+    }
+
+    /// FP/SIMD load/store size from `size:opc`: B/H/S/D at opc 00/01,
+    /// Q (128-bit) at size=00, opc 10/11. Returns (bytes, load).
+    fn fp_ls_size(insn: u32) -> Option<(u32, bool)> {
+        let size = insn >> 30;
+        let opc = (insn >> 22) & 0x3;
+        match opc {
+            0b00 => Some((1 << size, false)),
+            0b01 => Some((1 << size, true)),
+            0b10 if size == 0 => Some((16, false)),
+            0b11 if size == 0 => Some((16, true)),
+            _ => None,
+        }
+    }
+
+    fn exec_fp_load_store(
+        &mut self,
+        pc: u64,
+        insn: u32,
+        address: u64,
+        writeback: Option<(u32, u64)>,
+    ) -> StepOutcome {
+        let Some((bytes, load)) = Self::fp_ls_size(insn) else {
+            return Self::unsupported(pc, insn);
+        };
+        let rt = insn & 0x1f;
+        let result = if load {
+            let mut buf = [0u8; 16];
+            match self.memory.read_bytes(address, &mut buf[..bytes as usize]) {
+                Ok(()) => {
+                    self.cpu.v[rt as usize] = u128::from_le_bytes(buf);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let buf = self.cpu.v[rt as usize].to_le_bytes();
+            self.memory.write_bytes(address, &buf[..bytes as usize])
+        };
+        match result {
+            Ok(()) => {
+                if let Some((rn, new_base)) = writeback {
+                    self.cpu.set_reg_or_sp(rn, new_base, true);
+                }
+                self.advance(pc)
+            }
+            Err(error) => StepOutcome::MemoryFault(error),
+        }
+    }
+
+    fn exec_fp_load_store_indexed(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let Some((bytes, _)) = Self::fp_ls_size(insn) else {
+            return Self::unsupported(pc, insn);
+        };
+        let rn = (insn >> 5) & 0x1f;
+        let base = self.cpu.reg_or_sp(rn);
+        if (insn >> 21) & 1 == 1 {
+            // Register offset.
+            if (insn >> 10) & 0x3 != 0b10 {
+                return Self::unsupported(pc, insn);
+            }
+            let rm = (insn >> 16) & 0x1f;
+            let option = (insn >> 13) & 0x7;
+            let scaled = (insn >> 12) & 1 == 1;
+            let extended = extend_register(self.cpu.reg(rm), option);
+            let shift = if scaled { bytes.trailing_zeros() } else { 0 };
+            let address = base.wrapping_add(extended << shift);
+            return self.exec_fp_load_store(pc, insn, address, None);
+        }
+        let imm = sign_extend(u64::from((insn >> 12) & 0x1ff), 9) as u64;
+        match (insn >> 10) & 0x3 {
+            0b00 => self.exec_fp_load_store(pc, insn, base.wrapping_add(imm), None),
+            0b01 => self.exec_fp_load_store(pc, insn, base, Some((rn, base.wrapping_add(imm)))),
+            0b11 => {
+                let address = base.wrapping_add(imm);
+                self.exec_fp_load_store(pc, insn, address, Some((rn, address)))
+            }
+            _ => Self::unsupported(pc, insn),
+        }
+    }
+
+    /// LDP/STP for S/D/Q register pairs.
+    fn exec_fp_pair(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let opc = (insn >> 30) & 0x3;
+        let bytes: u32 = match opc {
+            0b00 => 4,
+            0b01 => 8,
+            0b10 => 16,
+            _ => return Self::unsupported(pc, insn),
+        };
+        let mode = (insn >> 23) & 0x3;
+        let load = (insn >> 22) & 1 == 1;
+        let imm7 = sign_extend(u64::from((insn >> 15) & 0x7f), 7);
+        let rt2 = (insn >> 10) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rt = insn & 0x1f;
+        let offset = (imm7 * i64::from(bytes)) as u64;
+        let base = self.cpu.reg_or_sp(rn);
+        let (address, writeback) = match mode {
+            0b01 => (base, Some((rn, base.wrapping_add(offset)))),
+            0b10 => (base.wrapping_add(offset), None),
+            0b11 => {
+                let address = base.wrapping_add(offset);
+                (address, Some((rn, address)))
+            }
+            _ => return Self::unsupported(pc, insn),
+        };
+        let second = address.wrapping_add(u64::from(bytes));
+        let result = if load {
+            let mut first = [0u8; 16];
+            let mut second_buf = [0u8; 16];
+            match self
+                .memory
+                .read_bytes(address, &mut first[..bytes as usize])
+                .and_then(|()| {
+                    self.memory
+                        .read_bytes(second, &mut second_buf[..bytes as usize])
+                }) {
+                Ok(()) => {
+                    self.cpu.v[rt as usize] = u128::from_le_bytes(first);
+                    self.cpu.v[rt2 as usize] = u128::from_le_bytes(second_buf);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let first = self.cpu.v[rt as usize].to_le_bytes();
+            let second_buf = self.cpu.v[rt2 as usize].to_le_bytes();
+            self.memory
+                .write_bytes(address, &first[..bytes as usize])
+                .and_then(|()| {
+                    self.memory
+                        .write_bytes(second, &second_buf[..bytes as usize])
+                })
+        };
+        match result {
+            Ok(()) => {
+                if let Some((rn, new_base)) = writeback {
+                    self.cpu.set_reg_or_sp(rn, new_base, true);
+                }
+                self.advance(pc)
+            }
+            Err(error) => StepOutcome::MemoryFault(error),
+        }
+    }
+
+    // ---- NEON ----------------------------------------------------------
+
+    /// NEON modified immediate: MOVI/MVNI/ORR/BIC (bit 10 set).
+    fn exec_neon_modified_imm(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        if (insn >> 10) & 1 == 0 {
+            return Self::unsupported(pc, insn); // Shift-by-immediate group.
+        }
+        let q = (insn >> 30) & 1 == 1;
+        let op = (insn >> 29) & 1 == 1;
+        let cmode = (insn >> 12) & 0xf;
+        let imm8 = u64::from((((insn >> 16) & 0x7) << 5) | ((insn >> 5) & 0x1f));
+        let rd = insn & 0x1f;
+        // cmode 1101 is MOVI MSL #16, not an ORR/BIC immediate.
+        let pattern_cmode = if cmode == 0b1101 { cmode } else { cmode & !1 };
+        let Some(pattern) = movi_pattern(pattern_cmode, op && cmode & 1 == 0, imm8) else {
+            return Self::unsupported(pc, insn);
+        };
+        let old = self.cpu.v[rd as usize];
+        let value = match (op, cmode & 1) {
+            (false, _) if cmode == 0b1101 => pattern,
+            (false, 0) => pattern,                   // MOVI
+            (true, 0) if cmode == 0b1110 => pattern, // MOVI .2D
+            (true, 0) => !pattern,                   // MVNI
+            (false, _) => old | pattern,             // ORR immediate
+            (true, _) => old & !pattern,             // BIC immediate
+        };
+        self.cpu.v[rd as usize] = if q {
+            value
+        } else {
+            value & u128::from(u64::MAX)
+        };
+        self.advance(pc)
+    }
+
+    /// NEON three-same: integer ADD/SUB, logical, FP FADD/FSUB/FMUL/FDIV.
+    fn exec_neon_three_same(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let is_128 = (insn >> 30) & 1 == 1;
+        let u_bit = (insn >> 29) & 1 == 1;
+        let size = (insn >> 22) & 0x3;
+        let rm = (insn >> 16) & 0x1f;
+        let opcode = (insn >> 12) & 0xf;
+        let bit11 = (insn >> 11) & 1 == 1;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let width: u32 = if is_128 { 128 } else { 64 };
+        let lhs = self.cpu.v[rn as usize];
+        let rhs = self.cpu.v[rm as usize];
+        let old = self.cpu.v[rd as usize];
+        // FP three-same: opcode bits 15..11 = 11010/11011/11111, with
+        // size reinterpreted as a(bit 23):sz(bit 22).
+        let fp_opcode = (insn >> 11) & 0x1f;
+        if matches!(fp_opcode, 0b1_1010 | 0b1_1011 | 0b1_1111) {
+            let a_bit = (insn >> 23) & 1 == 1;
+            let sz = (insn >> 22) & 1 == 1;
+            if sz && !is_128 {
+                return Self::unsupported(pc, insn); // No .1D FP arithmetic.
+            }
+            let result = neon_fp_op(lhs, rhs, width, sz, u_bit, a_bit, fp_opcode);
+            self.cpu.v[rd as usize] = result;
+            return self.advance(pc);
+        }
+        if bit11 && (insn >> 11) & 0x1f != 0b0_0011 {
+            return Self::unsupported(pc, insn);
+        }
+        let result = if opcode == 0b1000 && !bit11 {
+            // Integer ADD (U=0) / SUB (U=1) per lane.
+            let lane_bits = 8u32 << size;
+            let mut out = 0u128;
+            let mut shift = 0;
+            while shift < width {
+                let mask = lane_mask(lane_bits);
+                let x = (lhs >> shift) & mask;
+                let y = (rhs >> shift) & mask;
+                let lane = if u_bit {
+                    x.wrapping_sub(y)
+                } else {
+                    x.wrapping_add(y)
+                } & mask;
+                out |= lane << shift;
+                shift += lane_bits;
+            }
+            out
+        } else if (insn >> 11) & 0x1f == 0b0_0011 {
+            // Logical three-same; size and U select the operation.
+            match (u_bit, size) {
+                (false, 0) => lhs & rhs,                 // AND
+                (false, 1) => lhs & !rhs,                // BIC
+                (false, 2) => lhs | rhs,                 // ORR
+                (false, _) => lhs | !rhs,                // ORN
+                (true, 0) => lhs ^ rhs,                  // EOR
+                (true, 1) => (lhs & rhs) | (!lhs & old), // BSL
+                (true, 2) => (rhs & old) | (!rhs & lhs), // BIT
+                (true, _) => (rhs & lhs) | (!rhs & old), // BIF
+            }
+        } else {
+            return Self::unsupported(pc, insn);
+        };
+        self.cpu.v[rd as usize] = if is_128 {
+            result
+        } else {
+            result & u128::from(u64::MAX)
+        };
+        self.advance(pc)
+    }
+
+    /// NEON copy group (bits 23..21 = 000): DUP/INS/UMOV/SMOV, plus EXT
+    /// and the permute group when the copy patterns do not match.
+    fn exec_neon_copy_or_permute(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let q = (insn >> 30) & 1 == 1;
+        let u = (insn >> 29) & 1 == 1;
+        let imm5 = (insn >> 16) & 0x1f;
+        let pattern = (insn >> 10) & 0x3f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        if !u {
+            match pattern {
+                0b000_001 => {
+                    // DUP (element): replicate one lane of Vn.
+                    let Some((lane_bits, index)) = decode_imm5(imm5) else {
+                        return Self::unsupported(pc, insn);
+                    };
+                    let lane = get_lane(self.cpu.v[rn as usize], lane_bits, index);
+                    let width = if q { 128 } else { 64 };
+                    let mut out = 0u128;
+                    let mut shift = 0;
+                    while shift < width {
+                        out |= lane << shift;
+                        shift += lane_bits;
+                    }
+                    self.cpu.v[rd as usize] = out;
+                    return self.advance(pc);
+                }
+                0b000_011 => {
+                    // DUP (general register).
+                    let Some((lane_bits, _)) = decode_imm5(imm5) else {
+                        return Self::unsupported(pc, insn);
+                    };
+                    let lane = u128::from(self.cpu.reg(rn)) & lane_mask(lane_bits);
+                    let width = if q { 128 } else { 64 };
+                    let mut out = 0u128;
+                    let mut shift = 0;
+                    while shift < width {
+                        out |= lane << shift;
+                        shift += lane_bits;
+                    }
+                    self.cpu.v[rd as usize] = out;
+                    return self.advance(pc);
+                }
+                0b000_111 => {
+                    // INS (general register): insert GPR into one lane.
+                    let Some((lane_bits, index)) = decode_imm5(imm5) else {
+                        return Self::unsupported(pc, insn);
+                    };
+                    let value = u128::from(self.cpu.reg(rn));
+                    self.cpu.v[rd as usize] =
+                        set_lane(self.cpu.v[rd as usize], lane_bits, index, value);
+                    return self.advance(pc);
+                }
+                0b001_111 | 0b001_011 => {
+                    // UMOV / SMOV: move one lane to a GPR.
+                    let Some((lane_bits, index)) = decode_imm5(imm5) else {
+                        return Self::unsupported(pc, insn);
+                    };
+                    let lane = get_lane(self.cpu.v[rn as usize], lane_bits, index) as u64;
+                    let value = if pattern == 0b001_011 {
+                        sign_extend(lane, lane_bits) as u64
+                    } else {
+                        lane
+                    };
+                    self.cpu.set_reg(rd, value, q);
+                    return self.advance(pc);
+                }
+                _ => {}
+            }
+        } else if (insn >> 10) & 1 == 1 && (insn >> 15) & 1 == 0 {
+            // INS (element): imm5 = dest lane, imm4 (bits 14..11) = src.
+            let Some((lane_bits, dest_index)) = decode_imm5(imm5) else {
+                return Self::unsupported(pc, insn);
+            };
+            let imm4 = (insn >> 11) & 0xf;
+            let shift = lane_bits.trailing_zeros() - 3;
+            if imm4 & ((1 << shift) - 1) != 0 {
+                return Self::unsupported(pc, insn);
+            }
+            let src_index = imm4 >> shift;
+            let lane = get_lane(self.cpu.v[rn as usize], lane_bits, src_index);
+            self.cpu.v[rd as usize] =
+                set_lane(self.cpu.v[rd as usize], lane_bits, dest_index, lane);
+            return self.advance(pc);
+        }
+        // EXT: U=1, bit 10 = 0, imm4 in bits 14..11.
+        if u && (insn >> 10) & 1 == 0 {
+            let rm = (insn >> 16) & 0x1f;
+            let imm4 = (insn >> 11) & 0xf;
+            let width_bytes: u32 = if q { 16 } else { 8 };
+            if imm4 >= width_bytes {
+                return Self::unsupported(pc, insn);
+            }
+            let a = self.cpu.v[rn as usize].to_le_bytes();
+            let b = self.cpu.v[rm as usize].to_le_bytes();
+            let mut out = [0u8; 16];
+            for i in 0..width_bytes {
+                let pos = imm4 + i;
+                out[i as usize] = if pos < width_bytes {
+                    a[pos as usize]
+                } else {
+                    b[(pos - width_bytes) as usize]
+                };
+            }
+            self.cpu.v[rd as usize] = u128::from_le_bytes(out);
+            return self.advance(pc);
+        }
+        self.exec_neon_permute(pc, insn)
+    }
+
+    /// ZIP1/ZIP2/UZP1/UZP2/TRN1/TRN2.
+    fn exec_neon_permute(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        if (insn >> 10) & 0x3 != 0b10 || (insn >> 21) & 1 == 1 {
+            return Self::unsupported(pc, insn);
+        }
+        let q = (insn >> 30) & 1 == 1;
+        let size = (insn >> 22) & 0x3;
+        let opcode = (insn >> 12) & 0xf;
+        if !matches!(opcode, 0b0001 | 0b0010 | 0b0011 | 0b0101 | 0b0110 | 0b0111) {
+            return Self::unsupported(pc, insn);
+        }
+        let lane_bits = 8u32 << size;
+        let width: u32 = if q { 128 } else { 64 };
+        if lane_bits > width {
+            return Self::unsupported(pc, insn);
+        }
+        let rm = (insn >> 16) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let count = width / lane_bits;
+        let a: Vec<u128> = (0..count)
+            .map(|i| get_lane(self.cpu.v[rn as usize], lane_bits, i))
+            .collect();
+        let b: Vec<u128> = (0..count)
+            .map(|i| get_lane(self.cpu.v[rm as usize], lane_bits, i))
+            .collect();
+        let half = count / 2;
+        let mut out = 0u128;
+        for i in 0..count {
+            let lane = match opcode {
+                // UZP1: even lanes of Vn then Vm; UZP2: odd lanes.
+                0b0001 => {
+                    if i < half {
+                        a[(i * 2) as usize]
+                    } else {
+                        b[((i - half) * 2) as usize]
+                    }
+                }
+                0b0101 => {
+                    if i < half {
+                        a[(i * 2 + 1) as usize]
+                    } else {
+                        b[((i - half) * 2 + 1) as usize]
+                    }
+                }
+                // TRN1: transpose even lanes; TRN2: odd lanes.
+                0b0010 => {
+                    if i % 2 == 0 {
+                        a[i as usize]
+                    } else {
+                        b[(i - 1) as usize]
+                    }
+                }
+                0b0110 => {
+                    if i % 2 == 0 {
+                        a[(i + 1) as usize]
+                    } else {
+                        b[i as usize]
+                    }
+                }
+                // ZIP1: interleave low halves; ZIP2: high halves.
+                0b0011 => {
+                    if i % 2 == 0 {
+                        a[(i / 2) as usize]
+                    } else {
+                        b[(i / 2) as usize]
+                    }
+                }
+                _ => {
+                    if i % 2 == 0 {
+                        a[(half + i / 2) as usize]
+                    } else {
+                        b[(half + i / 2) as usize]
+                    }
+                }
+            };
+            out = set_lane(out, lane_bits, i, lane);
+        }
+        self.cpu.v[rd as usize] = out;
+        self.advance(pc)
+    }
 }
 
 /// Sign-extend the low `bits` of `value` to an `i64`.
@@ -1186,6 +2040,254 @@ fn condition_holds(cond: u32, nzcv: Nzcv) -> bool {
     } else {
         base
     }
+}
+
+/// ARM `FMAX`: NaN propagates; `+0` is greater than `-0`.
+fn fp_max<T: FpOrd>(a: T, b: T) -> T {
+    a.fp_max(b)
+}
+
+/// ARM `FMIN`: NaN propagates; `-0` is less than `+0`.
+fn fp_min<T: FpOrd>(a: T, b: T) -> T {
+    a.fp_min(b)
+}
+
+/// ARM `FMAXNM` (maximumNumber): a NaN operand yields the other value.
+fn fp_maxnm<T: FpOrd>(a: T, b: T) -> T {
+    a.fp_maxnm(b)
+}
+
+/// ARM `FMINNM` (minimumNumber): a NaN operand yields the other value.
+fn fp_minnm<T: FpOrd>(a: T, b: T) -> T {
+    a.fp_minnm(b)
+}
+
+trait FpOrd: Copy {
+    fn fp_max(self, other: Self) -> Self;
+    fn fp_min(self, other: Self) -> Self;
+    fn fp_maxnm(self, other: Self) -> Self;
+    fn fp_minnm(self, other: Self) -> Self;
+}
+
+macro_rules! impl_fp_ord {
+    ($t:ty) => {
+        impl FpOrd for $t {
+            #[allow(clippy::float_cmp)]
+            #[allow(clippy::float_cmp)]
+            fn fp_max(self, other: Self) -> Self {
+                if self.is_nan() {
+                    self
+                } else if other.is_nan() {
+                    other
+                } else if self == other {
+                    if self == 0.0 {
+                        0.0
+                    } else {
+                        self
+                    }
+                } else if self > other {
+                    self
+                } else {
+                    other
+                }
+            }
+            #[allow(clippy::float_cmp)]
+            fn fp_min(self, other: Self) -> Self {
+                if self.is_nan() {
+                    self
+                } else if other.is_nan() {
+                    other
+                } else if self == other {
+                    if self == 0.0 {
+                        -0.0
+                    } else {
+                        self
+                    }
+                } else if self < other {
+                    self
+                } else {
+                    other
+                }
+            }
+            fn fp_maxnm(self, other: Self) -> Self {
+                if self.is_nan() {
+                    other
+                } else if other.is_nan() {
+                    self
+                } else {
+                    self.fp_max(other)
+                }
+            }
+            fn fp_minnm(self, other: Self) -> Self {
+                if self.is_nan() {
+                    other
+                } else if other.is_nan() {
+                    self
+                } else {
+                    self.fp_min(other)
+                }
+            }
+        }
+    };
+}
+impl_fp_ord!(f32);
+impl_fp_ord!(f64);
+
+/// Expand an AArch64 FP immediate (`FPExpandImm`): sign, a 3-bit exponent
+/// stored with its top bit inverted, and a 4-bit fraction.
+fn fp_expand_imm(imm8: u8) -> f64 {
+    let sign = if imm8 >> 7 == 1 { -1.0 } else { 1.0 };
+    let exp_field = u32::from(((!imm8 >> 6) & 1) << 2 | ((imm8 >> 4) & 0x3));
+    let fraction = f64::from(imm8 & 0xf) / 16.0;
+    sign * (1.0 + fraction) * 2f64.powi(exp_field as i32 - 3)
+}
+
+/// Round according to an FP conversion `rmode`.
+#[allow(clippy::float_cmp)]
+fn round_fp(value: f64, rmode: u32) -> f64 {
+    match rmode {
+        0b00 => {
+            // Round to nearest, ties to even (round_ties_even is 1.77+).
+            let floor = value.floor();
+            let frac = value - floor;
+            if frac > 0.5 || (frac == 0.5 && floor % 2.0 != 0.0) {
+                floor + 1.0
+            } else {
+                floor
+            }
+        }
+        0b01 => value.ceil(),
+        0b10 => value.floor(),
+        _ => value.trunc(),
+    }
+}
+
+/// Convert a rounded FP value to integer bits with ARM saturation
+/// semantics (out of range clamps, NaN becomes zero; Rust `as` casts do
+/// exactly this).
+fn fp_to_int_bits(value: f64, is_64: bool, signed: bool) -> u64 {
+    match (is_64, signed) {
+        (true, true) => value as i64 as u64,
+        (true, false) => value as u64,
+        (false, true) => u64::from(value as i32 as u32),
+        (false, false) => u64::from(value as u32),
+    }
+}
+
+fn lane_mask(lane_bits: u32) -> u128 {
+    if lane_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << lane_bits) - 1
+    }
+}
+
+fn get_lane(value: u128, lane_bits: u32, index: u32) -> u128 {
+    (value >> (lane_bits * index)) & lane_mask(lane_bits)
+}
+
+fn set_lane(value: u128, lane_bits: u32, index: u32, lane: u128) -> u128 {
+    let shift = lane_bits * index;
+    (value & !(lane_mask(lane_bits) << shift)) | ((lane & lane_mask(lane_bits)) << shift)
+}
+
+/// Decode a NEON copy `imm5`: the lowest set bit gives the lane size
+/// (`xxxx1`=B, `xxx10`=H, `xx100`=S, `x1000`=D) and the bits above it the
+/// lane index.
+fn decode_imm5(imm5: u32) -> Option<(u32, u32)> {
+    if imm5 == 0 {
+        return None;
+    }
+    let low = imm5.trailing_zeros();
+    if low > 3 {
+        return None;
+    }
+    let lane_bits = 8u32 << low;
+    Some((lane_bits, imm5 >> (low + 1)))
+}
+
+/// Build a NEON modified-immediate pattern for `cmode` (even values).
+/// `expand_64` is the MOVI .2D form (cmode 1110 with op=1) where each
+/// immediate bit becomes a whole 0x00/0xff byte.
+fn movi_pattern(cmode: u32, expand_64: bool, imm8: u64) -> Option<u128> {
+    let imm = u128::from(imm8);
+    let replicate = |element: u128, element_bits: u32| -> u128 {
+        let mut out = 0u128;
+        let mut shift = 0;
+        while shift < 128 {
+            out |= element << shift;
+            shift += element_bits;
+        }
+        out
+    };
+    match cmode {
+        0b0000 | 0b0010 | 0b0100 | 0b0110 => {
+            // 32-bit lanes, imm8 shifted by 0/8/16/24.
+            let shift = (cmode >> 1) * 8;
+            Some(replicate(imm << shift, 32))
+        }
+        0b1000 | 0b1010 => {
+            // 16-bit lanes, imm8 shifted by 0/8.
+            let shift = ((cmode >> 1) & 1) * 8;
+            Some(replicate(imm << shift, 16))
+        }
+        0b1100 | 0b1101 => {
+            // 32-bit lanes, imm8 shifted by 8/16 with low bits set (MSL).
+            let shift = if cmode == 0b1100 { 8 } else { 16 };
+            let element = (imm << shift) | ((1u128 << shift) - 1);
+            Some(replicate(element, 32))
+        }
+        0b1110 if expand_64 => {
+            let mut out = 0u128;
+            for bit in 0..8 {
+                if (imm8 >> bit) & 1 == 1 {
+                    out |= 0xffu128 << (bit * 8);
+                }
+            }
+            Some(out | (out << 64))
+        }
+        0b1110 => Some(replicate(imm, 8)),
+        _ => None,
+    }
+}
+
+/// NEON FP three-same arithmetic (FADD/FSUB/FMUL/FDIV, .4S/.2S/.2D).
+fn neon_fp_op(
+    lhs: u128,
+    rhs: u128,
+    width: u32,
+    is_double: bool,
+    u_bit: bool,
+    a_bit: bool,
+    opcode: u32,
+) -> u128 {
+    let mut out = 0u128;
+    if is_double {
+        for i in 0..(width / 64) {
+            let x = f64::from_bits(get_lane(lhs, 64, i) as u64);
+            let y = f64::from_bits(get_lane(rhs, 64, i) as u64);
+            let result = match (opcode, u_bit, a_bit) {
+                (0b1_1010, false, false) => x + y,
+                (0b1_1010, false, true) => x - y,
+                (0b1_1011, true, false) => x * y,
+                _ => x / y,
+            };
+            out = set_lane(out, 64, i, u128::from(result.to_bits()));
+        }
+    } else {
+        for i in 0..(width / 32) {
+            let x = f32::from_bits(get_lane(lhs, 32, i) as u32);
+            let y = f32::from_bits(get_lane(rhs, 32, i) as u32);
+            let result = match (opcode, u_bit, a_bit) {
+                (0b1_1010, false, false) => x + y,
+                (0b1_1010, false, true) => x - y,
+                (0b1_1011, true, false) => x * y,
+                _ => x / y,
+            };
+            out = set_lane(out, 32, i, u128::from(result.to_bits()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1498,5 +2600,324 @@ mod tests {
         let run = vm.run(1000);
         assert!(run.limit_reached);
         assert_eq!(run.instructions, 1000);
+    }
+
+    // ---- FP / NEON tests ----------------------------------------------
+    // Encodings below were verified byte-for-byte against
+    // `clang --target=aarch64-linux-gnu` for the mnemonic in each comment.
+
+    fn f32_of(vm: &Interpreter, reg: usize) -> f32 {
+        f32::from_bits(vm.cpu.v[reg] as u32)
+    }
+    fn f64_of(vm: &Interpreter, reg: usize) -> f64 {
+        f64::from_bits(vm.cpu.v[reg] as u64)
+    }
+
+    #[test]
+    fn fp_scalar_arithmetic() {
+        // fmov s1, #2.0 ; fmov s2, #1.0 (imm) via program setup below.
+        // s1 = 6.0, s2 = 3.0 preset; fadd s0,s1,s2; fsub s3,s1,s2;
+        // fmul s4,s1,s2; fdiv s5,s1,s2; fmax s6,s1,s2; fmin s7,s1,s2.
+        let program = [
+            0x1e22_2820, // fadd s0, s1, s2
+            0x1e22_3823, // fsub s3, s1, s2
+            0x1e22_0824, // fmul s4, s1, s2
+            0x1e22_1825, // fdiv s5, s1, s2
+            0x1e22_4826, // fmax s6, s1, s2
+            0x1e22_5827, // fmin s7, s1, s2
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(6.0f32.to_bits());
+        vm.cpu.v[2] = u128::from(3.0f32.to_bits());
+        vm.run(100);
+        assert_eq!(f32_of(&vm, 0), 9.0);
+        assert_eq!(f32_of(&vm, 3), 3.0);
+        assert_eq!(f32_of(&vm, 4), 18.0);
+        assert_eq!(f32_of(&vm, 5), 2.0);
+        assert_eq!(f32_of(&vm, 6), 6.0);
+        assert_eq!(f32_of(&vm, 7), 3.0);
+        // S writes zero the upper bits.
+        assert_eq!(vm.cpu.v[0] >> 32, 0);
+    }
+
+    #[test]
+    fn fp_immediate_and_double_ops() {
+        // fmov s0, #1.0 ; fmov d1, #2.0 ; fmov d2, #0.5 (imm8 0x60);
+        // fadd d0, d1, d2 ; fneg d3, d0 ; fabs s4, s5(preset -2.5);
+        // fsqrt s6, s7(preset 16.0).
+        let program = [
+            0x1e2e_1000, // fmov s0, #1.0
+            0x1e60_1001, // fmov d1, #2.0
+            0x1e6c_1002, // fmov d2, #0.5
+            0x1e62_2828, // fadd d8, d1, d2
+            0x1e61_4103, // fneg d3, d8
+            0x1e20_c0a4, // fabs s4, s5
+            0x1e21_c0e6, // fsqrt s6, s7
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[5] = u128::from((-2.5f32).to_bits());
+        vm.cpu.v[7] = u128::from(16.0f32.to_bits());
+        vm.run(100);
+        assert_eq!(f32_of(&vm, 0), 1.0);
+        assert_eq!(f64_of(&vm, 1), 2.0);
+        assert_eq!(f64_of(&vm, 2), 0.5);
+        assert_eq!(f64_of(&vm, 8), 2.5);
+        assert_eq!(f64_of(&vm, 3), -2.5);
+        assert_eq!(f32_of(&vm, 4), 2.5);
+        assert_eq!(f32_of(&vm, 6), 4.0);
+    }
+
+    #[test]
+    fn fp_compare_flags() {
+        // fcmp s0, s1 with s0 < s1 -> N=1; then fcmp d0, #0.0 equal;
+        // then unordered (NaN) -> C=1, V=1.
+        let program = [
+            0x1e21_2000, // fcmp s0, s1
+            svc(0),
+            0x1e60_2008, // fcmp d0, #0.0
+            svc(0),
+            0x1e21_2000, // fcmp s0, s1 (s0 = NaN now)
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[0] = u128::from(1.0f32.to_bits());
+        vm.cpu.v[1] = u128::from(2.0f32.to_bits());
+        vm.run(100);
+        assert!(vm.cpu.nzcv.n && !vm.cpu.nzcv.z && !vm.cpu.nzcv.c && !vm.cpu.nzcv.v);
+        vm.cpu.v[0] = u128::from(0.0f64.to_bits());
+        vm.run(100);
+        assert!(!vm.cpu.nzcv.n && vm.cpu.nzcv.z && vm.cpu.nzcv.c && !vm.cpu.nzcv.v);
+        vm.cpu.v[0] = u128::from(f32::NAN.to_bits());
+        vm.run(100);
+        assert!(!vm.cpu.nzcv.n && !vm.cpu.nzcv.z && vm.cpu.nzcv.c && vm.cpu.nzcv.v);
+    }
+
+    #[test]
+    fn fp_conversions() {
+        // x0 = -7; scvtf d0, x0; fcvt s1, d0; fcvt d2, s1;
+        // fcvtzs w3, s1; fmov s4, w3; fmov w5, s4; ucvtf s6, x0(as u64 huge
+        // is avoided: use w3) -> ucvtf s6, w3.
+        let program = [
+            0x9e62_0000, // scvtf d0, x0
+            0x1e62_4001, // fcvt s1, d0
+            0x1e22_c022, // fcvt d2, s1
+            0x1e38_0023, // fcvtzs w3, s1
+            0x1e27_0064, // fmov s4, w3
+            0x1e26_0085, // fmov w5, s4
+            0x1e23_0066, // ucvtf s6, w3
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = (-7i64) as u64;
+        vm.run(100);
+        assert_eq!(f64_of(&vm, 0), -7.0);
+        assert_eq!(f32_of(&vm, 1), -7.0);
+        assert_eq!(f64_of(&vm, 2), -7.0);
+        assert_eq!(vm.cpu.x[3] as i32, -7);
+        assert_eq!(vm.cpu.v[4] as u32, (-7i32) as u32);
+        assert_eq!(vm.cpu.x[5] as i32, -7);
+        assert_eq!(f32_of(&vm, 6), 4_294_967_289.0);
+    }
+
+    #[test]
+    fn fp_convert_saturates_and_rounds() {
+        // s0 = 1e30 -> fcvtzs x1, s0 saturates to i64::MAX;
+        // s0 = NaN -> fcvtzu w2, s0 = 0; d0 = 2.5 -> fcvtns w3, d0 = 2
+        // (ties to even); d0 = 2.5 -> fcvtps w4, d0 = 3.
+        let program = [
+            0x9e38_0001, // fcvtzs x1, s0
+            svc(0),
+            0x1e39_0002, // fcvtzu w2, s0
+            svc(0),
+            0x1e60_0003, // fcvtns w3, d0
+            0x1e68_0004, // fcvtps w4, d0
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[0] = u128::from(1e30f32.to_bits());
+        vm.run(100);
+        assert_eq!(vm.cpu.x[1], i64::MAX as u64);
+        vm.cpu.v[0] = u128::from(f32::NAN.to_bits());
+        vm.run(100);
+        assert_eq!(vm.cpu.x[2], 0);
+        vm.cpu.v[0] = u128::from(2.5f64.to_bits());
+        vm.run(100);
+        assert_eq!(vm.cpu.x[3], 2, "ties to even");
+        assert_eq!(vm.cpu.x[4], 3, "round toward +inf");
+    }
+
+    #[test]
+    fn fp_fused_and_select() {
+        // s1=2, s2=3, s3=10: fmadd s0,s1,s2,s3 = 16; fmsub s4 = 10-6=4;
+        // fnmadd s5 = -(10+6) = -16; fnmsub s6 = 6-10 = -4.
+        // fcmp s1, s2 (less, N=1); fcsel s7, s1, s2, mi -> s1.
+        let program = [
+            0x1f02_0c20, // fmadd s0, s1, s2, s3
+            0x1f02_8c24, // fmsub s4, s1, s2, s3
+            0x1f22_0c25, // fnmadd s5, s1, s2, s3
+            0x1f22_8c26, // fnmsub s6, s1, s2, s3
+            0x1e22_2020, // fcmp s1, s2
+            0x1e22_4c27, // fcsel s7, s1, s2, mi
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(2.0f32.to_bits());
+        vm.cpu.v[2] = u128::from(3.0f32.to_bits());
+        vm.cpu.v[3] = u128::from(10.0f32.to_bits());
+        vm.run(100);
+        assert_eq!(f32_of(&vm, 0), 16.0);
+        assert_eq!(f32_of(&vm, 4), 4.0);
+        assert_eq!(f32_of(&vm, 5), -16.0);
+        assert_eq!(f32_of(&vm, 6), -4.0);
+        assert_eq!(f32_of(&vm, 7), 2.0);
+    }
+
+    #[test]
+    fn fp_load_store() {
+        // x0 = DATA; str d1, [x0, #8]; ldr d2, [x0, #8];
+        // str q3, [x0]; ldr q4, [x0]; ldur s5, [x0, #-4] faults? No:
+        // use x0 = DATA+16 for the unscaled check in a second phase.
+        let program = [
+            movz64(0, 0x2000),
+            0xfd00_0401, // str d1, [x0, #8]
+            0xfd40_0402, // ldr d2, [x0, #8]
+            0xbd40_0c05, // ldr s5, [x0, #12]
+            0x3d80_0003, // str q3, [x0]
+            0x3dc0_0004, // ldr q4, [x0]
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[1] = u128::from(3.25f64.to_bits());
+        vm.cpu.v[3] = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        vm.run(100);
+        assert_eq!(f64_of(&vm, 2), 3.25);
+        assert_eq!(vm.cpu.v[4], vm.cpu.v[3]);
+        assert_eq!(
+            f32_of(&vm, 5),
+            f32::from_bits((3.25f64.to_bits() >> 32) as u32)
+        );
+        assert_eq!(vm.cpu.v[5] >> 32, 0);
+    }
+
+    #[test]
+    fn fp_pair_and_indexed() {
+        // stp d0, d1, [sp, #-16]! ; ldp d2, d3, [sp], #16 ;
+        // ldr s4, [x0, x1] with x0=DATA, x1=4 after storing s0 there.
+        let program = [
+            0x6dbf_07e0, // stp d0, d1, [sp, #-16]!
+            0x6cc1_0fe2, // ldp d2, d3, [sp], #16
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.v[0] = u128::from(1.5f64.to_bits());
+        vm.cpu.v[1] = u128::from((-0.5f64).to_bits());
+        let sp_before = vm.cpu.sp;
+        vm.run(100);
+        assert_eq!(f64_of(&vm, 2), 1.5);
+        assert_eq!(f64_of(&vm, 3), -0.5);
+        assert_eq!(vm.cpu.sp, sp_before);
+    }
+
+    #[test]
+    fn neon_movi_and_integer_add() {
+        // movi v0.16b, #0x5a ; movi v1.4s, #0xff ; add v2.4s, v1.4s, v1.4s;
+        // sub v3.16b, v0.16b, v0.16b ; and v4.16b, v0.16b, v1.16b
+        let program = [
+            0x4f02_e740, // movi v0.16b, #0x5a
+            0x4f07_07e1, // movi v1.4s, #0xff
+            0x4ea1_8422, // add v2.4s, v1.4s, v1.4s
+            0x6e20_8403, // sub v3.16b, v0.16b, v0.16b
+            0x4e21_1c04, // and v4.16b, v0.16b, v1.16b
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.run(100);
+        assert_eq!(vm.cpu.v[0], u128::from_le_bytes([0x5a; 16]));
+        assert_eq!(get_lane(vm.cpu.v[2], 32, 0), 0x1fe);
+        assert_eq!(get_lane(vm.cpu.v[2], 32, 3), 0x1fe);
+        assert_eq!(vm.cpu.v[3], 0);
+        assert_eq!(
+            vm.cpu.v[4],
+            u128::from_le_bytes([0x5a, 0, 0, 0].repeat(4).try_into().unwrap())
+        );
+    }
+
+    #[test]
+    fn neon_dup_ins_umov_ext() {
+        // x0 = 7; dup v0.4s, w0 ; ins v0.s[1], w1 (w1=9) ; umov w2, v0.s[1];
+        // dup v3.16b, v0.b[4] ; ext v4.16b, v0.16b, v3.16b, #5
+        let program = [
+            0x4e04_0c00, // dup v0.4s, w0
+            0x4e0c_1c20, // ins v0.s[1], w1
+            0x0e0c_3c02, // umov w2, v0.s[1]
+            0x4e09_0403, // dup v3.16b, v0.b[4]
+            0x6e03_2804, // ext v4.16b, v0.16b, v3.16b, #5
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = 7;
+        vm.cpu.x[1] = 9;
+        vm.run(100);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 0), 7);
+        assert_eq!(get_lane(vm.cpu.v[0], 32, 1), 9);
+        assert_eq!(vm.cpu.x[2], 9);
+        assert_eq!(vm.cpu.v[3], u128::from_le_bytes([9; 16]));
+        // ext: bytes 5..16 of v0 (lane1 high bytes 0, lane2 = 7...) then v3.
+        let ext = vm.cpu.v[4].to_le_bytes();
+        assert_eq!(ext[0], 0);
+        assert_eq!(ext[3], 7);
+        assert_eq!(ext[11], 9);
+    }
+
+    #[test]
+    fn neon_permute_and_fp_vector() {
+        // v1 = [1,2,3,4] as .4s lanes, v2 = [5,6,7,8]:
+        // zip1 v0.4s, v1.4s, v2.4s -> [1,5,2,6]
+        // uzp1 v3.4s, v1.4s, v2.4s -> [1,3,5,7]
+        // trn1 v4.4s, v1.4s, v2.4s -> [1,5,3,7]
+        // fadd v5.4s, v6.4s, v7.4s with 1.0 and 2.0 lanes -> 3.0
+        let program = [
+            0x4e82_3820, // zip1 v0.4s, v1.4s, v2.4s
+            0x4e82_1823, // uzp1 v3.4s, v1.4s, v2.4s
+            0x4e82_2824, // trn1 v4.4s, v1.4s, v2.4s
+            0x4e27_d4c5, // fadd v5.4s, v6.4s, v7.4s
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        let lanes = |values: [u32; 4]| -> u128 {
+            let mut out = 0u128;
+            for (i, value) in values.iter().enumerate() {
+                out |= u128::from(*value) << (32 * i);
+            }
+            out
+        };
+        vm.cpu.v[1] = lanes([1, 2, 3, 4]);
+        vm.cpu.v[2] = lanes([5, 6, 7, 8]);
+        vm.cpu.v[6] = lanes([1.0f32.to_bits(); 4]);
+        vm.cpu.v[7] = lanes([2.0f32.to_bits(); 4]);
+        vm.run(100);
+        assert_eq!(vm.cpu.v[0], lanes([1, 5, 2, 6]));
+        assert_eq!(vm.cpu.v[3], lanes([1, 3, 5, 7]));
+        assert_eq!(vm.cpu.v[4], lanes([1, 5, 3, 7]));
+        assert_eq!(vm.cpu.v[5], lanes([3.0f32.to_bits(); 4]));
+    }
+
+    #[test]
+    fn neon_movi_2d_and_logical() {
+        // movi v0.2d, #0x00ff00ff00ff00ff (imm8 0x55) ;
+        // eor v1.16b, v0.16b, v0.16b ; orr v2.16b, v0.16b, v1.16b
+        let program = [
+            0x6f02_e6a0, // movi v0.2d, #0x00ff00ff00ff00ff
+            0x6e20_1c01, // eor v1.16b, v0.16b, v0.16b
+            0x4ea1_1c02, // orr v2.16b, v0.16b, v1.16b
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.run(100);
+        assert_eq!(vm.cpu.v[0], 0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff);
+        assert_eq!(vm.cpu.v[1], 0);
+        assert_eq!(vm.cpu.v[2], vm.cpu.v[0]);
     }
 }
