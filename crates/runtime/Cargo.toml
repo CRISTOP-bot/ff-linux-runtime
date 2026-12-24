@@ -11,6 +11,9 @@ ff-apk-parser = { path = "../apk-parser" }
 ff-elf-loader = { path = "../elf-loader" }
 ff-aarch64 = { path = "../aarch64" }
 ff-android-compat = { path = "../android-compat" }
+# Already in the workspace lockfile via ff-apk-parser; used for real
+# DEFLATE behind libz compress/deflate/inflate.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

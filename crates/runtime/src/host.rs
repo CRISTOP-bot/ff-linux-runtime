@@ -58,6 +58,21 @@
 //! documented no-op returning success for a valid fd: writes already go
 //! to the host filesystem synchronously through `std::fs`, and we do
 //! not claim durability guarantees beyond that.
+//!
+//! `libandroid` is a host-backed model: `AAssetManager` reads real
+//! `assets/` entries from an APK the host supplied
+//! ([`HostBridge::set_assets_apk`]) or a host directory
+//! ([`HostBridge::set_assets_dir`]); `AConfiguration` is a configurable
+//! value object; `ALooper`/`AInputQueue` deliver events the host
+//! injects ([`HostBridge::inject_looper_event`],
+//! [`HostBridge::inject_touch_event`], [`HostBridge::inject_key_event`])
+//! — there is no real Android event source yet. Audio (OpenSL ES
+//! buffer queues and AAudio) is a *capture* backend: PCM the guest
+//! enqueues/writes is counted and retained for inspection
+//! ([`HostBridge::audio_capture`]) and buffer callbacks fire, but
+//! nothing is played to a device until a PipeWire/ALSA backend lands;
+//! we do not pretend it sounds. `libz` is real: CRC32/Adler32 plus
+//! DEFLATE via `flate2` (already a workspace dependency).
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -785,6 +800,7 @@ pub struct BridgeState {
     stub_by_name: HashMap<String, u64>,
     rand_state: u64,
     signal_handlers: HashMap<i32, u64>,
+    android: AndroidState,
 }
 
 impl Default for BridgeState {
@@ -807,6 +823,7 @@ impl Default for BridgeState {
             // ANSI C example LCG seed; `srand` reseeds. Not cryptographic.
             rand_state: 1,
             signal_handlers: HashMap::new(),
+            android: AndroidState::default(),
         }
     }
 }
@@ -904,7 +921,9 @@ impl HostBridge {
     /// `sysconf`, cooperative `pthread_*` (module docs), `dlopen/dlsym`
     /// over loaded libraries + stubs, and common libc (`snprintf`,
     /// `strtol`, `rand`, `qsort`, ctype, string search...). `pipe` is
-    /// deliberately not registered.
+    /// deliberately not registered. Also `libandroid` (assets,
+    /// configuration, looper, input), OpenSL ES + AAudio capture
+    /// backends and `libz` (module docs).
     #[must_use]
     pub fn with_bionic_defaults() -> Self {
         let mut bridge = Self::new();
@@ -1080,6 +1099,258 @@ impl HostBridge {
             ("signal", builtin_signal),
             ("sigaction", builtin_sigaction),
             ("raise", builtin_raise),
+            // libandroid: assets / configuration / looper / input.
+            ("AAssetManager_fromJava", builtin_asset_manager_from_java),
+            ("AAssetManager_open", builtin_asset_manager_open),
+            ("AAsset_read", builtin_asset_read),
+            ("AAsset_seek", builtin_asset_seek),
+            ("AAsset_seek64", builtin_asset_seek),
+            ("AAsset_getLength", builtin_asset_get_length),
+            ("AAsset_getLength64", builtin_asset_get_length),
+            ("AAsset_getRemainingLength", builtin_asset_get_remaining),
+            ("AAsset_getRemainingLength64", builtin_asset_get_remaining),
+            ("AAsset_getBuffer", builtin_asset_get_buffer),
+            ("AAsset_close", builtin_asset_close),
+            ("AAsset_isAllocated", builtin_asset_is_allocated),
+            ("AAsset_openFileDescriptor", builtin_asset_open_fd),
+            ("AAsset_openFileDescriptor64", builtin_asset_open_fd),
+            ("AConfiguration_new", builtin_config_new),
+            ("AConfiguration_delete", builtin_config_delete),
+            (
+                "AConfiguration_fromAssetManager",
+                builtin_config_from_asset_manager,
+            ),
+            ("AConfiguration_copy", builtin_config_copy),
+            ("AConfiguration_setLanguage", builtin_config_set_language),
+            ("AConfiguration_getLanguage", builtin_config_get_language),
+            ("AConfiguration_setCountry", builtin_config_set_country),
+            ("AConfiguration_getCountry", builtin_config_get_country),
+            ("AConfiguration_setDensity", builtin_config_set_density),
+            ("AConfiguration_getDensity", builtin_config_get_density),
+            (
+                "AConfiguration_setOrientation",
+                builtin_config_set_orientation,
+            ),
+            (
+                "AConfiguration_getOrientation",
+                builtin_config_get_orientation,
+            ),
+            (
+                "AConfiguration_setScreenSize",
+                builtin_config_set_screen_size,
+            ),
+            (
+                "AConfiguration_getScreenSize",
+                builtin_config_get_screen_size,
+            ),
+            (
+                "AConfiguration_setScreenLong",
+                builtin_config_set_screen_long,
+            ),
+            (
+                "AConfiguration_getScreenLong",
+                builtin_config_get_screen_long,
+            ),
+            ("AConfiguration_setSdkVersion", builtin_config_set_sdk),
+            ("AConfiguration_getSdkVersion", builtin_config_get_sdk),
+            ("AConfiguration_setMcc", builtin_config_set_mcc),
+            ("AConfiguration_getMcc", builtin_config_get_mcc),
+            ("AConfiguration_setMnc", builtin_config_set_mnc),
+            ("AConfiguration_getMnc", builtin_config_get_mnc),
+            ("ALooper_prepare", builtin_looper_prepare),
+            ("ALooper_forThread", builtin_looper_for_thread),
+            ("ALooper_acquire", builtin_looper_acquire),
+            ("ALooper_release", builtin_looper_release),
+            ("ALooper_pollOnce", builtin_looper_poll),
+            ("ALooper_pollAll", builtin_looper_poll),
+            ("ALooper_addFd", builtin_looper_add_fd),
+            ("ALooper_removeFd", builtin_looper_remove_fd),
+            ("ALooper_wake", builtin_looper_wake),
+            ("AInputQueue_attachLooper", builtin_input_attach_looper),
+            ("AInputQueue_detachLooper", builtin_input_detach_looper),
+            ("AInputQueue_hasEvents", builtin_input_has_events),
+            ("AInputQueue_getEvent", builtin_input_get_event),
+            ("AInputQueue_preDispatchEvent", builtin_input_pre_dispatch),
+            ("AInputQueue_finishEvent", builtin_input_finish_event),
+            ("AInputEvent_getType", builtin_input_event_type),
+            ("AInputEvent_getDeviceId", builtin_input_event_device),
+            ("AInputEvent_getSource", builtin_input_event_source),
+            ("AKeyEvent_getAction", builtin_key_action),
+            ("AKeyEvent_getKeyCode", builtin_key_code),
+            ("AKeyEvent_getMetaState", builtin_key_meta),
+            ("AKeyEvent_getRepeatCount", builtin_key_repeat),
+            ("AKeyEvent_getDownTime", builtin_event_down_time),
+            ("AKeyEvent_getEventTime", builtin_event_time),
+            ("AMotionEvent_getAction", builtin_motion_action),
+            ("AMotionEvent_getPointerCount", builtin_motion_pointer_count),
+            ("AMotionEvent_getPointerId", builtin_motion_pointer_id),
+            ("AMotionEvent_getX", builtin_motion_x),
+            ("AMotionEvent_getY", builtin_motion_y),
+            ("AMotionEvent_getRawX", builtin_motion_x),
+            ("AMotionEvent_getRawY", builtin_motion_y),
+            ("AMotionEvent_getPressure", builtin_motion_pressure),
+            ("AMotionEvent_getSize", builtin_motion_size),
+            ("AMotionEvent_getDownTime", builtin_event_down_time),
+            ("AMotionEvent_getEventTime", builtin_event_time),
+            // OpenSL ES capture backend. IID symbols are never called;
+            // their stub addresses identify interfaces in GetInterface.
+            ("slCreateEngine", builtin_sl_create_engine),
+            ("SL_IID_ENGINE", builtin_iid_marker),
+            ("SL_IID_PLAY", builtin_iid_marker),
+            ("SL_IID_BUFFERQUEUE", builtin_iid_marker),
+            ("SL_IID_ANDROIDSIMPLEBUFFERQUEUE", builtin_iid_marker),
+            ("SL_IID_VOLUME", builtin_iid_marker),
+            ("SL_IID_RECORD", builtin_iid_marker),
+            ("sl_object_realize", builtin_sl_object_realize),
+            ("sl_object_resume", builtin_sl_object_resume),
+            ("sl_object_get_state", builtin_sl_object_get_state),
+            ("sl_object_get_interface", builtin_sl_object_get_interface),
+            (
+                "sl_object_register_callback",
+                builtin_sl_object_register_callback,
+            ),
+            ("sl_object_abort_async", builtin_sl_object_abort_async),
+            ("sl_object_destroy", builtin_sl_object_destroy),
+            ("sl_object_set_priority", builtin_sl_object_set_priority),
+            ("sl_object_get_priority", builtin_sl_object_get_priority),
+            ("sl_object_set_loss_of_control", builtin_sl_object_set_loss),
+            (
+                "sl_engine_create_audio_player",
+                builtin_sl_create_audio_player,
+            ),
+            ("sl_engine_create_output_mix", builtin_sl_create_output_mix),
+            ("sl_engine_unsupported", builtin_sl_unsupported),
+            ("sl_play_set_state", builtin_sl_play_set_state),
+            ("sl_play_get_state", builtin_sl_play_get_state),
+            ("sl_play_get_duration", builtin_sl_play_get_duration),
+            ("sl_play_get_position", builtin_sl_play_get_position),
+            (
+                "sl_play_register_callback",
+                builtin_sl_play_register_callback,
+            ),
+            (
+                "sl_play_set_callback_mask",
+                builtin_sl_play_set_callback_mask,
+            ),
+            (
+                "sl_play_get_callback_mask",
+                builtin_sl_play_get_callback_mask,
+            ),
+            ("sl_play_set_marker", builtin_sl_play_set_marker),
+            ("sl_play_clear_marker", builtin_sl_play_clear_marker),
+            ("sl_play_get_marker", builtin_sl_play_get_marker),
+            (
+                "sl_play_set_position_period",
+                builtin_sl_play_set_position_period,
+            ),
+            (
+                "sl_play_get_position_period",
+                builtin_sl_play_get_position_period,
+            ),
+            ("sl_buffer_queue_enqueue", builtin_sl_bq_enqueue),
+            ("sl_buffer_queue_clear", builtin_sl_bq_clear),
+            ("sl_buffer_queue_get_state", builtin_sl_bq_get_state),
+            (
+                "sl_buffer_queue_register_callback",
+                builtin_sl_bq_register_callback,
+            ),
+            ("sl_volume_set_level", builtin_sl_volume_set_level),
+            ("sl_volume_get_level", builtin_sl_volume_get_level),
+            ("sl_volume_get_max", builtin_sl_volume_get_max),
+            ("sl_volume_set_mute", builtin_sl_volume_set_mute),
+            ("sl_volume_get_mute", builtin_sl_volume_get_mute),
+            ("sl_volume_enable_stereo", builtin_sl_volume_enable_stereo),
+            ("sl_volume_is_stereo", builtin_sl_volume_is_stereo),
+            ("sl_volume_set_stereo", builtin_sl_volume_set_stereo),
+            ("sl_volume_get_stereo", builtin_sl_volume_get_stereo),
+            // AAudio capture backend.
+            ("AAudio_createStreamBuilder", builtin_aaudio_create_builder),
+            (
+                "AAudioStreamBuilder_setDirection",
+                builtin_aaudio_set_direction,
+            ),
+            ("AAudioStreamBuilder_setFormat", builtin_aaudio_set_format),
+            (
+                "AAudioStreamBuilder_setSampleRate",
+                builtin_aaudio_set_sample_rate,
+            ),
+            (
+                "AAudioStreamBuilder_setChannelCount",
+                builtin_aaudio_set_channels,
+            ),
+            (
+                "AAudioStreamBuilder_setSharingMode",
+                builtin_aaudio_set_noop,
+            ),
+            (
+                "AAudioStreamBuilder_setPerformanceMode",
+                builtin_aaudio_set_noop,
+            ),
+            (
+                "AAudioStreamBuilder_setBufferCapacityInFrames",
+                builtin_aaudio_set_noop,
+            ),
+            (
+                "AAudioStreamBuilder_setFramesPerDataCallback",
+                builtin_aaudio_set_noop,
+            ),
+            (
+                "AAudioStreamBuilder_setDataCallback",
+                builtin_aaudio_set_data_callback,
+            ),
+            (
+                "AAudioStreamBuilder_setErrorCallback",
+                builtin_aaudio_set_noop,
+            ),
+            ("AAudioStreamBuilder_openStream", builtin_aaudio_open_stream),
+            ("AAudioStreamBuilder_delete", builtin_aaudio_delete_builder),
+            ("AAudioStream_write", builtin_aaudio_write),
+            ("AAudioStream_read", builtin_aaudio_read),
+            ("AAudioStream_requestStart", builtin_aaudio_request_start),
+            ("AAudioStream_requestPause", builtin_aaudio_request_pause),
+            ("AAudioStream_requestFlush", builtin_aaudio_request_flush),
+            ("AAudioStream_requestStop", builtin_aaudio_request_stop),
+            ("AAudioStream_close", builtin_aaudio_close),
+            ("AAudioStream_getState", builtin_aaudio_get_state),
+            ("AAudioStream_getSampleRate", builtin_aaudio_get_sample_rate),
+            ("AAudioStream_getChannelCount", builtin_aaudio_get_channels),
+            ("AAudioStream_getFormat", builtin_aaudio_get_format),
+            (
+                "AAudioStream_getBufferCapacityInFrames",
+                builtin_aaudio_get_capacity,
+            ),
+            (
+                "AAudioStream_getBufferSizeInFrames",
+                builtin_aaudio_get_capacity,
+            ),
+            ("AAudioStream_getFramesPerBurst", builtin_aaudio_get_burst),
+            (
+                "AAudioStream_getFramesWritten",
+                builtin_aaudio_get_frames_written,
+            ),
+            ("AAudioStream_getFramesRead", builtin_aaudio_get_frames_read),
+            ("AAudioStream_waitForStateChange", builtin_aaudio_wait_state),
+            // libz.
+            ("crc32", builtin_crc32),
+            ("crc32_combine", builtin_crc32_combine),
+            ("adler32", builtin_adler32),
+            ("adler32_combine", builtin_adler32_combine),
+            ("compress", builtin_compress),
+            ("compress2", builtin_compress2),
+            ("compressBound", builtin_compress_bound),
+            ("uncompress", builtin_uncompress),
+            ("deflateInit_", builtin_deflate_init),
+            ("deflateInit2_", builtin_deflate_init2),
+            ("deflate", builtin_deflate),
+            ("deflateEnd", builtin_deflate_end),
+            ("deflateReset", builtin_deflate_reset),
+            ("inflateInit_", builtin_inflate_init),
+            ("inflateInit2_", builtin_inflate_init2),
+            ("inflate", builtin_inflate),
+            ("inflateEnd", builtin_inflate_end),
+            ("inflateReset", builtin_inflate_reset),
+            ("zlibVersion", builtin_zlib_version),
+            ("zError", builtin_zerror),
         ];
         for (name, handler) in builtins {
             // Fresh bridge: registration cannot fail.
@@ -1167,6 +1438,144 @@ impl HostBridge {
     /// Queue bytes for guest reads on fd 0.
     pub fn push_stdin(&mut self, bytes: &[u8]) {
         self.files.push_stdin(bytes);
+    }
+
+    /// Supply the APK whose `assets/` entries back `AAssetManager`
+    /// (parsed with `ff-apk-parser`; entries are extracted host-side,
+    /// unsafe paths skipped). Replaces any previous asset source.
+    pub fn set_assets_apk(&mut self, apk_bytes: Vec<u8>) -> HostResult<usize> {
+        let archive = ff_apk_parser::ApkArchive::from_bytes(apk_bytes)
+            .map_err(|error| HostError::new(format!("asset APK: {error}")))?;
+        let mut assets = HashMap::new();
+        for entry in archive.entries() {
+            if entry.is_directory() || entry.has_unsafe_path() {
+                continue;
+            }
+            if let Some(name) = entry.name.strip_prefix("assets/") {
+                if !name.is_empty() {
+                    let data = archive.extract_entry(entry).map_err(|error| {
+                        HostError::new(format!("asset {}: {error}", entry.name))
+                    })?;
+                    assets.insert(name.to_owned(), data);
+                }
+            }
+        }
+        let count = assets.len();
+        self.state.android.assets = assets;
+        Ok(count)
+    }
+
+    /// Supply a host directory whose files (recursively, `/`-separated
+    /// relative names) back `AAssetManager`.
+    pub fn set_assets_dir(&mut self, root: impl AsRef<Path>) -> HostResult<usize> {
+        fn walk(dir: &Path, base: &Path, out: &mut HashMap<String, Vec<u8>>) -> HostResult<()> {
+            for entry in fs::read_dir(dir).map_err(|e| HostError::new(e.to_string()))? {
+                let entry = entry.map_err(|e| HostError::new(e.to_string()))?;
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, base, out)?;
+                } else if let Ok(relative) = path.strip_prefix(base) {
+                    let name = relative
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.insert(
+                        name,
+                        fs::read(&path).map_err(|e| HostError::new(e.to_string()))?,
+                    );
+                }
+            }
+            Ok(())
+        }
+        let root = root.as_ref();
+        let mut assets = HashMap::new();
+        walk(root, root, &mut assets)?;
+        let count = assets.len();
+        self.state.android.assets = assets;
+        Ok(count)
+    }
+
+    /// Asset names currently available to `AAssetManager_open`.
+    #[must_use]
+    pub fn asset_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .state
+            .android
+            .assets
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Set the model `AConfiguration` values (defaults: en/US,
+    /// 320 dpi, portrait, normal screen, SDK 34).
+    pub fn set_configuration(&mut self, config: GuestConfiguration) {
+        self.state.android.configuration = config;
+    }
+
+    #[must_use]
+    pub fn configuration(&self) -> &GuestConfiguration {
+        &self.state.android.configuration
+    }
+
+    /// Queue an `ALooper` event for the next `pollOnce`/`pollAll`.
+    pub fn inject_looper_event(&mut self, ident: i32, fd: i32, events: i32, data: u64) {
+        self.state.android.looper_events.push_back(LooperEvent {
+            ident,
+            fd,
+            events,
+            data,
+        });
+    }
+
+    /// Queue a touch event for `AInputQueue_getEvent` (action uses
+    /// `AMOTION_EVENT_ACTION_*` values: 0 down, 1 up, 2 move).
+    pub fn inject_touch_event(&mut self, action: i32, x: f32, y: f32, pointer_id: i32) {
+        let now = self.state.android.next_event_time();
+        self.state.android.input_events.push_back(GuestInputEvent {
+            kind: AINPUT_EVENT_TYPE_MOTION,
+            action,
+            x,
+            y,
+            pointer_id,
+            key_code: 0,
+            meta_state: 0,
+            repeat_count: 0,
+            down_time: now,
+            event_time: now,
+        });
+    }
+
+    /// Queue a key event (action: 0 down, 1 up; Android key codes).
+    pub fn inject_key_event(&mut self, action: i32, key_code: i32, meta_state: i32) {
+        let now = self.state.android.next_event_time();
+        self.state.android.input_events.push_back(GuestInputEvent {
+            kind: AINPUT_EVENT_TYPE_KEY,
+            action,
+            x: 0.0,
+            y: 0.0,
+            pointer_id: 0,
+            key_code,
+            meta_state,
+            repeat_count: 0,
+            down_time: now,
+            event_time: now,
+        });
+    }
+
+    /// Input events queued but not yet consumed by the guest.
+    #[must_use]
+    pub fn pending_input_events(&self) -> usize {
+        self.state.android.input_events.len()
+    }
+
+    /// PCM captured by the OpenSL ES / AAudio capture backends.
+    #[must_use]
+    pub fn audio_capture(&self) -> &AudioCapture {
+        &self.state.android.audio
     }
 
     /// Cooperative-threading / dlopen state (diagnostics).
@@ -3743,6 +4152,2371 @@ fn builtin_raise(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// libandroid model, OpenSL ES / AAudio capture backends, libz.
+// See module docs for what is real vs modelled. Handles handed to the
+// guest are heap allocations used as opaque tokens; host-side maps key
+// on their addresses, so a forged handle simply misses the map.
+// ---------------------------------------------------------------------------
+
+/// `AINPUT_EVENT_TYPE_KEY`.
+pub const AINPUT_EVENT_TYPE_KEY: i32 = 1;
+/// `AINPUT_EVENT_TYPE_MOTION`.
+pub const AINPUT_EVENT_TYPE_MOTION: i32 = 2;
+
+/// Model `AConfiguration` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestConfiguration {
+    pub language: String,
+    pub country: String,
+    /// Density in dpi (`ACONFIGURATION_DENSITY_*` scale).
+    pub density: i32,
+    /// 1 = portrait, 2 = landscape (`ACONFIGURATION_ORIENTATION_*`).
+    pub orientation: i32,
+    /// 1 small, 2 normal, 3 large, 4 xlarge.
+    pub screen_size: i32,
+    /// 1 = long, 2 = not long.
+    pub screen_long: i32,
+    pub sdk_version: i32,
+    pub mcc: i32,
+    pub mnc: i32,
+}
+
+impl Default for GuestConfiguration {
+    fn default() -> Self {
+        Self {
+            language: "en".into(),
+            country: "US".into(),
+            density: 320,
+            orientation: 1,
+            screen_size: 2,
+            screen_long: 2,
+            sdk_version: 34,
+            mcc: 0,
+            mnc: 0,
+        }
+    }
+}
+
+/// PCM captured by the audio backends (nothing is played; see module
+/// docs). `pcm` retains the most recent bytes up to a bound so a long
+/// session cannot grow host memory without limit; counters are exact.
+#[derive(Debug, Default)]
+pub struct AudioCapture {
+    pcm: Vec<u8>,
+    bytes_captured: u64,
+    frames_captured: u64,
+    buffers_captured: u64,
+    sample_rate: i32,
+    channel_count: i32,
+    format: i32,
+}
+
+const AUDIO_CAPTURE_RETAIN: usize = 4 * 1024 * 1024;
+
+impl AudioCapture {
+    #[must_use]
+    pub fn pcm(&self) -> &[u8] {
+        &self.pcm
+    }
+    #[must_use]
+    pub fn bytes_captured(&self) -> u64 {
+        self.bytes_captured
+    }
+    #[must_use]
+    pub fn frames_captured(&self) -> u64 {
+        self.frames_captured
+    }
+    #[must_use]
+    pub fn buffers_captured(&self) -> u64 {
+        self.buffers_captured
+    }
+    #[must_use]
+    pub fn sample_rate(&self) -> i32 {
+        self.sample_rate
+    }
+    #[must_use]
+    pub fn channel_count(&self) -> i32 {
+        self.channel_count
+    }
+    /// AAudio format enum (1 = PCM I16, 2 = PCM float, 3 = PCM I24
+    /// packed, 4 = PCM I32) or OpenSL bits-per-sample mapped onto it.
+    #[must_use]
+    pub fn format(&self) -> i32 {
+        self.format
+    }
+
+    fn capture(&mut self, bytes: &[u8], frame_bytes: usize) {
+        self.bytes_captured += bytes.len() as u64;
+        self.buffers_captured += 1;
+        if let Some(frames) = bytes.len().checked_div(frame_bytes) {
+            self.frames_captured += frames as u64;
+        }
+        self.pcm.extend_from_slice(bytes);
+        if self.pcm.len() > AUDIO_CAPTURE_RETAIN {
+            let drop = self.pcm.len() - AUDIO_CAPTURE_RETAIN;
+            self.pcm.drain(..drop);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OpenAsset {
+    data: Vec<u8>,
+    pos: usize,
+    buffer: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LooperEvent {
+    ident: i32,
+    fd: i32,
+    events: i32,
+    data: u64,
+}
+
+#[derive(Debug, Default)]
+struct LooperState {
+    /// fd -> (ident, callback, data) from `ALooper_addFd`.
+    fds: HashMap<i32, (i32, u64, u64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GuestInputEvent {
+    kind: i32,
+    action: i32,
+    x: f32,
+    y: f32,
+    pointer_id: i32,
+    key_code: i32,
+    meta_state: i32,
+    repeat_count: i32,
+    down_time: i64,
+    event_time: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlObjectKind {
+    Engine,
+    OutputMix,
+    Player,
+}
+
+#[derive(Debug)]
+struct SlObject {
+    kind: SlObjectKind,
+    realized: bool,
+    play_state: u32,
+    volume_level: i32,
+    muted: bool,
+    stereo_enabled: bool,
+    stereo_position: i32,
+    sample_rate: i32,
+    channel_count: i32,
+    bits_per_sample: i32,
+    buffer_queue_callback: u64,
+    buffer_queue_context: u64,
+    play_callback: u64,
+    play_context: u64,
+    play_callback_mask: u32,
+    marker_position: u32,
+    position_period: u32,
+    priority: i32,
+    /// interface name -> guest interface pointer (vtable holder).
+    interfaces: HashMap<String, u64>,
+}
+
+impl SlObject {
+    fn new(kind: SlObjectKind) -> Self {
+        Self {
+            kind,
+            realized: false,
+            play_state: 1, // SL_PLAYSTATE_STOPPED
+            volume_level: 0,
+            muted: false,
+            stereo_enabled: false,
+            stereo_position: 0,
+            sample_rate: 0,
+            channel_count: 0,
+            bits_per_sample: 0,
+            buffer_queue_callback: 0,
+            buffer_queue_context: 0,
+            play_callback: 0,
+            play_context: 0,
+            play_callback_mask: 0,
+            marker_position: 0,
+            position_period: 0,
+            priority: 0,
+            interfaces: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AAudioBuilder {
+    direction: i32,
+    format: i32,
+    sample_rate: i32,
+    channel_count: i32,
+    data_callback: u64,
+    data_context: u64,
+}
+
+impl Default for AAudioBuilder {
+    fn default() -> Self {
+        Self {
+            direction: 0, // AAUDIO_DIRECTION_OUTPUT
+            format: 1,    // AAUDIO_FORMAT_PCM_I16
+            sample_rate: 48_000,
+            channel_count: 2,
+            data_callback: 0,
+            data_context: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AAudioStreamState {
+    builder: AAudioBuilder,
+    /// AAUDIO_STREAM_STATE_* (2 open, 4 started, 6 paused, 8 stopped,
+    /// 11 closed).
+    state: i32,
+    frames_written: i64,
+    frames_read: i64,
+}
+
+enum ZState {
+    Deflate(Box<flate2::Compress>),
+    Inflate(Box<flate2::Decompress>),
+}
+
+impl fmt::Debug for ZState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Deflate(_) => "ZState::Deflate",
+            Self::Inflate(_) => "ZState::Inflate",
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct AndroidState {
+    assets: HashMap<String, Vec<u8>>,
+    asset_managers: std::collections::HashSet<u64>,
+    open_assets: HashMap<u64, OpenAsset>,
+    configurations: HashMap<u64, GuestConfiguration>,
+    configuration: GuestConfiguration,
+    loopers: HashMap<u64, LooperState>,
+    thread_looper: u64,
+    looper_events: VecDeque<LooperEvent>,
+    looper_wake: bool,
+    /// input queue handle -> attached looper handle.
+    input_queues: HashMap<u64, Option<u64>>,
+    input_events: VecDeque<GuestInputEvent>,
+    live_input_events: HashMap<u64, GuestInputEvent>,
+    event_clock_ms: i64,
+    sl_objects: HashMap<u64, SlObject>,
+    /// interface pointer -> (object handle, interface name).
+    sl_interfaces: HashMap<u64, (u64, String)>,
+    aaudio_builders: HashMap<u64, AAudioBuilder>,
+    aaudio_streams: HashMap<u64, AAudioStreamState>,
+    audio: AudioCapture,
+    z_streams: HashMap<u64, ZState>,
+    zlib_version_ptr: u64,
+    zerror_ptrs: HashMap<i32, u64>,
+}
+
+impl AndroidState {
+    fn next_event_time(&mut self) -> i64 {
+        self.event_clock_ms += 16;
+        self.event_clock_ms
+    }
+}
+
+/// Allocate a zeroed guest heap block used as an opaque handle token.
+fn alloc_handle(context: &mut HostContext<'_>, size: usize) -> HostResult<u64> {
+    let address = context
+        .heap
+        .alloc(size.max(16))
+        .ok_or_else(|| HostError::new("guest heap exhausted allocating handle"))?;
+    context.write_bytes(address, &vec![0u8; size.max(16)])?;
+    Ok(address)
+}
+
+fn read_u32(context: &HostContext<'_>, address: u64) -> HostResult<u32> {
+    Ok(context.memory.read_int(address, 4)? as u32)
+}
+
+fn write_u32(context: &mut HostContext<'_>, address: u64, value: u32) -> HostResult<()> {
+    context.memory.write_int(address, 4, u64::from(value))?;
+    Ok(())
+}
+
+fn write_i32(context: &mut HostContext<'_>, address: u64, value: i32) -> HostResult<()> {
+    write_u32(context, address, value as u32)
+}
+
+fn write_u64(context: &mut HostContext<'_>, address: u64, value: u64) -> HostResult<()> {
+    context.memory.write_int(address, 8, value)?;
+    Ok(())
+}
+
+// --- AAssetManager / AAsset -------------------------------------------------
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_manager_from_java(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (env, assetManager jobject) — the Java object is a model handle
+    // in this runtime; the manager reads the host-supplied asset set.
+    let handle = alloc_handle(context, 16)?;
+    context.state.android.asset_managers.insert(handle);
+    Ok(handle.into())
+}
+
+fn builtin_asset_manager_open(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let manager = context.arg(0);
+    if !context.state.android.asset_managers.contains(&manager) {
+        return Ok(0u64.into());
+    }
+    let name = context.read_cstring_lossy(context.arg(1))?;
+    // Android asset names are relative to assets/; tolerate a leading
+    // slash or an explicit assets/ prefix from guest code.
+    let key = name
+        .trim_start_matches('/')
+        .strip_prefix("assets/")
+        .unwrap_or_else(|| name.trim_start_matches('/'))
+        .to_owned();
+    let Some(data) = context.state.android.assets.get(&key).cloned() else {
+        return Ok(0u64.into());
+    };
+    let handle = alloc_handle(context, 16)?;
+    context.state.android.open_assets.insert(
+        handle,
+        OpenAsset {
+            data,
+            pos: 0,
+            buffer: 0,
+        },
+    );
+    Ok(handle.into())
+}
+
+fn builtin_asset_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (handle, dst, count) = (context.arg(0), context.arg(1), context.arg(2) as usize);
+    let Some(asset) = context.state.android.open_assets.get_mut(&handle) else {
+        return Ok((-1i64).into());
+    };
+    let available = asset.data.len().saturating_sub(asset.pos);
+    let take = available.min(count);
+    let bytes = asset.data[asset.pos..asset.pos + take].to_vec();
+    asset.pos += take;
+    if take > 0 {
+        context.write_bytes(dst, &bytes)?;
+    }
+    Ok((take as i64).into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_asset_seek(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let handle = context.arg(0);
+    let offset = context.arg(1) as i64;
+    let whence = context.arg(2) as i32;
+    let Some(asset) = context.state.android.open_assets.get_mut(&handle) else {
+        return Ok((-1i64).into());
+    };
+    let base = match whence {
+        0 => 0i64,                    // SEEK_SET
+        1 => asset.pos as i64,        // SEEK_CUR
+        2 => asset.data.len() as i64, // SEEK_END
+        _ => return Ok((-1i64).into()),
+    };
+    let target = base + offset;
+    if target < 0 || target > asset.data.len() as i64 {
+        return Ok((-1i64).into());
+    }
+    asset.pos = target as usize;
+    Ok(target.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_get_length(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let length = context
+        .state
+        .android
+        .open_assets
+        .get(&context.arg(0))
+        .map_or(-1, |asset| asset.data.len() as i64);
+    Ok(length.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_get_remaining(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let remaining = context
+        .state
+        .android
+        .open_assets
+        .get(&context.arg(0))
+        .map_or(-1, |asset| (asset.data.len() - asset.pos) as i64);
+    Ok(remaining.into())
+}
+
+fn builtin_asset_get_buffer(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let handle = context.arg(0);
+    let Some(asset) = context.state.android.open_assets.get(&handle) else {
+        return Ok(0u64.into());
+    };
+    if asset.buffer != 0 {
+        return Ok(asset.buffer.into());
+    }
+    let data = asset.data.clone();
+    let buffer = alloc_handle(context, data.len().max(16))?;
+    if !data.is_empty() {
+        context.write_bytes(buffer, &data)?;
+    }
+    if let Some(asset) = context.state.android.open_assets.get_mut(&handle) {
+        asset.buffer = buffer;
+    }
+    Ok(buffer.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_close(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if let Some(asset) = context.state.android.open_assets.remove(&context.arg(0)) {
+        if asset.buffer != 0 {
+            context.heap.free(asset.buffer);
+        }
+        context.heap.free(context.arg(0));
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_is_allocated(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Assets are materialised host-side, so the buffer form is always
+    // available once opened.
+    let allocated = context
+        .state
+        .android
+        .open_assets
+        .contains_key(&context.arg(0));
+    Ok(u64::from(allocated).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_asset_open_fd(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // No real fd backs an in-memory asset; report failure honestly
+    // (guest code falls back to AAsset_read).
+    Ok((-1i64).into())
+}
+
+// --- AConfiguration -----------------------------------------------------------
+
+fn config_mut<'a>(
+    context: &'a mut HostContext<'_>,
+    handle: u64,
+) -> Option<&'a mut GuestConfiguration> {
+    context.state.android.configurations.get_mut(&handle)
+}
+
+fn builtin_config_new(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let handle = alloc_handle(context, 16)?;
+    let config = context.state.android.configuration.clone();
+    context.state.android.configurations.insert(handle, config);
+    Ok(handle.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_config_delete(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context
+        .state
+        .android
+        .configurations
+        .remove(&context.arg(0))
+        .is_some()
+    {
+        context.heap.free(context.arg(0));
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_config_from_asset_manager(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (config, assetManager): refresh the config from current model values.
+    let handle = context.arg(0);
+    let current = context.state.android.configuration.clone();
+    if let Some(config) = config_mut(context, handle) {
+        *config = current;
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_config_copy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (dst, src) = (context.arg(0), context.arg(1));
+    if let Some(config) = context.state.android.configurations.get(&src).cloned() {
+        if let Some(target) = config_mut(context, dst) {
+            *target = config;
+        }
+    }
+    Ok(0u64.into())
+}
+
+fn config_set_string(context: &mut HostContext<'_>, language: bool) -> HostResult<HostReturn> {
+    let handle = context.arg(0);
+    let value = context.read_cstring_lossy(context.arg(1))?;
+    if let Some(config) = config_mut(context, handle) {
+        if language {
+            config.language = value;
+        } else {
+            config.country = value;
+        }
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_config_set_language(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    config_set_string(context, true)
+}
+
+fn builtin_config_set_country(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    config_set_string(context, false)
+}
+
+fn config_get_string(context: &mut HostContext<'_>, language: bool) -> HostResult<HostReturn> {
+    // AConfiguration_getLanguage writes exactly 2 chars (no NUL).
+    let handle = context.arg(0);
+    let out = context.arg(1);
+    let value = context
+        .state
+        .android
+        .configurations
+        .get(&handle)
+        .map(|config| {
+            if language {
+                config.language.clone()
+            } else {
+                config.country.clone()
+            }
+        })
+        .unwrap_or_default();
+    let mut bytes = [0u8; 2];
+    for (slot, byte) in bytes.iter_mut().zip(value.bytes()) {
+        *slot = byte;
+    }
+    context.write_bytes(out, &bytes)?;
+    Ok(0u64.into())
+}
+
+fn builtin_config_get_language(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    config_get_string(context, true)
+}
+
+fn builtin_config_get_country(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    config_get_string(context, false)
+}
+
+macro_rules! config_accessors {
+    ($set:ident, $get:ident, $field:ident) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $set(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = context.arg(1) as i32;
+            if let Some(config) = config_mut(context, context.arg(0)) {
+                config.$field = value;
+            }
+            Ok(0u64.into())
+        }
+        #[allow(clippy::unnecessary_wraps)]
+        fn $get(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = context
+                .state
+                .android
+                .configurations
+                .get(&context.arg(0))
+                .map_or(0, |config| config.$field);
+            Ok(i64::from(value).into())
+        }
+    };
+}
+
+config_accessors!(
+    builtin_config_set_density,
+    builtin_config_get_density,
+    density
+);
+config_accessors!(
+    builtin_config_set_orientation,
+    builtin_config_get_orientation,
+    orientation
+);
+config_accessors!(
+    builtin_config_set_screen_size,
+    builtin_config_get_screen_size,
+    screen_size
+);
+config_accessors!(
+    builtin_config_set_screen_long,
+    builtin_config_get_screen_long,
+    screen_long
+);
+config_accessors!(builtin_config_set_sdk, builtin_config_get_sdk, sdk_version);
+config_accessors!(builtin_config_set_mcc, builtin_config_get_mcc, mcc);
+config_accessors!(builtin_config_set_mnc, builtin_config_get_mnc, mnc);
+
+// --- ALooper ------------------------------------------------------------------
+
+fn builtin_looper_prepare(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.state.android.thread_looper != 0 {
+        return Ok(context.state.android.thread_looper.into());
+    }
+    let handle = alloc_handle(context, 16)?;
+    context
+        .state
+        .android
+        .loopers
+        .insert(handle, LooperState::default());
+    context.state.android.thread_looper = handle;
+    Ok(handle.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_for_thread(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(context.state.android.thread_looper.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_acquire(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_release(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into())
+}
+
+fn builtin_looper_poll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (timeoutMillis, outFd, outEvents, outData). No real waiting: the
+    // queue is host-injected, so an empty queue is an immediate
+    // ALOOPER_POLL_TIMEOUT (-3) instead of a fake sleep.
+    let (out_fd, out_events, out_data) = (context.arg(1), context.arg(2), context.arg(3));
+    if context.state.android.looper_wake {
+        context.state.android.looper_wake = false;
+        return Ok((-1i64).into()); // ALOOPER_POLL_WAKE
+    }
+    let Some(event) = context.state.android.looper_events.pop_front() else {
+        return Ok((-3i64).into()); // ALOOPER_POLL_TIMEOUT
+    };
+    // Registered fd callback? Invoke it and report ALOOPER_POLL_CALLBACK.
+    let callback = context
+        .state
+        .android
+        .loopers
+        .values()
+        .find_map(|looper| looper.fds.get(&event.fd).copied());
+    if let Some((_, callback, data)) = callback {
+        if callback != 0 {
+            let keep = context.call_guest(
+                callback,
+                [
+                    i64::from(event.fd) as u64,
+                    i64::from(event.events) as u64,
+                    data,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )?;
+            if keep == 0 {
+                for looper in context.state.android.loopers.values_mut() {
+                    looper.fds.remove(&event.fd);
+                }
+            }
+            return Ok((-2i64).into()); // ALOOPER_POLL_CALLBACK
+        }
+    }
+    if out_fd != 0 {
+        write_i32(context, out_fd, event.fd)?;
+    }
+    if out_events != 0 {
+        write_i32(context, out_events, event.events)?;
+    }
+    if out_data != 0 {
+        write_u64(context, out_data, event.data)?;
+    }
+    Ok(i64::from(event.ident).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_add_fd(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (looper, fd, ident, events, callback, data)
+    let looper = context.arg(0);
+    let fd = context.arg(1) as i32;
+    let ident = context.arg(2) as i32;
+    let callback = context.arg(4);
+    let data = context.arg(5);
+    if let Some(state) = context.state.android.loopers.get_mut(&looper) {
+        state.fds.insert(fd, (ident, callback, data));
+        Ok(1u64.into())
+    } else {
+        Ok(0u64.into())
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_remove_fd(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let looper = context.arg(0);
+    let fd = context.arg(1) as i32;
+    let removed = context
+        .state
+        .android
+        .loopers
+        .get_mut(&looper)
+        .is_some_and(|state| state.fds.remove(&fd).is_some());
+    Ok(u64::from(removed).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_looper_wake(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.android.looper_wake = true;
+    Ok(0u64.into())
+}
+
+// --- AInputQueue / AInputEvent ------------------------------------------------
+
+/// Allocate (or reuse) the model input queue handle. The queue object
+/// itself is created host-side; guest code receives it from
+/// ANativeActivity in real Android, which we do not model, so the
+/// first attach/getEvent creates the singleton queue.
+fn input_queue_handle(context: &mut HostContext<'_>, given: u64) -> HostResult<u64> {
+    if given != 0 && context.state.android.input_queues.contains_key(&given) {
+        return Ok(given);
+    }
+    if let Some(handle) = context.state.android.input_queues.keys().next().copied() {
+        return Ok(handle);
+    }
+    let handle = alloc_handle(context, 16)?;
+    context.state.android.input_queues.insert(handle, None);
+    Ok(handle)
+}
+
+fn builtin_input_attach_looper(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let queue = input_queue_handle(context, context.arg(0))?;
+    let looper = context.arg(1);
+    if let Some(slot) = context.state.android.input_queues.get_mut(&queue) {
+        *slot = Some(looper);
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_detach_looper(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if let Some(slot) = context.state.android.input_queues.get_mut(&context.arg(0)) {
+        *slot = None;
+    }
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_has_events(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // 1 = has events, 0 = none (negative would be an error).
+    Ok(u64::from(!context.state.android.input_events.is_empty()).into())
+}
+
+fn builtin_input_get_event(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (queue, outEvent): 0 on success, negative when empty.
+    let out = context.arg(1);
+    let Some(event) = context.state.android.input_events.pop_front() else {
+        return Ok((-1i64).into());
+    };
+    let handle = alloc_handle(context, 16)?;
+    context
+        .state
+        .android
+        .live_input_events
+        .insert(handle, event);
+    write_u64(context, out, handle)?;
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_pre_dispatch(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into()) // not pre-dispatched; guest handles it
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_finish_event(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (queue, event, handled)
+    if context
+        .state
+        .android
+        .live_input_events
+        .remove(&context.arg(1))
+        .is_some()
+    {
+        context.heap.free(context.arg(1));
+    }
+    Ok(0u64.into())
+}
+
+fn live_event(context: &HostContext<'_>) -> Option<GuestInputEvent> {
+    context
+        .state
+        .android
+        .live_input_events
+        .get(&context.arg(0))
+        .copied()
+}
+
+macro_rules! input_getter {
+    ($name:ident, $field:ident) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = live_event(context).map_or(0, |event| event.$field);
+            Ok(i64::from(value).into())
+        }
+    };
+}
+
+input_getter!(builtin_input_event_type, kind);
+input_getter!(builtin_key_action, action);
+input_getter!(builtin_motion_action, action);
+input_getter!(builtin_motion_pointer_id, pointer_id);
+input_getter!(builtin_key_code, key_code);
+input_getter!(builtin_key_meta, meta_state);
+input_getter!(builtin_key_repeat, repeat_count);
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_event_device(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into()) // built-in device id 0 (model)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_input_event_source(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // AINPUT_SOURCE_TOUCHSCREEN (0x1002) for motion, KEYBOARD (0x101) for key.
+    let source = match live_event(context).map(|event| event.kind) {
+        Some(AINPUT_EVENT_TYPE_MOTION) => 0x1002,
+        _ => 0x101,
+    };
+    Ok(source.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_motion_pointer_count(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count =
+        u64::from(live_event(context).is_some_and(|event| event.kind == AINPUT_EVENT_TYPE_MOTION));
+    Ok(count.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn motion_float(context: &mut HostContext<'_>, value: f32) -> HostResult<HostReturn> {
+    // AAPCS64 float return travels in s0 (low half of v0).
+    context.cpu.v[0] = u128::from(value.to_bits());
+    Ok(0u64.into())
+}
+
+fn builtin_motion_x(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = live_event(context).map_or(0.0, |event| event.x);
+    motion_float(context, value)
+}
+
+fn builtin_motion_y(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = live_event(context).map_or(0.0, |event| event.y);
+    motion_float(context, value)
+}
+
+fn builtin_motion_pressure(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = if live_event(context).is_some_and(|e| e.action != 1) {
+        1.0
+    } else {
+        0.0
+    };
+    motion_float(context, value)
+}
+
+fn builtin_motion_size(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    motion_float(context, 0.0)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_event_down_time(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(live_event(context)
+        .map_or(0, |event| event.down_time)
+        .into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_event_time(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(live_event(context)
+        .map_or(0, |event| event.event_time)
+        .into())
+}
+
+// --- OpenSL ES capture backend ------------------------------------------------
+//
+// Real OpenSL ES objects are `SLObjectItf`: a pointer to a vtable of
+// function pointers. We reproduce that shape in guest memory: each
+// object/interface handle points at a heap block whose first word is
+// the vtable address, and the vtable holds bridge stub addresses at
+// the canonical offsets, so compiled guest code calling
+// `(*player)->SetPlayState(...)` lands in the handlers below with the
+// interface pointer in x0. IID symbols resolve to stub addresses, so
+// `GetInterface` identifies the requested interface by comparing the
+// IID argument against `SL_IID_*` stub addresses.
+
+const SL_RESULT_SUCCESS: u64 = 0;
+const SL_RESULT_PARAMETER_INVALID: u64 = 7;
+const SL_RESULT_FEATURE_UNSUPPORTED: u64 = 12;
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_iid_marker(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Never called: the stub address itself is the interface identity.
+    Ok(SL_RESULT_FEATURE_UNSUPPORTED.into())
+}
+
+/// Build a guest vtable from stub names (missing names become a stub
+/// that reports unsupported) and return its address.
+fn sl_vtable(context: &mut HostContext<'_>, methods: &[&str]) -> HostResult<u64> {
+    let table = alloc_handle(context, methods.len() * 8)?;
+    for (index, name) in methods.iter().enumerate() {
+        let stub = context.state.stub_by_name.get(*name).copied().unwrap_or(0);
+        write_u64(context, table + (index as u64) * 8, stub)?;
+    }
+    Ok(table)
+}
+
+const SL_OBJECT_METHODS: &[&str] = &[
+    "sl_object_realize",
+    "sl_object_resume",
+    "sl_object_get_state",
+    "sl_object_get_interface",
+    "sl_object_register_callback",
+    "sl_object_abort_async",
+    "sl_object_destroy",
+    "sl_object_set_priority",
+    "sl_object_get_priority",
+    "sl_object_set_loss_of_control",
+];
+
+const SL_ENGINE_METHODS: &[&str] = &[
+    "sl_engine_unsupported", // CreateLEDDevice
+    "sl_engine_unsupported", // CreateVibraDevice
+    "sl_engine_create_audio_player",
+    "sl_engine_unsupported", // CreateAudioRecorder
+    "sl_engine_unsupported", // CreateMidiPlayer
+    "sl_engine_unsupported", // CreateListener
+    "sl_engine_unsupported", // Create3DGroup
+    "sl_engine_create_output_mix",
+    "sl_engine_unsupported", // CreateMetadataExtractor
+    "sl_engine_unsupported", // CreateExtensionObject
+    "sl_engine_unsupported", // QueryNumSupportedInterfaces
+    "sl_engine_unsupported", // QuerySupportedInterfaces
+    "sl_engine_unsupported", // QueryNumSupportedExtensions
+    "sl_engine_unsupported", // QuerySupportedExtension
+    "sl_engine_unsupported", // IsExtensionSupported
+    "sl_engine_unsupported", // QueryProfiles
+    "sl_engine_unsupported", // QueryAudioSourceCapabilities
+    "sl_engine_unsupported", // QueryAudioSinkCapabilities
+];
+
+const SL_PLAY_METHODS: &[&str] = &[
+    "sl_play_set_state",
+    "sl_play_get_state",
+    "sl_play_get_duration",
+    "sl_play_get_position",
+    "sl_play_register_callback",
+    "sl_play_set_callback_mask",
+    "sl_play_get_callback_mask",
+    "sl_play_set_marker",
+    "sl_play_clear_marker",
+    "sl_play_get_marker",
+    "sl_play_set_position_period",
+    "sl_play_get_position_period",
+];
+
+const SL_BUFFER_QUEUE_METHODS: &[&str] = &[
+    "sl_buffer_queue_enqueue",
+    "sl_buffer_queue_clear",
+    "sl_buffer_queue_get_state",
+    "sl_buffer_queue_register_callback",
+];
+
+const SL_VOLUME_METHODS: &[&str] = &[
+    "sl_volume_set_level",
+    "sl_volume_get_level",
+    "sl_volume_get_max",
+    "sl_volume_set_mute",
+    "sl_volume_get_mute",
+    "sl_volume_enable_stereo",
+    "sl_volume_is_stereo",
+    "sl_volume_set_stereo",
+    "sl_volume_get_stereo",
+];
+
+/// Create an SL object handle (vtable holder) and register it.
+fn sl_create_object(context: &mut HostContext<'_>, kind: SlObjectKind) -> HostResult<u64> {
+    let vtable = sl_vtable(context, SL_OBJECT_METHODS)?;
+    let handle = alloc_handle(context, 16)?;
+    write_u64(context, handle, vtable)?;
+    context
+        .state
+        .android
+        .sl_objects
+        .insert(handle, SlObject::new(kind));
+    Ok(handle)
+}
+
+/// Object behind an interface pointer (or the object handle itself).
+fn sl_object_of(context: &HostContext<'_>, this: u64) -> Option<u64> {
+    if context.state.android.sl_objects.contains_key(&this) {
+        Some(this)
+    } else {
+        context
+            .state
+            .android
+            .sl_interfaces
+            .get(&this)
+            .map(|(object, _)| *object)
+    }
+}
+
+fn sl_object_mut<'a>(context: &'a mut HostContext<'_>, this: u64) -> Option<&'a mut SlObject> {
+    let object = sl_object_of(context, this)?;
+    context.state.android.sl_objects.get_mut(&object)
+}
+
+fn builtin_sl_create_engine(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (pEngine, numOptions, pEngineOptions, numInterfaces, pInterfaceIds, pInterfaceRequired)
+    let out = context.arg(0);
+    if out == 0 {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    }
+    let engine = sl_create_object(context, SlObjectKind::Engine)?;
+    write_u64(context, out, engine)?;
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_realize(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.realized = true;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_resume(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(if sl_object_of(context, context.arg(0)).is_some() {
+        SL_RESULT_SUCCESS
+    } else {
+        SL_RESULT_PARAMETER_INVALID
+    }
+    .into())
+}
+
+fn builtin_sl_object_get_state(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // SL_OBJECT_STATE_REALIZED = 2, UNREALIZED = 1.
+    let state =
+        sl_object_mut(context, context.arg(0)).map(|object| if object.realized { 2u32 } else { 1 });
+    match state {
+        Some(state) => {
+            if context.arg(1) != 0 {
+                write_u32(context, context.arg(1), state)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_object_get_interface(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (self, iid, pInterface)
+    let this = context.arg(0);
+    let iid = context.arg(1);
+    let out = context.arg(2);
+    let Some(object_handle) = sl_object_of(context, this) else {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    };
+    let name = [
+        "SL_IID_ENGINE",
+        "SL_IID_PLAY",
+        "SL_IID_BUFFERQUEUE",
+        "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+        "SL_IID_VOLUME",
+        "SL_IID_RECORD",
+    ]
+    .into_iter()
+    .find(|name| context.state.stub_by_name.get(*name).copied() == Some(iid));
+    let Some(name) = name else {
+        return Ok(SL_RESULT_FEATURE_UNSUPPORTED.into());
+    };
+    let kind = context
+        .state
+        .android
+        .sl_objects
+        .get(&object_handle)
+        .map(|object| object.kind);
+    let methods: &[&str] = match (name, kind) {
+        ("SL_IID_ENGINE", Some(SlObjectKind::Engine)) => SL_ENGINE_METHODS,
+        ("SL_IID_PLAY", Some(SlObjectKind::Player)) => SL_PLAY_METHODS,
+        ("SL_IID_BUFFERQUEUE" | "SL_IID_ANDROIDSIMPLEBUFFERQUEUE", Some(SlObjectKind::Player)) => {
+            SL_BUFFER_QUEUE_METHODS
+        }
+        ("SL_IID_VOLUME", Some(SlObjectKind::Player | SlObjectKind::OutputMix)) => {
+            SL_VOLUME_METHODS
+        }
+        _ => return Ok(SL_RESULT_FEATURE_UNSUPPORTED.into()),
+    };
+    if let Some(existing) = context
+        .state
+        .android
+        .sl_objects
+        .get(&object_handle)
+        .and_then(|object| object.interfaces.get(name).copied())
+    {
+        write_u64(context, out, existing)?;
+        return Ok(SL_RESULT_SUCCESS.into());
+    }
+    let vtable = sl_vtable(context, methods)?;
+    let interface = alloc_handle(context, 16)?;
+    write_u64(context, interface, vtable)?;
+    context
+        .state
+        .android
+        .sl_interfaces
+        .insert(interface, (object_handle, name.to_owned()));
+    if let Some(object) = context.state.android.sl_objects.get_mut(&object_handle) {
+        object.interfaces.insert(name.to_owned(), interface);
+    }
+    write_u64(context, out, interface)?;
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_register_callback(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_abort_async(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let this = context.arg(0);
+    if context.state.android.sl_objects.remove(&this).is_some() {
+        context
+            .state
+            .android
+            .sl_interfaces
+            .retain(|_, (object, _)| *object != this);
+        context.heap.free(this);
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_set_priority(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let priority = context.arg(1) as i32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.priority = priority;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_object_get_priority(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let priority = sl_object_mut(context, context.arg(0)).map(|object| object.priority);
+    match priority {
+        Some(priority) => {
+            if context.arg(1) != 0 {
+                write_i32(context, context.arg(1), priority)?;
+            }
+            if context.arg(2) != 0 {
+                write_u32(context, context.arg(2), 0)?; // not preemptible
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_object_set_loss(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_unsupported(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(SL_RESULT_FEATURE_UNSUPPORTED.into())
+}
+
+fn builtin_sl_create_output_mix(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (engine, pMix, numInterfaces, pInterfaceIds, pInterfaceRequired)
+    let out = context.arg(1);
+    if out == 0 || sl_object_of(context, context.arg(0)).is_none() {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    }
+    let mix = sl_create_object(context, SlObjectKind::OutputMix)?;
+    write_u64(context, out, mix)?;
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+fn builtin_sl_create_audio_player(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (engine, pPlayer, pAudioSrc, pAudioSnk, numInterfaces, ids, required)
+    let out = context.arg(1);
+    let source = context.arg(2);
+    if out == 0 || sl_object_of(context, context.arg(0)).is_none() {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    }
+    // Parse SLDataSource {pLocator, pFormat}; SLDataFormat_PCM is
+    // {formatType u32, numChannels u32, samplesPerSec u32 (milliHz),
+    // bitsPerSample u32, containerSize u32, channelMask u32,
+    // endianness u32}. Best effort: unknown layouts leave defaults.
+    let (mut sample_rate, mut channels, mut bits) = (48_000i32, 2i32, 16i32);
+    if source != 0 {
+        if let Ok(format) = context.memory.read_int(source + 8, 8) {
+            if format != 0 {
+                if let (Ok(ch), Ok(rate), Ok(bps)) = (
+                    read_u32(context, format + 4),
+                    read_u32(context, format + 8),
+                    read_u32(context, format + 12),
+                ) {
+                    if ch > 0 && ch <= 8 {
+                        channels = ch as i32;
+                    }
+                    if rate > 0 {
+                        // OpenSL expresses the rate in milliHz.
+                        sample_rate = (rate / 1000).max(1) as i32;
+                    }
+                    if bps > 0 && bps <= 32 {
+                        bits = bps as i32;
+                    }
+                }
+            }
+        }
+    }
+    let player = sl_create_object(context, SlObjectKind::Player)?;
+    if let Some(object) = context.state.android.sl_objects.get_mut(&player) {
+        object.sample_rate = sample_rate;
+        object.channel_count = channels;
+        object.bits_per_sample = bits;
+    }
+    context.state.android.audio.sample_rate = sample_rate;
+    context.state.android.audio.channel_count = channels;
+    context.state.android.audio.format = match bits {
+        32 => 4,
+        24 => 3,
+        _ => 1,
+    };
+    write_u64(context, out, player)?;
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_set_state(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let state = context.arg(1) as u32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.play_state = state;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_play_get_state(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let state = sl_object_mut(context, context.arg(0)).map(|object| object.play_state);
+    match state {
+        Some(state) => {
+            if context.arg(1) != 0 {
+                write_u32(context, context.arg(1), state)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_play_get_duration(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Capture backend: duration is unknown (SL_TIME_UNKNOWN).
+    if context.arg(1) != 0 {
+        write_u32(context, context.arg(1), 0xFFFF_FFFF)?;
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+fn builtin_sl_play_get_position(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Position from captured frames: frames * 1000 / sampleRate ms.
+    let audio = &context.state.android.audio;
+    let position = if audio.sample_rate > 0 {
+        (audio.frames_captured * 1000 / audio.sample_rate as u64) as u32
+    } else {
+        0
+    };
+    if context.arg(1) != 0 {
+        write_u32(context, context.arg(1), position)?;
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_register_callback(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (callback, ctx) = (context.arg(1), context.arg(2));
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.play_callback = callback;
+            object.play_context = ctx;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_set_callback_mask(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mask = context.arg(1) as u32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.play_callback_mask = mask;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_play_get_callback_mask(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mask = sl_object_mut(context, context.arg(0)).map(|object| object.play_callback_mask);
+    match mask {
+        Some(mask) => {
+            if context.arg(1) != 0 {
+                write_u32(context, context.arg(1), mask)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_set_marker(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let marker = context.arg(1) as u32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.marker_position = marker;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_clear_marker(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.marker_position = 0;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_play_get_marker(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let marker = sl_object_mut(context, context.arg(0)).map(|object| object.marker_position);
+    match marker {
+        Some(marker) => {
+            if context.arg(1) != 0 {
+                write_u32(context, context.arg(1), marker)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_play_set_position_period(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let period = context.arg(1) as u32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.position_period = period;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_play_get_position_period(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let period = sl_object_mut(context, context.arg(0)).map(|object| object.position_period);
+    match period {
+        Some(period) => {
+            if context.arg(1) != 0 {
+                write_u32(context, context.arg(1), period)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_bq_enqueue(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (bufferQueue, pBuffer, size): capture the PCM, then fire the
+    // registered callback (capture consumes instantly, which is the
+    // honest behaviour of this backend).
+    let this = context.arg(0);
+    let buffer = context.arg(1);
+    let size = context.arg(2) as usize;
+    let Some(object_handle) = sl_object_of(context, this) else {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    };
+    let (frame_bytes, callback, callback_context) = context
+        .state
+        .android
+        .sl_objects
+        .get(&object_handle)
+        .map_or((4usize, 0, 0), |object| {
+            let frame =
+                (object.channel_count.max(1) * (object.bits_per_sample.max(8) / 8)) as usize;
+            (
+                frame.max(1),
+                object.buffer_queue_callback,
+                object.buffer_queue_context,
+            )
+        });
+    if size > 0 {
+        let bytes = context.read_bytes(buffer, size)?;
+        context.state.android.audio.capture(&bytes, frame_bytes);
+    }
+    if callback != 0 {
+        context.call_guest(callback, [this, callback_context, 0, 0, 0, 0, 0, 0])?;
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_bq_clear(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(if sl_object_of(context, context.arg(0)).is_some() {
+        SL_RESULT_SUCCESS
+    } else {
+        SL_RESULT_PARAMETER_INVALID
+    }
+    .into())
+}
+
+fn builtin_sl_bq_get_state(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // SLBufferQueueState {count u32, playIndex u32}: capture drains
+    // instantly, so count is 0 and playIndex counts captured buffers.
+    if sl_object_of(context, context.arg(0)).is_none() {
+        return Ok(SL_RESULT_PARAMETER_INVALID.into());
+    }
+    let out = context.arg(1);
+    if out != 0 {
+        write_u32(context, out, 0)?;
+        write_u32(
+            context,
+            out + 4,
+            context.state.android.audio.buffers_captured as u32,
+        )?;
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_bq_register_callback(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (callback, ctx) = (context.arg(1), context.arg(2));
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.buffer_queue_callback = callback;
+            object.buffer_queue_context = ctx;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_volume_set_level(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let level = context.arg(1) as i32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.volume_level = level.min(0);
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_volume_get_level(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let level = sl_object_mut(context, context.arg(0)).map(|object| object.volume_level);
+    match level {
+        Some(level) => {
+            if context.arg(1) != 0 {
+                write_i32(context, context.arg(1), level)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_volume_get_max(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(1) != 0 {
+        write_i32(context, context.arg(1), 0)?;
+    }
+    Ok(SL_RESULT_SUCCESS.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_volume_set_mute(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mute = context.arg(1) != 0;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.muted = mute;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_volume_get_mute(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let muted = sl_object_mut(context, context.arg(0)).map(|object| object.muted);
+    match muted {
+        Some(muted) => {
+            if context.arg(1) != 0 {
+                context.write_bytes(context.arg(1), &[u8::from(muted)])?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_volume_enable_stereo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let enable = context.arg(1) != 0;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.stereo_enabled = enable;
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_volume_is_stereo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let enabled = sl_object_mut(context, context.arg(0)).map(|object| object.stereo_enabled);
+    match enabled {
+        Some(enabled) => {
+            if context.arg(1) != 0 {
+                context.write_bytes(context.arg(1), &[u8::from(enabled)])?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sl_volume_set_stereo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let position = context.arg(1) as i32;
+    match sl_object_mut(context, context.arg(0)) {
+        Some(object) => {
+            object.stereo_position = position.clamp(-1000, 1000);
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+fn builtin_sl_volume_get_stereo(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let position = sl_object_mut(context, context.arg(0)).map(|object| object.stereo_position);
+    match position {
+        Some(position) => {
+            if context.arg(1) != 0 {
+                write_i32(context, context.arg(1), position)?;
+            }
+            Ok(SL_RESULT_SUCCESS.into())
+        }
+        None => Ok(SL_RESULT_PARAMETER_INVALID.into()),
+    }
+}
+
+// --- AAudio capture backend ---------------------------------------------------
+
+const AAUDIO_OK: u64 = 0;
+
+fn aaudio_error(code: i64) -> HostReturn {
+    HostReturn::from(code)
+}
+
+fn aaudio_frame_bytes(builder: &AAudioBuilder) -> usize {
+    let sample = match builder.format {
+        2 | 4 => 4, // float / I32
+        3 => 3,     // I24 packed
+        _ => 2,     // I16
+    };
+    sample * builder.channel_count.max(1) as usize
+}
+
+fn builtin_aaudio_create_builder(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let out = context.arg(0);
+    if out == 0 {
+        return Ok(aaudio_error(-890)); // AAUDIO_ERROR_NULL
+    }
+    let handle = alloc_handle(context, 16)?;
+    context
+        .state
+        .android
+        .aaudio_builders
+        .insert(handle, AAudioBuilder::default());
+    write_u64(context, out, handle)?;
+    Ok(AAUDIO_OK.into())
+}
+
+macro_rules! aaudio_builder_setter {
+    ($name:ident, $field:ident) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = context.arg(1) as i32;
+            if let Some(builder) = context
+                .state
+                .android
+                .aaudio_builders
+                .get_mut(&context.arg(0))
+            {
+                builder.$field = value;
+            }
+            Ok(0u64.into())
+        }
+    };
+}
+
+aaudio_builder_setter!(builtin_aaudio_set_direction, direction);
+aaudio_builder_setter!(builtin_aaudio_set_format, format);
+aaudio_builder_setter!(builtin_aaudio_set_sample_rate, sample_rate);
+aaudio_builder_setter!(builtin_aaudio_set_channels, channel_count);
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_aaudio_set_noop(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_aaudio_set_data_callback(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Recorded but never driven: the capture backend has no device
+    // clock pulling frames, so write() is the honest data path.
+    let (callback, ctx) = (context.arg(1), context.arg(2));
+    if let Some(builder) = context
+        .state
+        .android
+        .aaudio_builders
+        .get_mut(&context.arg(0))
+    {
+        builder.data_callback = callback;
+        builder.data_context = ctx;
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_aaudio_open_stream(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let out = context.arg(1);
+    let Some(builder) = context
+        .state
+        .android
+        .aaudio_builders
+        .get(&context.arg(0))
+        .copied()
+    else {
+        return Ok(aaudio_error(-880)); // AAUDIO_ERROR_INVALID_HANDLE-ish
+    };
+    if out == 0 {
+        return Ok(aaudio_error(-890));
+    }
+    let handle = alloc_handle(context, 16)?;
+    context.state.android.aaudio_streams.insert(
+        handle,
+        AAudioStreamState {
+            builder,
+            state: 2, // AAUDIO_STREAM_STATE_OPEN
+            frames_written: 0,
+            frames_read: 0,
+        },
+    );
+    context.state.android.audio.sample_rate = builder.sample_rate;
+    context.state.android.audio.channel_count = builder.channel_count;
+    context.state.android.audio.format = builder.format;
+    write_u64(context, out, handle)?;
+    Ok(AAUDIO_OK.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_aaudio_delete_builder(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context
+        .state
+        .android
+        .aaudio_builders
+        .remove(&context.arg(0))
+        .is_some()
+    {
+        context.heap.free(context.arg(0));
+    }
+    Ok(AAUDIO_OK.into())
+}
+
+fn builtin_aaudio_write(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (stream, buffer, numFrames, timeoutNanos) -> frames written.
+    let handle = context.arg(0);
+    let buffer = context.arg(1);
+    let frames = context.arg(2) as i64;
+    let Some(stream) = context.state.android.aaudio_streams.get(&handle).copied() else {
+        return Ok(aaudio_error(-880));
+    };
+    if frames < 0 {
+        return Ok(aaudio_error(-889)); // AAUDIO_ERROR_OUT_OF_RANGE-ish
+    }
+    let frame_bytes = aaudio_frame_bytes(&stream.builder);
+    let bytes = context.read_bytes(buffer, frames as usize * frame_bytes)?;
+    context.state.android.audio.capture(&bytes, frame_bytes);
+    if let Some(stream) = context.state.android.aaudio_streams.get_mut(&handle) {
+        stream.frames_written += frames;
+    }
+    Ok(frames.into())
+}
+
+fn builtin_aaudio_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Capture/input model: no microphone source, reads return silence
+    // frames so guest loops make progress without fake audio content.
+    let handle = context.arg(0);
+    let buffer = context.arg(1);
+    let frames = context.arg(2) as i64;
+    let Some(stream) = context.state.android.aaudio_streams.get(&handle).copied() else {
+        return Ok(aaudio_error(-880));
+    };
+    if frames < 0 {
+        return Ok(aaudio_error(-889));
+    }
+    let frame_bytes = aaudio_frame_bytes(&stream.builder);
+    context.write_bytes(buffer, &vec![0u8; frames as usize * frame_bytes])?;
+    if let Some(stream) = context.state.android.aaudio_streams.get_mut(&handle) {
+        stream.frames_read += frames;
+    }
+    Ok(frames.into())
+}
+
+macro_rules! aaudio_state_transition {
+    ($name:ident, $state:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            match context
+                .state
+                .android
+                .aaudio_streams
+                .get_mut(&context.arg(0))
+            {
+                Some(stream) => {
+                    stream.state = $state;
+                    Ok(AAUDIO_OK.into())
+                }
+                None => Ok(aaudio_error(-880)),
+            }
+        }
+    };
+}
+
+aaudio_state_transition!(builtin_aaudio_request_start, 4); // STARTED
+aaudio_state_transition!(builtin_aaudio_request_pause, 6); // PAUSED
+aaudio_state_transition!(builtin_aaudio_request_flush, 6); // PAUSED (flushed)
+aaudio_state_transition!(builtin_aaudio_request_stop, 8); // STOPPED
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_aaudio_close(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context
+        .state
+        .android
+        .aaudio_streams
+        .remove(&context.arg(0))
+        .is_some()
+    {
+        context.heap.free(context.arg(0));
+        Ok(AAUDIO_OK.into())
+    } else {
+        Ok(aaudio_error(-880))
+    }
+}
+
+macro_rules! aaudio_stream_getter {
+    ($name:ident, $value:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let stream = context
+                .state
+                .android
+                .aaudio_streams
+                .get(&context.arg(0))
+                .copied();
+            match stream {
+                Some(stream) => {
+                    let value: i64 = $value(&stream);
+                    Ok(value.into())
+                }
+                None => Ok(aaudio_error(-880)),
+            }
+        }
+    };
+}
+
+aaudio_stream_getter!(builtin_aaudio_get_state, |s: &AAudioStreamState| i64::from(
+    s.state
+));
+aaudio_stream_getter!(builtin_aaudio_get_sample_rate, |s: &AAudioStreamState| {
+    i64::from(s.builder.sample_rate)
+});
+aaudio_stream_getter!(builtin_aaudio_get_channels, |s: &AAudioStreamState| {
+    i64::from(s.builder.channel_count)
+});
+aaudio_stream_getter!(
+    builtin_aaudio_get_format,
+    |s: &AAudioStreamState| i64::from(s.builder.format)
+);
+aaudio_stream_getter!(builtin_aaudio_get_capacity, |_: &AAudioStreamState| 8192);
+aaudio_stream_getter!(builtin_aaudio_get_burst, |_: &AAudioStreamState| 256);
+aaudio_stream_getter!(
+    builtin_aaudio_get_frames_written,
+    |s: &AAudioStreamState| s.frames_written
+);
+aaudio_stream_getter!(builtin_aaudio_get_frames_read, |s: &AAudioStreamState| s
+    .frames_read);
+
+fn builtin_aaudio_wait_state(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (stream, inputState, nextState*, timeoutNanos): state changes are
+    // synchronous in the capture backend, so report current state.
+    let state = context
+        .state
+        .android
+        .aaudio_streams
+        .get(&context.arg(0))
+        .map(|stream| stream.state);
+    match state {
+        Some(state) => {
+            if context.arg(2) != 0 {
+                write_i32(context, context.arg(2), state)?;
+            }
+            Ok(AAUDIO_OK.into())
+        }
+        None => Ok(aaudio_error(-880)),
+    }
+}
+
+// --- libz ---------------------------------------------------------------------
+//
+// Real implementations: CRC32 (IEEE, table-driven), Adler32, and
+// DEFLATE through `flate2` (rust_backend, already in the workspace
+// lockfile via ff-apk-parser). Streaming deflate/inflate keep the
+// flate2 state host-side keyed by the guest `state` pointer we hand
+// back in the z_stream.
+
+const Z_OK: i64 = 0;
+const Z_STREAM_END: i64 = 1;
+const Z_BUF_ERROR: i64 = -5;
+const Z_STREAM_ERROR: i64 = -2;
+const Z_DATA_ERROR: i64 = -3;
+const Z_VERSION_ERROR: i64 = -6;
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn adler32_update(mut adler: u32, data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    for chunk in data.chunks(5552) {
+        for byte in chunk {
+            a += u32::from(*byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    adler = (b << 16) | a;
+    adler
+}
+
+fn builtin_crc32(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // crc32(crc, buf, len); buf == NULL returns the initial value.
+    let crc = context.arg(0) as u32;
+    if context.arg(1) == 0 {
+        return Ok(u64::from(crc).into());
+    }
+    let data = context.read_bytes(context.arg(1), context.arg(2) as usize)?;
+    Ok(u64::from(crc32_update(crc, &data)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_crc32_combine(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // GF(2) matrix combine, as in zlib's crc32_combine_.
+    fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+        let mut sum = 0u32;
+        let mut index = 0;
+        while vec != 0 {
+            if vec & 1 != 0 {
+                sum ^= mat[index];
+            }
+            vec >>= 1;
+            index += 1;
+        }
+        sum
+    }
+    fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+        for n in 0..32 {
+            square[n] = gf2_matrix_times(mat, mat[n]);
+        }
+    }
+    let (mut crc1, crc2, mut len2) = (
+        context.arg(0) as u32,
+        context.arg(1) as u32,
+        context.arg(2) as i64,
+    );
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0x82f6_3b78;
+    let mut row = 1u32;
+    for slot in odd.iter_mut().skip(1) {
+        *slot = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if len2 & 1 != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if len2 & 1 != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    Ok(u64::from(crc1 ^ crc2).into())
+}
+
+fn builtin_adler32(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let adler = context.arg(0) as u32;
+    if context.arg(1) == 0 {
+        return Ok(u64::from(adler).into());
+    }
+    let data = context.read_bytes(context.arg(1), context.arg(2) as usize)?;
+    Ok(u64::from(adler32_update(adler, &data)).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_adler32_combine(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const MOD: i64 = 65_521;
+    let (adler1, adler2, len2) = (
+        context.arg(0) as u32,
+        context.arg(1) as u32,
+        context.arg(2) as i64,
+    );
+    let rem = len2.rem_euclid(MOD);
+    let mut sum1 = i64::from(adler1 & 0xffff);
+    let mut sum2 = rem * sum1 % MOD;
+    sum1 += i64::from(adler2 & 0xffff) + MOD - 1;
+    sum2 += i64::from((adler1 >> 16) & 0xffff) + i64::from((adler2 >> 16) & 0xffff) + MOD - rem;
+    if sum1 >= MOD {
+        sum1 -= MOD;
+    }
+    if sum1 >= MOD {
+        sum1 -= MOD;
+    }
+    if sum2 >= MOD << 1 {
+        sum2 -= MOD << 1;
+    }
+    if sum2 >= MOD {
+        sum2 -= MOD;
+    }
+    Ok(u64::from(((sum2 as u32) << 16) | sum1 as u32).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_compress_bound(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let len = context.arg(0);
+    Ok((len + (len >> 12) + (len >> 14) + (len >> 25) + 13).into())
+}
+
+fn zlib_compress(data: &[u8], level: u32) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level.min(9)));
+    let _ = encoder.write_all(data);
+    encoder.finish().unwrap_or_default()
+}
+
+fn builtin_compress2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // compress2(dest, &destLen, source, sourceLen, level)
+    let (dest, dest_len_ptr, source, source_len, level) = (
+        context.arg(0),
+        context.arg(1),
+        context.arg(2),
+        context.arg(3) as usize,
+        context.arg(4) as i32,
+    );
+    if dest == 0 || dest_len_ptr == 0 || (source == 0 && source_len > 0) {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    let capacity = context.memory.read_int(dest_len_ptr, 8)? as usize;
+    let data = if source_len == 0 {
+        Vec::new()
+    } else {
+        context.read_bytes(source, source_len)?
+    };
+    let level = if level < 0 { 6 } else { level as u32 };
+    let compressed = zlib_compress(&data, level);
+    if compressed.len() > capacity {
+        return Ok(Z_BUF_ERROR.into());
+    }
+    context.write_bytes(dest, &compressed)?;
+    write_u64(context, dest_len_ptr, compressed.len() as u64)?;
+    Ok(Z_OK.into())
+}
+
+fn builtin_compress(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // compress(dest, &destLen, source, sourceLen): level default.
+    context.cpu.x[4] = u64::MAX; // -1 = Z_DEFAULT_COMPRESSION
+    builtin_compress2(context)
+}
+
+fn builtin_uncompress(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // uncompress(dest, &destLen, source, sourceLen)
+    use std::io::Read as _;
+    let (dest, dest_len_ptr, source, source_len) = (
+        context.arg(0),
+        context.arg(1),
+        context.arg(2),
+        context.arg(3) as usize,
+    );
+    if dest == 0 || dest_len_ptr == 0 || source == 0 {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    let capacity = context.memory.read_int(dest_len_ptr, 8)? as usize;
+    let data = context.read_bytes(source, source_len)?;
+    let mut decoder = flate2::read::ZlibDecoder::new(&data[..]);
+    let mut out = Vec::new();
+    if decoder.read_to_end(&mut out).is_err() {
+        return Ok(Z_DATA_ERROR.into());
+    }
+    if out.len() > capacity {
+        return Ok(Z_BUF_ERROR.into());
+    }
+    context.write_bytes(dest, &out)?;
+    write_u64(context, dest_len_ptr, out.len() as u64)?;
+    Ok(Z_OK.into())
+}
+
+/// z_stream field offsets (AArch64 LP64 layout, 112 bytes).
+mod zstream {
+    pub const NEXT_IN: u64 = 0;
+    pub const AVAIL_IN: u64 = 8;
+    pub const TOTAL_IN: u64 = 16;
+    pub const NEXT_OUT: u64 = 24;
+    pub const AVAIL_OUT: u64 = 32;
+    pub const TOTAL_OUT: u64 = 40;
+    pub const MSG: u64 = 48;
+    pub const STATE: u64 = 56;
+    pub const ADLER: u64 = 96;
+}
+
+fn zstream_state(context: &HostContext<'_>, stream: u64) -> HostResult<u64> {
+    Ok(context.memory.read_int(stream + zstream::STATE, 8)?)
+}
+
+fn z_init(
+    context: &mut HostContext<'_>,
+    deflate: bool,
+    window_bits: i32,
+    level: i32,
+) -> HostResult<HostReturn> {
+    // (strm, level, version, stream_size) / inflate: (strm, version, size)
+    // with windowBits folded in for the Init2_ forms by the callers.
+    let stream = context.arg(0);
+    if stream == 0 {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    // Version string check is lenient: accept NULL or "1.x".
+    let version_ptr = if deflate {
+        context.arg(2)
+    } else {
+        context.arg(1)
+    };
+    if version_ptr != 0 {
+        let version = context.read_cstring_lossy(version_ptr)?;
+        if !version.starts_with("1.") && !version.starts_with("2.") {
+            return Ok(Z_VERSION_ERROR.into());
+        }
+    }
+    let state = alloc_handle(context, 16)?;
+    let zlib_header = window_bits > 0;
+    let entry = if deflate {
+        let level = if level < 0 { 6 } else { level.min(9) as u32 };
+        ZState::Deflate(Box::new(flate2::Compress::new(
+            flate2::Compression::new(level),
+            zlib_header,
+        )))
+    } else {
+        ZState::Inflate(Box::new(flate2::Decompress::new(zlib_header)))
+    };
+    context.state.android.z_streams.insert(state, entry);
+    write_u64(context, stream + zstream::STATE, state)?;
+    write_u64(context, stream + zstream::TOTAL_IN, 0)?;
+    write_u64(context, stream + zstream::TOTAL_OUT, 0)?;
+    write_u64(context, stream + zstream::MSG, 0)?;
+    write_u32(context, stream + zstream::ADLER, u32::from(deflate))?;
+    Ok(Z_OK.into())
+}
+
+fn builtin_deflate_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let level = context.arg(1) as i32;
+    z_init(context, true, 15, level)
+}
+
+fn builtin_deflate_init2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (strm, level, method, windowBits, memLevel, strategy, version, size)
+    // version/size ride in x6/x7; z_init reads version from x2 for
+    // deflate, so move it there first.
+    let level = context.arg(1) as i32;
+    let window_bits = context.arg(3) as i32;
+    context.cpu.x[2] = context.arg(6);
+    z_init(context, true, window_bits, level)
+}
+
+fn builtin_inflate_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_init(context, false, 15, 0)
+}
+
+fn builtin_inflate_init2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (strm, windowBits, version, size): version in x2, z_init reads x1.
+    let window_bits = context.arg(1) as i32;
+    context.cpu.x[1] = context.arg(2);
+    z_init(context, false, window_bits, 0)
+}
+
+fn z_run(context: &mut HostContext<'_>, deflate: bool) -> HostResult<HostReturn> {
+    // deflate(strm, flush) / inflate(strm, flush)
+    let stream = context.arg(0);
+    let flush = context.arg(1) as i32;
+    if stream == 0 {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    let state_ptr = zstream_state(context, stream)?;
+    let next_in = context.memory.read_int(stream + zstream::NEXT_IN, 8)?;
+    let avail_in = read_u32(context, stream + zstream::AVAIL_IN)? as usize;
+    let next_out = context.memory.read_int(stream + zstream::NEXT_OUT, 8)?;
+    let avail_out = read_u32(context, stream + zstream::AVAIL_OUT)? as usize;
+    let input = if avail_in == 0 {
+        Vec::new()
+    } else {
+        context.read_bytes(next_in, avail_in)?
+    };
+    let mut output = vec![0u8; avail_out];
+    let Some(state) = context.state.android.z_streams.get_mut(&state_ptr) else {
+        return Ok(Z_STREAM_ERROR.into());
+    };
+    let (consumed, produced, status) = match state {
+        ZState::Deflate(compress) if deflate => {
+            let before_in = compress.total_in();
+            let before_out = compress.total_out();
+            let flush_mode = match flush {
+                1 | 2 => flate2::FlushCompress::Partial,
+                3 => flate2::FlushCompress::Sync,
+                4 => flate2::FlushCompress::Finish,
+                _ => flate2::FlushCompress::None,
+            };
+            match compress.compress(&input, &mut output, flush_mode) {
+                Ok(status) => (
+                    (compress.total_in() - before_in) as usize,
+                    (compress.total_out() - before_out) as usize,
+                    status,
+                ),
+                Err(_) => return Ok(Z_STREAM_ERROR.into()),
+            }
+        }
+        ZState::Inflate(decompress) if !deflate => {
+            let before_in = decompress.total_in();
+            let before_out = decompress.total_out();
+            let flush_mode = if flush == 4 {
+                flate2::FlushDecompress::Finish
+            } else {
+                flate2::FlushDecompress::None
+            };
+            match decompress.decompress(&input, &mut output, flush_mode) {
+                Ok(status) => (
+                    (decompress.total_in() - before_in) as usize,
+                    (decompress.total_out() - before_out) as usize,
+                    status,
+                ),
+                Err(_) => return Ok(Z_DATA_ERROR.into()),
+            }
+        }
+        _ => return Ok(Z_STREAM_ERROR.into()),
+    };
+    if produced > 0 {
+        context.write_bytes(next_out, &output[..produced])?;
+    }
+    write_u64(
+        context,
+        stream + zstream::NEXT_IN,
+        next_in + consumed as u64,
+    )?;
+    write_u32(
+        context,
+        stream + zstream::AVAIL_IN,
+        (avail_in - consumed) as u32,
+    )?;
+    let total_in = context.memory.read_int(stream + zstream::TOTAL_IN, 8)?;
+    write_u64(
+        context,
+        stream + zstream::TOTAL_IN,
+        total_in + consumed as u64,
+    )?;
+    write_u64(
+        context,
+        stream + zstream::NEXT_OUT,
+        next_out + produced as u64,
+    )?;
+    write_u32(
+        context,
+        stream + zstream::AVAIL_OUT,
+        (avail_out - produced) as u32,
+    )?;
+    let total_out = context.memory.read_int(stream + zstream::TOTAL_OUT, 8)?;
+    write_u64(
+        context,
+        stream + zstream::TOTAL_OUT,
+        total_out + produced as u64,
+    )?;
+    Ok(match status {
+        flate2::Status::StreamEnd => Z_STREAM_END,
+        flate2::Status::Ok | flate2::Status::BufError => {
+            if produced == 0 && consumed == 0 && avail_out == 0 {
+                Z_BUF_ERROR
+            } else {
+                Z_OK
+            }
+        }
+    }
+    .into())
+}
+
+fn builtin_deflate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_run(context, true)
+}
+
+fn builtin_inflate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_run(context, false)
+}
+
+fn z_end(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = context.arg(0);
+    if stream == 0 {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    let state_ptr = zstream_state(context, stream)?;
+    if context.state.android.z_streams.remove(&state_ptr).is_some() {
+        context.heap.free(state_ptr);
+        write_u64(context, stream + zstream::STATE, 0)?;
+        Ok(Z_OK.into())
+    } else {
+        Ok(Z_STREAM_ERROR.into())
+    }
+}
+
+fn builtin_deflate_end(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_end(context)
+}
+
+fn builtin_inflate_end(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_end(context)
+}
+
+fn z_reset(context: &mut HostContext<'_>, deflate: bool) -> HostResult<HostReturn> {
+    let stream = context.arg(0);
+    if stream == 0 {
+        return Ok(Z_STREAM_ERROR.into());
+    }
+    let state_ptr = zstream_state(context, stream)?;
+    match context.state.android.z_streams.get_mut(&state_ptr) {
+        Some(ZState::Deflate(compress)) if deflate => compress.reset(),
+        Some(ZState::Inflate(decompress)) if !deflate => decompress.reset(false),
+        _ => return Ok(Z_STREAM_ERROR.into()),
+    }
+    write_u64(context, stream + zstream::TOTAL_IN, 0)?;
+    write_u64(context, stream + zstream::TOTAL_OUT, 0)?;
+    Ok(Z_OK.into())
+}
+
+fn builtin_deflate_reset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_reset(context, true)
+}
+
+fn builtin_inflate_reset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    z_reset(context, false)
+}
+
+fn guest_cstring(context: &mut HostContext<'_>, text: &str) -> HostResult<u64> {
+    let address = alloc_handle(context, text.len() + 1)?;
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    context.write_bytes(address, &bytes)?;
+    Ok(address)
+}
+
+fn builtin_zlib_version(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.state.android.zlib_version_ptr == 0 {
+        let ptr = guest_cstring(context, "1.3.1")?;
+        context.state.android.zlib_version_ptr = ptr;
+    }
+    Ok(context.state.android.zlib_version_ptr.into())
+}
+
+fn builtin_zerror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let code = context.arg(0) as i32;
+    if let Some(ptr) = context.state.android.zerror_ptrs.get(&code).copied() {
+        return Ok(ptr.into());
+    }
+    let text = match code {
+        0 | 1 => "stream end",
+        2 => "need dictionary",
+        -1 => "file error",
+        -2 => "stream error",
+        -3 => "data error",
+        -4 => "insufficient memory",
+        -5 => "buffer error",
+        -6 => "incompatible version",
+        _ => "unknown error",
+    };
+    let ptr = guest_cstring(context, text)?;
+    context.state.android.zerror_ptrs.insert(code, ptr);
+    Ok(ptr.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4834,6 +7608,642 @@ mod tests {
                 "bsearch",
                 [scratch + 64, scratch, 6, 4, base + CMP_INT, 0, 0, 0]
             ),
+            0
+        );
+    }
+    /// Minimal stored-entry ZIP (an APK is a ZIP) with the given
+    /// entries, for asset tests.
+    fn build_apk(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32_update(0, data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn guest_scratch(process: &mut GuestProcess, size: u64) -> u64 {
+        stub_call(process, "malloc", [size, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn guest_reads_asset_from_synthetic_apk() {
+        let mut process = load_minimal();
+        let apk = build_apk(&[
+            ("assets/data/hello.txt", b"hello-asset"),
+            ("assets/top.bin", &[1, 2, 3, 4]),
+            ("classes.dex", b"not-an-asset"),
+        ]);
+        let count = process
+            .bridge_mut()
+            .expect("bridge")
+            .set_assets_apk(apk)
+            .expect("assets from apk");
+        assert_eq!(count, 2);
+        let manager = stub_call(&mut process, "AAssetManager_fromJava", [0; 8]);
+        assert_ne!(manager, 0);
+        let scratch = guest_scratch(&mut process, 256);
+        write_guest(&mut process, scratch, b"data/hello.txt\0");
+        let asset = stub_call(
+            &mut process,
+            "AAssetManager_open",
+            [manager, scratch, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(asset, 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAsset_getLength",
+                [asset, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            11
+        );
+        let buffer = scratch + 64;
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAsset_read",
+                [asset, buffer, 5, 0, 0, 0, 0, 0]
+            ),
+            5
+        );
+        assert_eq!(&read_guest(&process, buffer, 5), b"hello");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAsset_getRemainingLength",
+                [asset, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            6
+        );
+        // Seek back and read through the buffer form.
+        assert_eq!(
+            stub_call(&mut process, "AAsset_seek", [asset, 6, 0, 0, 0, 0, 0, 0]),
+            6
+        );
+        let whole = stub_call(
+            &mut process,
+            "AAsset_getBuffer",
+            [asset, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(whole, 0);
+        assert_eq!(&read_guest(&process, whole, 11), b"hello-asset");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAsset_isAllocated",
+                [asset, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        stub_call(&mut process, "AAsset_close", [asset, 0, 0, 0, 0, 0, 0, 0]);
+        // Missing asset and bad manager fail as NULL, not a fake handle.
+        write_guest(&mut process, scratch, b"nope.txt\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAssetManager_open",
+                [manager, scratch, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAssetManager_open",
+                [0xdead, scratch, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // Configuration model round-trips through guest calls.
+        let config = stub_call(&mut process, "AConfiguration_new", [0; 8]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AConfiguration_getDensity",
+                [config, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            320
+        );
+        stub_call(
+            &mut process,
+            "AConfiguration_setDensity",
+            [config, 420, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AConfiguration_getDensity",
+                [config, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            420
+        );
+        write_guest(&mut process, scratch, b"es\0");
+        stub_call(
+            &mut process,
+            "AConfiguration_setLanguage",
+            [config, scratch, 0, 0, 0, 0, 0, 0],
+        );
+        stub_call(
+            &mut process,
+            "AConfiguration_getLanguage",
+            [config, buffer, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(&read_guest(&process, buffer, 2), b"es");
+    }
+
+    #[test]
+    fn guest_reads_injected_touch_and_looper_events() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let _ = base;
+        process
+            .bridge_mut()
+            .expect("bridge")
+            .inject_touch_event(0, 123.5, 456.25, 0);
+        process
+            .bridge_mut()
+            .expect("bridge")
+            .inject_key_event(0, 29, 0); // AKEYCODE_A
+        assert_eq!(stub_call(&mut process, "AInputQueue_hasEvents", [0; 8]), 1);
+        let scratch = guest_scratch(&mut process, 256);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AInputQueue_getEvent",
+                [0, scratch, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let event = process.read_u64(scratch).unwrap();
+        assert_ne!(event, 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AInputEvent_getType",
+                [event, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            AINPUT_EVENT_TYPE_MOTION as u64
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMotionEvent_getAction",
+                [event, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMotionEvent_getPointerCount",
+                [event, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        // Float getters return in s0.
+        let get_x = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("AMotionEvent_getX")
+            .unwrap();
+        assert!(matches!(
+            process.call(get_x, [event, 0, 0, 0, 0, 0, 0, 0], 1000),
+            CallOutcome::Returned(_)
+        ));
+        let x = f32::from_bits(process.interpreter().cpu.v[0] as u32);
+        assert_eq!(x, 123.5);
+        stub_call(
+            &mut process,
+            "AInputQueue_finishEvent",
+            [0, event, 1, 0, 0, 0, 0, 0],
+        );
+        // Key event next.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AInputQueue_getEvent",
+                [0, scratch, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let event = process.read_u64(scratch).unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AInputEvent_getType",
+                [event, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            AINPUT_EVENT_TYPE_KEY as u64
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AKeyEvent_getKeyCode",
+                [event, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            29
+        );
+        // Queue drained: getEvent reports empty, hasEvents 0.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AInputQueue_getEvent",
+                [0, scratch, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        assert_eq!(stub_call(&mut process, "AInputQueue_hasEvents", [0; 8]), 0);
+        // Looper: injected event polls out with ident/fd/data; empty is
+        // ALOOPER_POLL_TIMEOUT (-3); wake is -1.
+        let looper = stub_call(&mut process, "ALooper_prepare", [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(looper, 0);
+        assert_eq!(stub_call(&mut process, "ALooper_forThread", [0; 8]), looper);
+        process
+            .bridge_mut()
+            .expect("bridge")
+            .inject_looper_event(7, 42, 1, 0x1234);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ALooper_pollOnce",
+                [0, scratch, scratch + 8, scratch + 16, 0, 0, 0, 0]
+            ),
+            7
+        );
+        assert_eq!(process.read_u64(scratch).unwrap() as u32, 42);
+        assert_eq!(process.read_u64(scratch + 16).unwrap(), 0x1234);
+        assert_eq!(
+            stub_call(&mut process, "ALooper_pollOnce", [0, 0, 0, 0, 0, 0, 0, 0]),
+            (-3i64) as u64
+        );
+        stub_call(&mut process, "ALooper_wake", [looper, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "ALooper_pollOnce", [0, 0, 0, 0, 0, 0, 0, 0]),
+            (-1i64) as u64
+        );
+    }
+
+    #[test]
+    fn guest_audio_pcm_is_captured_opensl_and_aaudio() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = guest_scratch(&mut process, 4096);
+        let call_at = |process: &mut GuestProcess, address: u64, args: [u64; 8]| match process
+            .call(address, args, 1_000_000)
+        {
+            CallOutcome::Returned(value) => value,
+            other => panic!("call at {address:#x} failed: {other:?}"),
+        };
+        let vtable_fn = |process: &GuestProcess, object: u64, index: u64| {
+            let vtable = process.read_u64(object).unwrap();
+            process.read_u64(vtable + index * 8).unwrap()
+        };
+        // slCreateEngine(&engine, 0, NULL, 0, NULL, NULL)
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "slCreateEngine",
+                [scratch, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let engine = process.read_u64(scratch).unwrap();
+        assert_ne!(engine, 0);
+        // (*engine)->Realize(engine, 0); GetInterface(engine, SL_IID_ENGINE, &iface)
+        let realize = vtable_fn(&process, engine, 0);
+        assert_eq!(
+            call_at(&mut process, realize, [engine, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        let get_interface = vtable_fn(&process, engine, 3);
+        let iid_engine = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("SL_IID_ENGINE")
+            .unwrap();
+        assert_eq!(
+            call_at(
+                &mut process,
+                get_interface,
+                [engine, iid_engine, scratch + 8, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let engine_iface = process.read_u64(scratch + 8).unwrap();
+        // CreateOutputMix(engineIface, &mix, 0, NULL, NULL) — vtable idx 7.
+        let create_mix = vtable_fn(&process, engine_iface, 7);
+        assert_eq!(
+            call_at(
+                &mut process,
+                create_mix,
+                [engine_iface, scratch + 16, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // CreateAudioPlayer with PCM format: 2ch, 48kHz (milliHz), 16-bit.
+        let format = scratch + 64;
+        write_guest(&mut process, format, &2u32.to_le_bytes()); // SL_DATAFORMAT_PCM
+        write_guest(&mut process, format + 4, &2u32.to_le_bytes());
+        write_guest(&mut process, format + 8, &48_000_000u32.to_le_bytes());
+        write_guest(&mut process, format + 12, &16u32.to_le_bytes());
+        let source = scratch + 128;
+        write_guest(&mut process, source, &0u64.to_le_bytes()); // locator
+        write_guest(&mut process, source + 8, &format.to_le_bytes());
+        let create_player = vtable_fn(&process, engine_iface, 2);
+        assert_eq!(
+            call_at(
+                &mut process,
+                create_player,
+                [engine_iface, scratch + 24, source, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let player = process.read_u64(scratch + 24).unwrap();
+        assert_ne!(player, 0);
+        // Buffer queue interface + callback (guest ONCE_INIT increments
+        // a counter at base+0x13b0), then Enqueue 480 frames of PCM.
+        let player_get_interface = vtable_fn(&process, player, 3);
+        let iid_bq = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("SL_IID_ANDROIDSIMPLEBUFFERQUEUE")
+            .unwrap();
+        assert_eq!(
+            call_at(
+                &mut process,
+                player_get_interface,
+                [player, iid_bq, scratch + 32, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let queue = process.read_u64(scratch + 32).unwrap();
+        let register_callback = vtable_fn(&process, queue, 3);
+        write_guest(&mut process, base + 0x13b0, &[0; 8]);
+        assert_eq!(
+            call_at(
+                &mut process,
+                register_callback,
+                [queue, base + ONCE_INIT, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let pcm = scratch + 512;
+        write_guest(&mut process, pcm, &vec![0x5au8; 480 * 4]);
+        let enqueue = vtable_fn(&process, queue, 0);
+        assert_eq!(
+            call_at(&mut process, enqueue, [queue, pcm, 480 * 4, 0, 0, 0, 0, 0]),
+            0
+        );
+        let capture = process.bridge().expect("bridge").audio_capture();
+        assert_eq!(capture.bytes_captured(), 480 * 4);
+        assert_eq!(capture.frames_captured(), 480);
+        assert_eq!(capture.buffers_captured(), 1);
+        assert_eq!(capture.sample_rate(), 48_000);
+        assert_eq!(capture.channel_count(), 2);
+        assert!(capture.pcm().iter().all(|byte| *byte == 0x5a));
+        // Buffer callback fired exactly once.
+        assert_eq!(process.read_u64(base + 0x13b0).unwrap() as u32, 1);
+        // Play interface state round-trip.
+        let iid_play = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("SL_IID_PLAY")
+            .unwrap();
+        assert_eq!(
+            call_at(
+                &mut process,
+                player_get_interface,
+                [player, iid_play, scratch + 40, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let play = process.read_u64(scratch + 40).unwrap();
+        let set_play_state = vtable_fn(&process, play, 0);
+        assert_eq!(
+            call_at(&mut process, set_play_state, [play, 3, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        let get_play_state = vtable_fn(&process, play, 1);
+        assert_eq!(
+            call_at(
+                &mut process,
+                get_play_state,
+                [play, scratch + 48, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.read_u64(scratch + 48).unwrap() as u32, 3);
+
+        // AAudio: builder -> stream -> write 240 frames -> state.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudio_createStreamBuilder",
+                [scratch, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let builder = process.read_u64(scratch).unwrap();
+        stub_call(
+            &mut process,
+            "AAudioStreamBuilder_setSampleRate",
+            [builder, 44_100, 0, 0, 0, 0, 0, 0],
+        );
+        stub_call(
+            &mut process,
+            "AAudioStreamBuilder_setChannelCount",
+            [builder, 1, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStreamBuilder_openStream",
+                [builder, scratch + 8, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let stream = process.read_u64(scratch + 8).unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStream_requestStart",
+                [stream, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStream_getState",
+                [stream, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStream_write",
+                [stream, pcm, 240, 0, 0, 0, 0, 0]
+            ),
+            240
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStream_getFramesWritten",
+                [stream, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            240
+        );
+        let capture = process.bridge().expect("bridge").audio_capture();
+        assert_eq!(capture.frames_captured(), 480 + 240);
+        assert_eq!(capture.sample_rate(), 44_100);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AAudioStream_close",
+                [stream, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn guest_libz_crc_adler_and_deflate_roundtrip() {
+        let mut process = load_minimal();
+        let scratch = guest_scratch(&mut process, 8192);
+        write_guest(&mut process, scratch, b"123456789");
+        assert_eq!(
+            stub_call(&mut process, "crc32", [0, scratch, 9, 0, 0, 0, 0, 0]),
+            0xCBF4_3926
+        );
+        write_guest(&mut process, scratch, b"Wikipedia");
+        assert_eq!(
+            stub_call(&mut process, "adler32", [1, scratch, 9, 0, 0, 0, 0, 0]),
+            0x11E6_0398
+        );
+        // compress2 -> uncompress round-trip.
+        let payload: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let source = scratch + 1024;
+        write_guest(&mut process, source, &payload);
+        let bound = stub_call(&mut process, "compressBound", [2000, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(bound > 2000);
+        let dest = scratch + 4096;
+        let dest_len = scratch + 512;
+        write_guest(&mut process, dest_len, &bound.to_le_bytes());
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "compress2",
+                [dest, dest_len, source, 2000, 6, 0, 0, 0]
+            ),
+            0
+        );
+        let compressed_len = process.read_u64(dest_len).unwrap();
+        assert!(compressed_len < 2000, "deflate shrinks: {compressed_len}");
+        let back = scratch + 6144;
+        write_guest(&mut process, dest_len, &2000u64.to_le_bytes());
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "uncompress",
+                [back, dest_len, dest, compressed_len, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.read_u64(dest_len).unwrap(), 2000);
+        assert_eq!(read_guest(&process, back, 2000), payload);
+        // Streaming deflate -> inflate through z_stream structs.
+        let stream = scratch + 256;
+        write_guest(&mut process, stream, &[0u8; 112]);
+        write_guest(&mut process, scratch + 384, b"1.3.1\0");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "deflateInit_",
+                [stream, 6, scratch + 384, 112, 0, 0, 0, 0]
+            ),
+            0
+        );
+        write_guest(&mut process, stream, &source.to_le_bytes()); // next_in
+        write_guest(&mut process, stream + 8, &2000u32.to_le_bytes()); // avail_in
+        write_guest(&mut process, stream + 24, &dest.to_le_bytes()); // next_out
+        write_guest(&mut process, stream + 32, &2048u32.to_le_bytes()); // avail_out
+        assert_eq!(
+            stub_call(&mut process, "deflate", [stream, 4, 0, 0, 0, 0, 0, 0]),
+            1 // Z_STREAM_END
+        );
+        let total_out = process.read_u64(stream + 40).unwrap();
+        assert!(total_out > 0 && total_out < 2000);
+        assert_eq!(
+            stub_call(&mut process, "deflateEnd", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        write_guest(&mut process, stream, &[0u8; 112]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "inflateInit_",
+                [stream, scratch + 384, 112, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        write_guest(&mut process, stream, &dest.to_le_bytes());
+        write_guest(&mut process, stream + 8, &(total_out as u32).to_le_bytes());
+        write_guest(&mut process, stream + 24, &back.to_le_bytes());
+        write_guest(&mut process, stream + 32, &2048u32.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "inflate", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(process.read_u64(stream + 40).unwrap(), 2000);
+        assert_eq!(read_guest(&process, back, 2000), payload);
+        assert_eq!(
+            stub_call(&mut process, "inflateEnd", [stream, 0, 0, 0, 0, 0, 0, 0]),
             0
         );
     }

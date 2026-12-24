@@ -79,6 +79,7 @@ dependencies = [
  "ff-android-compat",
  "ff-apk-parser",
  "ff-elf-loader",
+ "flate2",
 ]
 
 [[package]]
