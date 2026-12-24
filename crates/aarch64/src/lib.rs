@@ -30,6 +30,18 @@
 //!   `SCVTF`/`UCVTF`, `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB` (fused), `FCSEL`.
 //! - FP/SIMD loads/stores: B/H/S/D/Q unsigned-immediate, unscaled,
 //!   pre/post-index and register-offset; `LDP`/`STP` S/D/Q pairs.
+//! - Exclusives (`LDXR`/`STXR` and byte/half/pair forms, acquire/release
+//!   variants), `LDAR`/`STLR`, LSE atomics (`CAS`/`CASP`, `SWP`,
+//!   `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`
+//!   and their `ST*` no-return forms), `DMB`/`DSB`/`ISB`/`CLREX`.
+//!   Atomics use a single-threaded model: read-modify-write is indivisible
+//!   because only one guest thread runs, and the exclusive monitor is one
+//!   tagged address in the CPU state. Real guest threads will need host
+//!   synchronization and per-thread monitors; ordering bits (acquire /
+//!   release) are accepted and are no-ops in this model.
+//! - Conditional select/compare: `CSEL`/`CSINC`/`CSINV`/`CSNEG`
+//!   (including `CSET`/`CSETM` aliases), `CCMP`/`CCMN` (register and
+//!   immediate). `CRC32B/H/W/X` and `CRC32CB/H/W/X`.
 //! - NEON basics: `MOVI`/`MVNI`/`ORR`/`BIC` modified immediate (including
 //!   MSL and the .2D byte-expansion form), integer `ADD`/`SUB` vector
 //!   (8/16/32/64-bit lanes), logical three-same (`AND`/`BIC`/`ORR`/`ORN`/
@@ -43,8 +55,7 @@
 //!   immediate, widening/narrowing, reductions, compares, conversions,
 //!   load/store structure `LD1`/`ST1`...), and FP exception flags
 //!   (`FPCR`/`FPSR` are not modelled; default round-to-nearest assumed).
-//! - Atomics, exclusives (`LDXR`/`STXR`, LSE), barriers, cache maintenance.
-//! - Conditional select/compare, CRC, crypto, pointer authentication, SVE.
+//! - Cache maintenance, crypto, pointer authentication, SVE.
 //! - Exception levels, MMU translation, interrupts. Guest memory is a flat
 //!   set of mapped regions with R/W/X permissions.
 //! - A JIT translator. That is a later milestone built on these semantics.
@@ -93,6 +104,10 @@ pub struct Cpu {
     pub v: [u128; 32],
     /// `TPIDR_EL0`: userspace thread-local storage base.
     pub tpidr_el0: u64,
+    /// Exclusive monitor: address tagged by the last `LDXR`-family load.
+    /// Single-threaded model (see crate docs); `CLREX` and any `STXR`
+    /// clear it.
+    pub exclusive_monitor: Option<u64>,
     pub halted: bool,
 }
 
@@ -501,6 +516,17 @@ impl Interpreter {
         if insn & 0xffff_f01f == 0xd503_201f {
             return self.advance(pc);
         }
+        // Barriers / CLREX: 1101010100 00 011 0011 CRm op2 11111.
+        // Single-threaded model: DMB/DSB/ISB are no-ops, CLREX clears the
+        // exclusive monitor.
+        if insn & 0xffff_f01f == 0xd503_301f {
+            match (insn >> 5) & 0x7 {
+                0b010 => self.cpu.exclusive_monitor = None, // CLREX
+                0b100..=0b110 => {}                         // DSB / DMB / ISB
+                _ => return Self::unsupported(pc, insn),
+            }
+            return self.advance(pc);
+        }
         // SVC / BRK: 11010100 opc imm16 op2 LL.
         if insn & 0xffe0_001f == 0xd400_0001 {
             self.cpu.pc = pc.wrapping_add(4);
@@ -627,9 +653,26 @@ impl Interpreter {
         if insn & 0x7fe0_0000 == 0x1b00_0000 {
             return self.exec_mul(pc, insn);
         }
-        // Data-processing (2 source): UDIV/SDIV/variable shifts.
+        // Conditional select: sf op 0 11010100 Rm cond op2 Rn Rd.
+        if insn & 0x1fe0_0000 == 0x1a80_0000 {
+            return self.exec_csel(pc, insn);
+        }
+        // Conditional compare: sf op 1 11010010 Rm/imm5 cond op2 Rn 0 nzcv.
+        if insn & 0x1fe0_0000 == 0x1a40_0000 {
+            return self.exec_ccmp(pc, insn);
+        }
+        // Data-processing (2 source): UDIV/SDIV/variable shifts/CRC32.
         if insn & 0x7fe0_0000 == 0x1ac0_0000 {
             return self.exec_two_source(pc, insn);
+        }
+        // LSE read-modify-write: size 111000 A R Rs o3 opc 00 Rn Rt.
+        // Must precede load/store indexed, which shares the top bits.
+        if insn & 0x3f20_0c00 == 0x3820_0000 {
+            return self.exec_lse_rmw(pc, insn);
+        }
+        // Exclusives / CAS / LDAR / STLR: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt.
+        if insn & 0x3f00_0000 == 0x0800_0000 {
+            return self.exec_atomic(pc, insn);
         }
         // Load/store pair: opc 101 V=0 0 mode(bits 24..23) L imm7 Rt2 Rn Rt.
         if insn & 0x3e00_0000 == 0x2800_0000 {
@@ -900,9 +943,304 @@ impl Interpreter {
             0b001001 => shift_value(lhs, 1, rhs as u32 % width, is_64), // LSRV
             0b001010 => shift_value(lhs, 2, rhs as u32 % width, is_64), // ASRV
             0b001011 => shift_value(lhs, 3, rhs as u32 % width, is_64), // RORV
+            // CRC32B/H/W/X (0x10..=0x13) and CRC32CB/H/W/X (0x14..=0x17);
+            // only the X forms are 64-bit (sf=1), the rest sf=0.
+            0b010000..=0b010111 => {
+                let castagnoli = opcode >= 0b010100;
+                let data_bytes = 1u32 << (opcode & 0x3);
+                if is_64 != (data_bytes == 8) {
+                    return Self::unsupported(pc, insn);
+                }
+                u64::from(crc32(lhs as u32, rhs, data_bytes, castagnoli))
+            }
             _ => return Self::unsupported(pc, insn),
         };
         self.cpu.set_reg(insn & 0x1f, result, is_64);
+        self.advance(pc)
+    }
+
+    /// Conditional select family. The false operand is `Rm`, `Rm + 1`
+    /// (CSINC), `!Rm` (CSINV) or `-Rm` (CSNEG) by (op, op2); `CSET` and
+    /// `CSETM` are the Rn=Rm=XZR aliases and fall out naturally.
+    fn exec_csel(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let is_64 = insn >> 31 == 1;
+        let op = (insn >> 30) & 1;
+        let rm = (insn >> 16) & 0x1f;
+        let cond = (insn >> 12) & 0xf;
+        let op2 = (insn >> 10) & 0x3;
+        let rn = (insn >> 5) & 0x1f;
+        if op2 > 1 {
+            return Self::unsupported(pc, insn);
+        }
+        let result = if condition_holds(cond, self.cpu.nzcv) {
+            self.cpu.reg(rn)
+        } else {
+            let value = self.cpu.reg(rm);
+            match (op, op2) {
+                (0, 0) => value,
+                (0, _) => value.wrapping_add(1),
+                (1, 0) => !value,
+                _ => value.wrapping_neg(),
+            }
+        };
+        self.cpu.set_reg(insn & 0x1f, result, is_64);
+        self.advance(pc)
+    }
+
+    /// Conditional compare: if the condition holds, set flags as CMP
+    /// (op=1, subtract) or CMN (op=0, add) would; otherwise load NZCV
+    /// from the immediate field.
+    fn exec_ccmp(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let is_64 = insn >> 31 == 1;
+        let subtract = (insn >> 30) & 1 == 1;
+        let cond = (insn >> 12) & 0xf;
+        let rn = (insn >> 5) & 0x1f;
+        if (insn >> 4) & 1 == 1 || (insn >> 10) & 1 == 1 {
+            return Self::unsupported(pc, insn);
+        }
+        // Bit 11 selects the immediate form (imm5) over register (Rm).
+        let operand = if (insn >> 11) & 1 == 1 {
+            u64::from((insn >> 16) & 0x1f)
+        } else {
+            self.cpu.reg((insn >> 16) & 0x1f)
+        };
+        self.cpu.nzcv = if condition_holds(cond, self.cpu.nzcv) {
+            add_sub(self.cpu.reg(rn), operand, subtract, is_64).1
+        } else {
+            let imm = insn & 0xf;
+            Nzcv {
+                n: imm & 0b1000 != 0,
+                z: imm & 0b0100 != 0,
+                c: imm & 0b0010 != 0,
+                v: imm & 0b0001 != 0,
+            }
+        };
+        self.advance(pc)
+    }
+
+    /// Exclusives, CAS/CASP and LDAR/STLR:
+    /// `size 001000 o2 L o1 Rs o0 Rt2 Rn Rt`. Acquire/release bits (o0,
+    /// and L for CASP) are accepted; in the single-threaded model they
+    /// have no ordering effect. See the crate docs for the monitor model.
+    #[allow(clippy::too_many_lines)]
+    fn exec_atomic(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let size_code = insn >> 30;
+        let bytes = 1u32 << size_code;
+        let o2 = (insn >> 23) & 1;
+        let load = (insn >> 22) & 1 == 1;
+        let pair = (insn >> 21) & 1 == 1;
+        let rs = (insn >> 16) & 0x1f;
+        let rt2 = (insn >> 10) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rt = insn & 0x1f;
+        let address = self.cpu.reg_or_sp(rn);
+        let mask = mask_for_bytes(bytes);
+        let outcome = match (o2, pair) {
+            // CAS (single): Rs = expected (updated with the old value),
+            // Rt = desired.
+            (1, true) => match self.memory.read_int(address, bytes) {
+                Ok(old) => {
+                    let expected = self.cpu.reg(rs) & mask;
+                    let result = if old == expected {
+                        let desired = self.cpu.reg(rt) & mask;
+                        self.memory.write_int(address, bytes, desired)
+                    } else {
+                        Ok(())
+                    };
+                    if result.is_ok() {
+                        self.cpu.set_reg(rs, old, size_code == 3);
+                    }
+                    result
+                }
+                Err(error) => Err(error),
+            },
+            // LDAR/STLR (and byte/half forms): o0=1, Rs=Rt2=31.
+            (1, false) => {
+                if (insn >> 15) & 1 == 0 || rs != 31 || rt2 != 31 {
+                    return Self::unsupported(pc, insn);
+                }
+                if load {
+                    match self.memory.read_int(address, bytes) {
+                        Ok(value) => {
+                            self.cpu.set_reg(rt, value, size_code == 3);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    let value = self.cpu.reg(rt);
+                    self.memory.write_int(address, bytes, value)
+                }
+            }
+            // LDXR/STXR single (byte/half/word/doubleword).
+            (0, false) => {
+                if rt2 != 31 {
+                    return Self::unsupported(pc, insn);
+                }
+                if load {
+                    match self.memory.read_int(address, bytes) {
+                        Ok(value) => {
+                            self.cpu.exclusive_monitor = Some(address);
+                            self.cpu.set_reg(rt, value, size_code == 3);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else if self.cpu.exclusive_monitor == Some(address) {
+                    let value = self.cpu.reg(rt);
+                    match self.memory.write_int(address, bytes, value) {
+                        Ok(()) => {
+                            self.cpu.exclusive_monitor = None;
+                            self.cpu.set_reg(rs, 0, false);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.cpu.exclusive_monitor = None;
+                    self.cpu.set_reg(rs, 1, false);
+                    Ok(())
+                }
+            }
+            // Pair forms: bit31=1 is LDXP/STXP, bit31=0 is CASP.
+            (0, true) if insn >> 31 == 1 => {
+                if size_code < 2 {
+                    return Self::unsupported(pc, insn);
+                }
+                let each = bytes;
+                let is_64 = size_code == 3;
+                if load {
+                    match (
+                        self.memory.read_int(address, each),
+                        self.memory
+                            .read_int(address.wrapping_add(u64::from(each)), each),
+                    ) {
+                        (Ok(first), Ok(second)) => {
+                            self.cpu.exclusive_monitor = Some(address);
+                            self.cpu.set_reg(rt, first, is_64);
+                            self.cpu.set_reg(rt2, second, is_64);
+                            Ok(())
+                        }
+                        (Err(error), _) | (_, Err(error)) => Err(error),
+                    }
+                } else if self.cpu.exclusive_monitor == Some(address) {
+                    let first = self.cpu.reg(rt);
+                    let second = self.cpu.reg(rt2);
+                    match self.memory.write_int(address, each, first).and_then(|()| {
+                        self.memory
+                            .write_int(address.wrapping_add(u64::from(each)), each, second)
+                    }) {
+                        Ok(()) => {
+                            self.cpu.exclusive_monitor = None;
+                            self.cpu.set_reg(rs, 0, false);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.cpu.exclusive_monitor = None;
+                    self.cpu.set_reg(rs, 1, false);
+                    Ok(())
+                }
+            }
+            // CASP: Rs/Rs+1 expected (updated with old pair), Rt/Rt+1
+            // desired; bit30 selects 64-bit elements. Rs and Rt must be
+            // even (odd is unpredictable architecturally).
+            (0, true) => {
+                let each = if size_code & 1 == 1 { 8 } else { 4 };
+                if rs % 2 == 1 || rt % 2 == 1 || rs >= 30 || rt >= 30 {
+                    return Self::unsupported(pc, insn);
+                }
+                let each_mask = mask_for_bytes(each);
+                match (
+                    self.memory.read_int(address, each),
+                    self.memory
+                        .read_int(address.wrapping_add(u64::from(each)), each),
+                ) {
+                    (Ok(old_first), Ok(old_second)) => {
+                        let matches = old_first == self.cpu.reg(rs) & each_mask
+                            && old_second == self.cpu.reg(rs + 1) & each_mask;
+                        let result = if matches {
+                            let first = self.cpu.reg(rt) & each_mask;
+                            let second = self.cpu.reg(rt + 1) & each_mask;
+                            self.memory.write_int(address, each, first).and_then(|()| {
+                                self.memory.write_int(
+                                    address.wrapping_add(u64::from(each)),
+                                    each,
+                                    second,
+                                )
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        if result.is_ok() {
+                            self.cpu.set_reg(rs, old_first, each == 8);
+                            self.cpu.set_reg(rs + 1, old_second, each == 8);
+                        }
+                        result
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            _ => return Self::unsupported(pc, insn),
+        };
+        match outcome {
+            Ok(()) => self.advance(pc),
+            Err(error) => StepOutcome::MemoryFault(error),
+        }
+    }
+
+    /// LSE read-modify-write: `size 111000 A R Rs o3 opc 00 Rn Rt`.
+    /// `Rt = 31` is the `ST*` no-return form. A/R ordering bits are
+    /// accepted and are no-ops in the single-threaded model.
+    fn exec_lse_rmw(&mut self, pc: u64, insn: u32) -> StepOutcome {
+        let size_code = insn >> 30;
+        let bytes = 1u32 << size_code;
+        let rs = (insn >> 16) & 0x1f;
+        let op = (((insn >> 15) & 1) << 3) | ((insn >> 12) & 0x7);
+        let rn = (insn >> 5) & 0x1f;
+        let rt = insn & 0x1f;
+        if op > 8 {
+            // Includes LDAPR-family encodings sharing these top bits.
+            return Self::unsupported(pc, insn);
+        }
+        let address = self.cpu.reg_or_sp(rn);
+        let mask = mask_for_bytes(bytes);
+        let old = match self.memory.read_int(address, bytes) {
+            Ok(value) => value,
+            Err(error) => return StepOutcome::MemoryFault(error),
+        };
+        let operand = self.cpu.reg(rs) & mask;
+        let signed = |value: u64| sign_extend(value, bytes * 8);
+        let new = match op {
+            0 => old.wrapping_add(operand) & mask, // LDADD
+            1 => old & !operand,                   // LDCLR
+            2 => old ^ operand,                    // LDEOR
+            3 => old | operand,                    // LDSET
+            4 => {
+                if signed(old) >= signed(operand) {
+                    old
+                } else {
+                    operand
+                }
+            } // LDSMAX
+            5 => {
+                if signed(old) <= signed(operand) {
+                    old
+                } else {
+                    operand
+                }
+            } // LDSMIN
+            6 => old.max(operand),                 // LDUMAX
+            7 => old.min(operand),                 // LDUMIN
+            _ => operand,                          // SWP
+        };
+        if let Err(error) = self.memory.write_int(address, bytes, new) {
+            return StepOutcome::MemoryFault(error);
+        }
+        if rt != 31 {
+            self.cpu.set_reg(rt, old, size_code == 3);
+        }
         self.advance(pc)
     }
 
@@ -1863,6 +2201,21 @@ impl Interpreter {
 fn sign_extend(value: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((value << shift) as i64) >> shift
+}
+
+/// Raw CRC-32 update as the `CRC32*` instructions define it: reflected
+/// polynomial (IEEE `0xEDB88320`, Castagnoli `0x82F63B78`), data bytes
+/// consumed least-significant first, no final XOR.
+fn crc32(mut crc: u32, data: u64, data_bytes: u32, castagnoli: bool) -> u32 {
+    let poly = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
+    for index in 0..data_bytes {
+        crc ^= ((data >> (8 * index)) & 0xff) as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (poly & mask);
+        }
+    }
+    crc
 }
 
 /// ADD/SUB with architectural NZCV. Subtraction is `lhs + !rhs + 1`, so C
@@ -2919,5 +3272,225 @@ mod tests {
         assert_eq!(vm.cpu.v[0], 0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff);
         assert_eq!(vm.cpu.v[1], 0);
         assert_eq!(vm.cpu.v[2], vm.cpu.v[0]);
+    }
+
+    #[test]
+    fn exclusive_success_then_failure() {
+        // ldxr x0,[x1]; add x0,x0,#1; stxr w2,x0,[x1]; stxr w3,x0,[x1]
+        // Second STXR must fail: the first consumed the monitor.
+        let program = [0xc85f_7c20, 0x9100_0400, 0xc802_7c20, 0xc803_7c20, svc(0)];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 8, 41).expect("seed");
+        vm.cpu.x[1] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[0], 42);
+        assert_eq!(vm.cpu.x[2], 0, "first stxr succeeds");
+        assert_eq!(vm.cpu.x[3], 1, "second stxr fails");
+        assert_eq!(vm.memory.read_int(DATA, 8).expect("read"), 42);
+    }
+
+    #[test]
+    fn exclusive_byte_clrex_and_acquire_release() {
+        // ldxrb w0,[x1]; clrex; stxrb w2,w0,[x1] (fails);
+        // ldaxrb w0,[x1]; movz w0,#7; stlxrb w3,w0,[x1] (succeeds)
+        let program = [
+            0x085f_7c20, // ldxrb w0, [x1]
+            0xd503_3f5f, // clrex
+            0x0802_7c20, // stxrb w2, w0, [x1]
+            0x085f_fc20, // ldaxrb w0, [x1]
+            0x5280_00e0, // movz w0, #7
+            0x0803_fc20, // stlxrb w3, w0, [x1]
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 1, 0xab).expect("seed");
+        vm.cpu.x[1] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[2], 1, "clrex makes stxrb fail");
+        assert_eq!(vm.cpu.x[3], 0, "stlxrb after ldaxrb succeeds");
+        assert_eq!(vm.memory.read_int(DATA, 1).expect("read"), 7);
+    }
+
+    #[test]
+    fn exclusive_pair_and_casp() {
+        // ldxp x0,x1,[x2]; stxp w3,x0,x1,[x2]; stxp w4,x0,x1,[x2] (fails)
+        let program = [0xc87f_0440, 0xc823_0440, 0xc824_0440, svc(0)];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 8, 11).expect("seed");
+        vm.memory.write_int(DATA + 8, 8, 22).expect("seed");
+        vm.cpu.x[2] = DATA;
+        vm.run(100);
+        assert_eq!((vm.cpu.x[0], vm.cpu.x[1]), (11, 22));
+        assert_eq!(vm.cpu.x[3], 0);
+        assert_eq!(vm.cpu.x[4], 1);
+
+        // casp x0,x1,x2,x3,[x4]: expected (11,22) matches, writes (33,44)
+        // and x0/x1 keep the old pair. Second casp with same expected
+        // registers now fails and reloads the current pair.
+        let program = [0x4820_7c82, 0x4820_7c82, svc(0)];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 8, 11).expect("seed");
+        vm.memory.write_int(DATA + 8, 8, 22).expect("seed");
+        vm.cpu.x[0] = 11;
+        vm.cpu.x[1] = 22;
+        vm.cpu.x[2] = 33;
+        vm.cpu.x[3] = 44;
+        vm.cpu.x[4] = DATA;
+        vm.run(100);
+        assert_eq!(vm.memory.read_int(DATA, 8).expect("read"), 33);
+        assert_eq!(vm.memory.read_int(DATA + 8, 8).expect("read"), 44);
+        assert_eq!((vm.cpu.x[0], vm.cpu.x[1]), (33, 44), "failed casp reloads");
+    }
+
+    #[test]
+    fn cas_failure_reloads_expected() {
+        // cas x0,x1,[x2] with x0=9, mem=10: fails, x0:=10, mem unchanged.
+        // cas x0,x1,[x2] again: now matches, mem:=20, x0:=10 (old).
+        let program = [0xc8a0_7c41, 0xc8e0_fc41, svc(0)]; // cas, casal
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 8, 10).expect("seed");
+        vm.cpu.x[0] = 9;
+        vm.cpu.x[1] = 20;
+        vm.cpu.x[2] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[0], 10);
+        assert_eq!(vm.memory.read_int(DATA, 8).expect("read"), 20);
+
+        // Byte CAS only touches one byte.
+        let program = [0x08a0_7c41, svc(0)]; // casb w0, w1, [x2]
+        let mut vm = machine(&program);
+        vm.memory
+            .write_int(DATA, 8, 0x1122_3344_5566_7788)
+            .expect("seed");
+        vm.cpu.x[0] = 0x88;
+        vm.cpu.x[1] = 0x99;
+        vm.cpu.x[2] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[0], 0x88);
+        assert_eq!(
+            vm.memory.read_int(DATA, 8).expect("read"),
+            0x1122_3344_5566_7799
+        );
+    }
+
+    #[test]
+    fn lse_read_modify_write() {
+        // mem=0b1010; ldadd x0,x1,[x2] (x0=5: mem=15, x1=10);
+        // stadd x0,[x2] (mem=20); ldclr x0,x3,[x2] (mem=20&~5=16, x3=20);
+        // ldset x0,x4,[x2] (mem=21, x4=16); swp x0,x5,[x2] (mem=5, x5=21)
+        let program = [
+            0xf820_0041, // ldadd x0, x1, [x2]
+            0xf820_005f, // stadd x0, [x2]
+            0xf820_1043, // ldclr x0, x3, [x2]
+            0xf820_3044, // ldset x0, x4, [x2]
+            0xf820_8045, // swp x0, x5, [x2]
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 8, 10).expect("seed");
+        vm.cpu.x[0] = 5;
+        vm.cpu.x[2] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[1], 10);
+        assert_eq!(vm.cpu.x[3], 20);
+        assert_eq!(vm.cpu.x[4], 16);
+        assert_eq!(vm.cpu.x[5], 21);
+        assert_eq!(vm.memory.read_int(DATA, 8).expect("read"), 5);
+
+        // Signed/unsigned min-max and byte form.
+        // mem=-3 (byte 0xfd); ldsmaxb w0,w1,[x2] with w0=2 -> mem=2, w1=0xfd
+        // lduminb w0,w3,[x2] with w0=9 -> mem stays 2, w3=2
+        let program = [0x3820_4041, 0x3820_7043, svc(0)];
+        let mut vm = machine(&program);
+        vm.memory.write_int(DATA, 1, 0xfd).expect("seed");
+        vm.cpu.x[0] = 2;
+        vm.cpu.x[2] = DATA;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[1], 0xfd);
+        assert_eq!(vm.cpu.x[3], 2);
+        assert_eq!(vm.memory.read_int(DATA, 1).expect("read"), 2);
+    }
+
+    #[test]
+    fn conditional_select_and_compare() {
+        // cmp x0,x1 (5,5 -> EQ); csel x3,x1,x2,eq (=5); csel x8,x1,x2,ne (=9);
+        // csinc x4,x1,x2,ne (cond false: x2+1=10); csinv x5,x1,x2,ne (!9);
+        // csneg x6,x1,x2,ne (-9); cset x7,eq (=1)
+        let program = [
+            0xeb01_001f, // cmp x0, x1
+            0x9a82_0023, // csel x3, x1, x2, eq
+            0x9a82_1028, // csel x8, x1, x2, ne
+            0x9a82_1424, // csinc x4, x1, x2, ne
+            0xda82_1025, // csinv x5, x1, x2, ne
+            0xda82_1426, // csneg x6, x1, x2, ne
+            0x9a9f_17e7, // cset x7, eq
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = 5;
+        vm.cpu.x[1] = 5;
+        vm.cpu.x[2] = 9;
+        vm.run(100);
+        assert_eq!(vm.cpu.x[3], 5);
+        assert_eq!(vm.cpu.x[8], 9);
+        assert_eq!(vm.cpu.x[4], 10);
+        assert_eq!(vm.cpu.x[5], !9);
+        assert_eq!(vm.cpu.x[6], (-9i64) as u64);
+        assert_eq!(vm.cpu.x[7], 1);
+
+        // ccmp taken: cmp x0,x1 (EQ), ccmp x0,x2,#5,eq -> flags of 5-9.
+        // ccmp not taken: ccmp x0,#7,#9,ne -> NZCV := 0b1001.
+        let program = [
+            0xeb01_001f, // cmp x0, x1
+            0xfa42_0005, // ccmp x0, x2, #5, eq
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = 5;
+        vm.cpu.x[1] = 5;
+        vm.cpu.x[2] = 9;
+        vm.run(100);
+        assert!(vm.cpu.nzcv.n && !vm.cpu.nzcv.z && !vm.cpu.nzcv.c && !vm.cpu.nzcv.v);
+
+        let program = [
+            0xeb01_001f, // cmp x0, x1
+            0xfa47_1809, // ccmp x0, #7, #9, ne
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[0] = 5;
+        vm.cpu.x[1] = 5;
+        vm.run(100);
+        assert!(vm.cpu.nzcv.n && !vm.cpu.nzcv.z && !vm.cpu.nzcv.c && vm.cpu.nzcv.v);
+    }
+
+    #[test]
+    fn barriers_and_crc32() {
+        // dmb sy; dsb sy; isb; crc32b w0,w1,w2; crc32x w3,w4,x5;
+        // crc32cb w6,w7,w8; crc32cw w9,w10,w11
+        let program = [
+            0xd503_3fbf, // dmb sy
+            0xd503_3f9f, // dsb sy
+            0xd503_3fdf, // isb
+            0x1ac2_4020, // crc32b w0, w1, w2
+            0x9ac5_4c83, // crc32x w3, w4, x5
+            0x1ac8_50e6, // crc32cb w6, w7, w8
+            0x1acb_5949, // crc32cw w9, w10, w11
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.cpu.x[1] = 0; // crc seed
+        vm.cpu.x[2] = 1; // one data byte
+        vm.cpu.x[4] = 0xffff_ffff;
+        vm.cpu.x[5] = 0x3837_3635_3433_3231; // "12345678" little-endian
+        vm.cpu.x[7] = 0;
+        vm.cpu.x[8] = 1;
+        vm.cpu.x[10] = 0xffff_ffff;
+        vm.cpu.x[11] = 0x3433_3231; // "1234"
+        vm.run(100);
+        assert_eq!(vm.cpu.x[0], 0x7707_3096);
+        assert_eq!(vm.cpu.x[3], 0x651f_2550);
+        assert_eq!(vm.cpu.x[6], 0xf26b_8303);
+        assert_eq!(vm.cpu.x[9], 0x09c5_0b11);
     }
 }
