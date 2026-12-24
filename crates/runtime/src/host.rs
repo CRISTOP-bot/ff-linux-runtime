@@ -100,6 +100,17 @@
 //! host uid/gid/hostname, a signal-mask model with real
 //! `sigsetjmp`/`siglongjmp` register restore, cooperative rwlocks,
 //! and honest `ENOSYS`/`ENOTTY` for fork/exec/waitpid/tty.
+//!
+//! The next 83-symbol layer (wide-char/locale/libm/fortify) is at the
+//! end of this file: real UTF-8 `wchar_t` conversion (4-byte units),
+//! a C/POSIX/C.UTF-8 locale model (other locales are refused, not
+//! faked), libm over Rust `f64`/`f32` with FP args/returns in
+//! `v0..v1`, `_FORTIFY_SOURCE` `__*_chk` size checks that abort on
+//! overflow, `dl_iterate_phdr` over registered guest libraries,
+//! a `syscall()` subset (futex never blocks: cooperative `EAGAIN`),
+//! inotify fds that accept watches but generate no events yet, and
+//! sleeps capped at 5 s per call so a guest cannot stall the
+//! cooperative runtime forever.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -198,6 +209,8 @@ pub const EOPNOTSUPP: i32 = 95;
 pub const EDESTADDRREQ: i32 = 89;
 pub const EMSGSIZE: i32 = 90;
 pub const ENOTSOCK: i32 = 88;
+pub const EDOM: i32 = 33;
+pub const EILSEQ: i32 = 84;
 
 const MAX_CSTRING: usize = 16 * 1024 * 1024;
 const COPY_CHUNK: usize = 64 * 1024;
@@ -500,6 +513,48 @@ impl GuestHeap {
         None
     }
 
+    /// Allocate `size` bytes at an `align`-aligned address (power of
+    /// two). The leading fragment stays a free block, so `free` on the
+    /// returned pointer works exactly (`posix_memalign` semantics).
+    pub fn alloc_aligned(&mut self, size: usize, align: usize) -> Option<u64> {
+        if !align.is_power_of_two() {
+            return None;
+        }
+        let wanted = size.max(16).checked_add(15)? & !0xf;
+        for index in 0..self.blocks.len() {
+            let (offset, block_size, free) = self.blocks[index];
+            if !free {
+                continue;
+            }
+            let start = self.base + offset as u64;
+            let mut aligned = start.checked_add(align as u64 - 1)? & !(align as u64 - 1);
+            // A nonzero leading fragment must be a valid block (>=16).
+            if aligned > start && aligned - start < 16 {
+                aligned += align as u64;
+            }
+            let lead = usize::try_from(aligned - start).ok()?;
+            if lead + wanted > block_size {
+                continue;
+            }
+            let rest = block_size - lead - wanted;
+            let mut replacement = Vec::new();
+            if lead > 0 {
+                replacement.push((offset, lead, true));
+            }
+            replacement.push((offset + lead, wanted, false));
+            if rest >= 16 {
+                replacement.push((offset + lead + wanted, rest, true));
+            } else if rest > 0 {
+                // Absorb the unusable tail into the allocation.
+                let last = replacement.len() - 1;
+                replacement[last].1 += rest;
+            }
+            self.blocks.splice(index..=index, replacement);
+            return Some(aligned);
+        }
+        None
+    }
+
     /// Size of the live allocation starting at `address`, if any.
     #[must_use]
     pub fn allocation_size(&self, address: u64) -> Option<usize> {
@@ -568,6 +623,13 @@ enum GuestFd {
     Udp(UdpSocket),
     UnixListener(UnixListener),
     UnixStream(UnixStream),
+    /// inotify instance: watches are recorded (path must exist in the
+    /// sandbox) but no host watcher generates events yet; reads are
+    /// `EAGAIN`, never fabricated events.
+    Inotify {
+        watches: Vec<(i32, PathBuf, u32)>,
+        next_wd: i32,
+    },
 }
 
 impl GuestFd {
@@ -598,6 +660,10 @@ impl GuestFd {
             Self::Udp(socket) => Self::Udp(socket.try_clone()?),
             Self::UnixListener(listener) => Self::UnixListener(listener.try_clone()?),
             Self::UnixStream(stream) => Self::UnixStream(stream.try_clone()?),
+            Self::Inotify { watches, next_wd } => Self::Inotify {
+                watches: watches.clone(),
+                next_wd: *next_wd,
+            },
         })
     }
 }
@@ -617,6 +683,7 @@ impl fmt::Debug for GuestFd {
             Self::Udp(_) => f.write_str("Udp"),
             Self::UnixListener(_) => f.write_str("UnixListener"),
             Self::UnixStream(_) => f.write_str("UnixStream"),
+            Self::Inotify { watches, .. } => write!(f, "Inotify({} watches)", watches.len()),
         }
     }
 }
@@ -1030,6 +1097,25 @@ pub struct BridgeState {
     /// Byte read early by `poll` probing a Unix stream (std has no
     /// stable peek for it); served first by the next read.
     unix_pushback: HashMap<i32, VecDeque<u8>>,
+    /// Guest `umask` value (recorded; host file modes are not masked
+    /// beyond what `open` already passes explicitly).
+    umask_value: u32,
+    /// `openlog` identity, used as the log tag by `syslog`.
+    syslog_ident: Option<String>,
+    /// Current locale name in the C/POSIX/C.UTF-8 model.
+    locale_name: String,
+    /// Cached guest pointer for the locale name string.
+    locale_name_ptr: u64,
+    /// `newlocale` handles (guest heap cells) by address.
+    locale_handles: HashMap<u64, String>,
+    /// Handle installed by `uselocale` (0 = global locale).
+    current_locale: u64,
+    /// Cached `struct lconv` guest allocation for `localeconv`.
+    localeconv_ptr: u64,
+    /// `flock` holders per host path: (guest fd, exclusive). Modelled
+    /// in bridge state (std file locking needs Rust 1.89; MSRV 1.75),
+    /// so locks contend between guest fds, not with host processes.
+    flock_holders: HashMap<PathBuf, Vec<(i32, bool)>>,
 }
 
 impl Default for BridgeState {
@@ -1083,6 +1169,14 @@ impl Default for BridgeState {
             sock_opts: HashMap::new(),
             pending_accept: HashMap::new(),
             unix_pushback: HashMap::new(),
+            umask_value: 0o022,
+            syslog_ident: None,
+            locale_name: "C".to_owned(),
+            locale_name_ptr: 0,
+            locale_handles: HashMap::new(),
+            current_locale: 0,
+            localeconv_ptr: 0,
+            flock_holders: HashMap::new(),
         }
     }
 }
@@ -1340,7 +1434,7 @@ impl HostBridge {
             ("strtoul", builtin_strtoul),
             ("strtoull", builtin_strtoul),
             ("strtod", builtin_strtod),
-            ("strtof", builtin_strtod),
+            ("strtof", builtin_strtof),
             ("rand", builtin_rand),
             ("srand", builtin_srand),
             ("qsort", builtin_qsort),
@@ -1794,6 +1888,195 @@ impl HostBridge {
             ("inflateReset", builtin_inflate_reset),
             ("zlibVersion", builtin_zlib_version),
             ("zError", builtin_zerror),
+            // Wide-char / locale / libm / fortify layer (83-symbol
+            // Free Fire surface plus the probable libm family).
+            ("remove", builtin_remove),
+            ("dl_iterate_phdr", builtin_dl_iterate_phdr),
+            ("__strchr_chk", builtin_strchr_chk),
+            ("strtold_l", builtin_strtold_l),
+            ("strtold", builtin_strtold),
+            ("atof", builtin_atof),
+            ("iswxdigit", builtin_iswxdigit),
+            ("iswalpha", builtin_iswalpha),
+            ("iswalnum", builtin_iswalnum),
+            ("iswgraph", builtin_iswgraph),
+            ("__memmove_chk", builtin_memmove_chk),
+            ("__memcpy_chk", builtin_memcpy_chk),
+            ("__memset_chk", builtin_memset_chk),
+            ("__strcat_chk", builtin_strcat_chk),
+            ("__strcpy_chk", builtin_strcpy_chk),
+            ("__snprintf_chk", builtin_snprintf_chk),
+            ("wmemcmp", builtin_wmemcmp),
+            ("towlower", builtin_towlower),
+            ("wcstol", builtin_wcstol),
+            ("vasprintf", builtin_vasprintf),
+            ("asprintf", builtin_asprintf),
+            ("wcstod", builtin_wcstod),
+            ("mbtowc", builtin_mbtowc),
+            ("wcstold", builtin_wcstold),
+            ("wcstoul", builtin_wcstoul),
+            ("newlocale", builtin_newlocale),
+            ("wcstof", builtin_wcstof),
+            ("mbrlen", builtin_mbrlen),
+            ("atan", builtin_atan),
+            ("wcstoll", builtin_wcstoll),
+            ("wmemmove", builtin_wmemmove),
+            ("iswcntrl", builtin_iswcntrl),
+            ("wmemset", builtin_wmemset),
+            ("strxfrm", builtin_strxfrm),
+            ("btowc", builtin_btowc),
+            ("iswupper", builtin_iswupper),
+            ("closelog", builtin_closelog),
+            ("__ctype_get_mb_cur_max", builtin_ctype_mb_cur_max),
+            ("openlog", builtin_openlog),
+            (
+                "pthread_mutexattr_settype",
+                builtin_pthread_mutexattr_settype,
+            ),
+            (
+                "pthread_mutexattr_gettype",
+                builtin_pthread_mutexattr_gettype,
+            ),
+            ("pthread_mutexattr_init", builtin_pthread_mutexattr_init),
+            ("vsscanf", builtin_vsscanf),
+            ("acos", builtin_acos),
+            ("wcscoll", builtin_wcscoll),
+            ("wcsnrtombs", builtin_wcsnrtombs),
+            ("strtoll_l", builtin_strtoll_l),
+            ("__strlen_chk", builtin_strlen_chk),
+            ("uselocale", builtin_uselocale),
+            ("strftime", builtin_strftime),
+            ("iswlower", builtin_iswlower),
+            ("mbrtowc", builtin_mbrtowc),
+            ("wcsxfrm", builtin_wcsxfrm),
+            ("fseeko", builtin_fseeko),
+            ("setlocale", builtin_setlocale),
+            ("__umask_chk", builtin_umask_chk),
+            ("umask", builtin_umask),
+            ("sin", builtin_sin),
+            ("asin", builtin_asin),
+            ("ftello", builtin_ftello),
+            ("towupper", builtin_towupper),
+            ("inotify_add_watch", builtin_inotify_add_watch),
+            ("inotify_rm_watch", builtin_inotify_rm_watch),
+            ("wcstoull", builtin_wcstoull),
+            ("cos", builtin_cos),
+            ("localeconv", builtin_localeconv),
+            ("pthread_cond_timedwait", builtin_pthread_cond_timedwait),
+            ("usleep", builtin_usleep),
+            ("mbsnrtowcs", builtin_mbsnrtowcs),
+            ("iswpunct", builtin_iswpunct),
+            ("nanosleep", builtin_nanosleep),
+            ("__vsnprintf_chk", builtin_vsnprintf_chk),
+            ("flock", builtin_flock),
+            (
+                "pthread_mutexattr_destroy",
+                builtin_pthread_mutexattr_destroy,
+            ),
+            ("inotify_init", builtin_inotify_init),
+            ("inotify_init1", builtin_inotify_init1),
+            ("wmemchr", builtin_wmemchr),
+            ("tan", builtin_tan),
+            ("syslog", builtin_syslog),
+            ("vsyslog", builtin_vsyslog),
+            ("strcoll", builtin_strcoll),
+            ("__strncat_chk", builtin_strncat_chk),
+            ("strtoull_l", builtin_strtoull_l),
+            ("iswspace", builtin_iswspace),
+            ("iswdigit", builtin_iswdigit),
+            ("wctob", builtin_wctob),
+            ("iswblank", builtin_iswblank),
+            ("swprintf", builtin_swprintf),
+            ("vswprintf", builtin_vswprintf),
+            ("iswprint", builtin_iswprint),
+            ("syscall", builtin_syscall),
+            ("wcslen", builtin_wcslen),
+            ("freelocale", builtin_freelocale),
+            ("wcrtomb", builtin_wcrtomb),
+            ("realpath", builtin_realpath),
+            ("posix_memalign", builtin_posix_memalign),
+            ("memalign", builtin_memalign),
+            ("aligned_alloc", builtin_aligned_alloc),
+            ("mbsrtowcs", builtin_mbsrtowcs),
+            ("wmemcpy", builtin_wmemcpy),
+            ("wcscmp", builtin_wcscmp),
+            ("wcsncmp", builtin_wcsncmp),
+            ("wcscpy", builtin_wcscpy),
+            ("wcsncpy", builtin_wcsncpy),
+            ("wcscat", builtin_wcscat),
+            ("wcsncat", builtin_wcsncat),
+            ("wcschr", builtin_wcschr),
+            ("wcsrchr", builtin_wcsrchr),
+            ("mbstowcs", builtin_mbstowcs),
+            ("wcstombs", builtin_wcstombs),
+            // libm family.
+            ("sinh", builtin_sinh),
+            ("cosh", builtin_cosh),
+            ("tanh", builtin_tanh),
+            ("asinh", builtin_asinh),
+            ("acosh", builtin_acosh),
+            ("atanh", builtin_atanh),
+            ("exp", builtin_exp),
+            ("exp2", builtin_exp2),
+            ("expm1", builtin_expm1),
+            ("log", builtin_log),
+            ("log2", builtin_log2),
+            ("log10", builtin_log10),
+            ("log1p", builtin_log1p),
+            ("sqrt", builtin_sqrt),
+            ("cbrt", builtin_cbrt),
+            ("ceil", builtin_ceil),
+            ("floor", builtin_floor),
+            ("trunc", builtin_trunc),
+            ("round", builtin_round),
+            ("rint", builtin_rint),
+            ("nearbyint", builtin_nearbyint),
+            ("fabs", builtin_fabs),
+            ("pow", builtin_pow),
+            ("atan2", builtin_atan2),
+            ("hypot", builtin_hypot),
+            ("fmod", builtin_fmod),
+            ("remainder", builtin_remainder),
+            ("fmax", builtin_fmax),
+            ("fmin", builtin_fmin),
+            ("fdim", builtin_fdim),
+            ("copysign", builtin_copysign),
+            ("nextafter", builtin_nextafter),
+            ("scalbn", builtin_scalbn),
+            ("ldexp", builtin_ldexp),
+            ("frexp", builtin_frexp),
+            ("modf", builtin_modf),
+            ("sinf", builtin_sinf),
+            ("cosf", builtin_cosf),
+            ("tanf", builtin_tanf),
+            ("asinf", builtin_asinf),
+            ("acosf", builtin_acosf),
+            ("atanf", builtin_atanf),
+            ("sinhf", builtin_sinhf),
+            ("coshf", builtin_coshf),
+            ("tanhf", builtin_tanhf),
+            ("expf", builtin_expf),
+            ("exp2f", builtin_exp2f),
+            ("logf", builtin_logf),
+            ("log2f", builtin_log2f),
+            ("log10f", builtin_log10f),
+            ("sqrtf", builtin_sqrtf),
+            ("cbrtf", builtin_cbrtf),
+            ("ceilf", builtin_ceilf),
+            ("floorf", builtin_floorf),
+            ("truncf", builtin_truncf),
+            ("roundf", builtin_roundf),
+            ("rintf", builtin_rintf),
+            ("fabsf", builtin_fabsf),
+            ("powf", builtin_powf),
+            ("atan2f", builtin_atan2f),
+            ("hypotf", builtin_hypotf),
+            ("fmodf", builtin_fmodf),
+            ("fmaxf", builtin_fmaxf),
+            ("fminf", builtin_fminf),
+            ("copysignf", builtin_copysignf),
+            ("scalbnf", builtin_scalbnf),
+            ("modff", builtin_modff),
         ];
         for (name, handler) in builtins {
             // Fresh bridge: registration cannot fail.
@@ -2591,8 +2874,11 @@ fn builtin_android_log_print(context: &mut HostContext<'_>) -> HostResult<HostRe
 }
 
 /// Minimal printf for guest log lines: `%s %d %i %u %x %X %p %c %%`,
-/// optional `l`/`ll`/`z` length and simple width/zero-pad. Unknown
-/// conversions are emitted literally instead of guessing.
+/// `%ls`/`%lc` wide variants, optional `l`/`ll`/`z` length, simple
+/// width/zero-pad/left-justify and `%.N` precision for strings.
+/// Floating conversions are not rendered (FP varargs travel in `v`
+/// registers this path does not model) and unknown conversions are
+/// emitted literally instead of guessing.
 fn format_guest(context: &HostContext<'_>, format: &str, args: &[u64]) -> HostResult<String> {
     let mut out = String::new();
     let mut next_arg = 0usize;
@@ -2603,18 +2889,48 @@ fn format_guest(context: &HostContext<'_>, format: &str, args: &[u64]) -> HostRe
             continue;
         }
         let mut spec = String::from("%");
-        // Flags / width.
+        let mut left_justify = false;
+        let mut zero_pad = false;
         while let Some(&next) = chars.peek() {
-            if next.is_ascii_digit() || matches!(next, '-' | '+' | ' ' | '#' | '0') {
+            if matches!(next, '-' | '+' | ' ' | '#' | '0') {
+                left_justify |= next == '-';
+                zero_pad |= next == '0';
                 spec.push(next);
                 chars.next();
             } else {
                 break;
             }
         }
-        // Length modifiers.
+        let mut width = 0usize;
+        while let Some(&next) = chars.peek() {
+            if next.is_ascii_digit() {
+                width = width.saturating_mul(10) + (next as usize - '0' as usize);
+                spec.push(next);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            spec.push('.');
+            chars.next();
+            let mut value = 0usize;
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    value = value.saturating_mul(10) + (next as usize - '0' as usize);
+                    spec.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            precision = Some(value);
+        }
+        let mut length = String::new();
         while let Some(&next) = chars.peek() {
             if matches!(next, 'l' | 'h' | 'z' | 't' | 'j') {
+                length.push(next);
                 spec.push(next);
                 chars.next();
             } else {
@@ -2631,7 +2947,17 @@ fn format_guest(context: &HostContext<'_>, format: &str, args: &[u64]) -> HostRe
         }
         let value = args.get(next_arg).copied().unwrap_or(0);
         next_arg += 1;
-        let rendered = match conversion {
+        let mut rendered = match conversion {
+            's' if length.contains('l') => {
+                if value == 0 {
+                    "(null)".to_owned()
+                } else {
+                    read_wide_string(context, value)?
+                        .iter()
+                        .filter_map(|unit| char::from_u32(*unit))
+                        .collect()
+                }
+            }
             's' => {
                 if value == 0 {
                     "(null)".to_owned()
@@ -2643,10 +2969,31 @@ fn format_guest(context: &HostContext<'_>, format: &str, args: &[u64]) -> HostRe
             'u' => format!("{value}"),
             'x' => format!("{value:x}"),
             'X' => format!("{value:X}"),
+            'o' => format!("{value:o}"),
             'p' => format!("{value:#x}"),
             'c' => char::from_u32(value as u32).unwrap_or('?').to_string(),
             other => format!("%{other}"),
         };
+        if conversion == 's' {
+            if let Some(limit) = precision {
+                rendered = rendered.chars().take(limit).collect();
+            }
+        }
+        let rendered_len = rendered.chars().count();
+        if rendered_len < width {
+            let pad = width - rendered_len;
+            if left_justify {
+                rendered.push_str(&" ".repeat(pad));
+            } else if zero_pad && matches!(conversion, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
+                let (sign, digits) = match rendered.strip_prefix('-') {
+                    Some(rest) => ("-", rest.to_owned()),
+                    None => ("", rendered),
+                };
+                rendered = format!("{sign}{}{digits}", "0".repeat(pad));
+            } else {
+                rendered = format!("{}{rendered}", " ".repeat(pad));
+            }
+        }
         out.push_str(&rendered);
     }
     Ok(out)
@@ -3674,6 +4021,8 @@ fn fd_read(
         Some(
             GuestFd::SocketPending { .. } | GuestFd::TcpListener(_) | GuestFd::UnixListener(_),
         ) => Ok(Err(ENOTCONN)),
+        // No host watcher yet: no events, never fabricated ones.
+        Some(GuestFd::Inotify { .. }) => Ok(Err(EAGAIN)),
     }
 }
 
@@ -4477,15 +4826,31 @@ fn builtin_pthread_mutex_init(context: &mut HostContext<'_>) -> HostResult<HostR
     if address == 0 {
         return pthread_return(EINVAL);
     }
-    // arg(1) attr ignored (only the default non-recursive type exists).
+    // Mutex layout (ours, inside Bionic's 40-byte struct): owner at
+    // +0, recursion count at +8, type at +16 (from the attr).
+    let kind = if context.arg(1) != 0 {
+        context.memory.read_int(context.arg(1), 4).unwrap_or(0)
+    } else {
+        0
+    };
     context.memory.write_int(address, 8, 0)?;
+    context.memory.write_int(address + 8, 8, 0)?;
+    context.memory.write_int(address + 16, 8, kind)?;
     pthread_return(0)
 }
 
 fn builtin_pthread_mutex_lock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const PTHREAD_MUTEX_RECURSIVE: u64 = 1;
     let address = context.arg(0);
     let owner = mutex_owner(context, address)?;
     if owner != 0 {
+        if owner == context.state.current_thread
+            && context.memory.read_int(address + 16, 8).unwrap_or(0) == PTHREAD_MUTEX_RECURSIVE
+        {
+            let count = context.memory.read_int(address + 8, 8).unwrap_or(1);
+            context.memory.write_int(address + 8, 8, count + 1)?;
+            return pthread_return(0);
+        }
         // Held by self (non-recursive) or by a non-running job: in a
         // cooperative model waiting would deadlock the whole process.
         return pthread_return(EDEADLK);
@@ -4493,17 +4858,25 @@ fn builtin_pthread_mutex_lock(context: &mut HostContext<'_>) -> HostResult<HostR
     context
         .memory
         .write_int(address, 8, context.state.current_thread)?;
+    context.memory.write_int(address + 8, 8, 1)?;
     pthread_return(0)
 }
 
 fn builtin_pthread_mutex_trylock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let address = context.arg(0);
     if mutex_owner(context, address)? != 0 {
+        // Recursive self-trylock succeeds like lock.
+        if mutex_owner(context, address)? == context.state.current_thread
+            && context.memory.read_int(address + 16, 8).unwrap_or(0) == 1
+        {
+            return builtin_pthread_mutex_lock(context);
+        }
         return pthread_return(EBUSY);
     }
     context
         .memory
         .write_int(address, 8, context.state.current_thread)?;
+    context.memory.write_int(address + 8, 8, 1)?;
     pthread_return(0)
 }
 
@@ -4512,7 +4885,13 @@ fn builtin_pthread_mutex_unlock(context: &mut HostContext<'_>) -> HostResult<Hos
     if mutex_owner(context, address)? != context.state.current_thread {
         return pthread_return(EPERM);
     }
-    context.memory.write_int(address, 8, 0)?;
+    let count = context.memory.read_int(address + 8, 8).unwrap_or(1);
+    if count > 1 {
+        context.memory.write_int(address + 8, 8, count - 1)?;
+    } else {
+        context.memory.write_int(address, 8, 0)?;
+        context.memory.write_int(address + 8, 8, 0)?;
+    }
     pthread_return(0)
 }
 
@@ -5113,13 +5492,21 @@ fn builtin_strtod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             best = Some((value, end));
         }
     }
-    if let Some((value, consumed)) = best {
-        write_endptr(context, context.arg(1), start, leading + consumed);
-        Ok(value.to_bits().into())
-    } else {
-        write_endptr(context, context.arg(1), start, 0);
-        Ok(0f64.to_bits().into())
-    }
+    let (value, consumed) = match best {
+        Some((value, consumed)) => (value, leading + consumed),
+        None => (0.0, 0),
+    };
+    write_endptr(context, context.arg(1), start, consumed);
+    // AAPCS64: double return travels in d0 (low half of v0).
+    context.cpu.v[0] = u128::from(value.to_bits());
+    Ok(value.to_bits().into())
+}
+
+fn builtin_strtof(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strtod(context)?;
+    let value = f64::from_bits(context.cpu.v[0] as u64) as f32;
+    context.cpu.v[0] = u128::from(value.to_bits());
+    Ok(u64::from(value.to_bits()).into())
 }
 
 /// ANSI C example LCG: `state = state*1103515245 + 12345`, returns
@@ -6836,6 +7223,7 @@ fn poll_ready(context: &mut HostContext<'_>, fd: i32, events: i16) -> i16 {
         Some(GuestFd::SocketPending { .. }) => {
             revents |= events & POLLOUT;
         }
+        Some(GuestFd::Inotify { .. }) => {}
     }
     revents
 }
@@ -7652,6 +8040,18 @@ fn builtin_sscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let input = context.read_cstring(context.arg(0))?;
     let format = context.read_cstring(context.arg(1))?;
     let args = varargs(context, 2);
+    scan_guest(context, &input, &format, &args)
+}
+
+/// Shared `sscanf`/`vsscanf` core over already-collected arguments.
+fn scan_guest(
+    context: &mut HostContext<'_>,
+    input: &[u8],
+    format: &[u8],
+    args: &[u64],
+) -> HostResult<HostReturn> {
+    let input: &[u8] = input;
+    let format: &[u8] = format;
     let mut arg_index = 0usize;
     let mut pos = 0usize;
     let mut assigned = 0i64;
@@ -10743,6 +11143,1875 @@ fn builtin_zerror(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(ptr.into())
 }
 
+// ---------------------------------------------------------------------------
+// Wide-char / locale / libm / fortify layer: the 83-symbol surface
+// Free Fire 1.135.1 asked for after the stdio/socket layer, plus the
+// probable libm family. `wchar_t` is 4 bytes (AArch64 Bionic) and the
+// multibyte encoding is UTF-8. The locale model is C/POSIX/C.UTF-8
+// only: other locale names are refused (NULL/ENOENT), never faked.
+// FP arguments and returns travel in `v0`/`v1` per AAPCS64.
+// ---------------------------------------------------------------------------
+
+const WEOF: i64 = -1;
+const MAX_WIDE: usize = 1024 * 1024;
+
+/// Read a NUL-terminated wide string (4-byte units, without the NUL).
+fn read_wide_string(context: &HostContext<'_>, address: u64) -> HostResult<Vec<u32>> {
+    if address == 0 {
+        return Err(HostError::new("null guest wide string pointer"));
+    }
+    let mut out = Vec::new();
+    loop {
+        let unit = context
+            .memory
+            .read_int(address + (out.len() as u64) * 4, 4)? as u32;
+        if unit == 0 {
+            return Ok(out);
+        }
+        out.push(unit);
+        if out.len() > MAX_WIDE {
+            return Err(HostError::new("guest wide string exceeds bound"));
+        }
+    }
+}
+
+fn write_wide_units(context: &mut HostContext<'_>, address: u64, units: &[u32]) -> HostResult<()> {
+    let mut bytes = Vec::with_capacity(units.len() * 4);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    context.write_bytes(address, &bytes)
+}
+
+/// Strict UTF-8 decode of one scalar from the front of `bytes`.
+/// `Ok(Some((scalar, len)))`, `Ok(None)` = incomplete sequence,
+/// `Err(())` = invalid.
+fn decode_utf8(bytes: &[u8]) -> Result<Option<(u32, usize)>, ()> {
+    let Some(&first) = bytes.first() else {
+        return Ok(None);
+    };
+    if first < 0x80 {
+        return Ok(Some((u32::from(first), 1)));
+    }
+    let (len, mut value, min) = if first & 0xe0 == 0xc0 {
+        (2usize, u32::from(first & 0x1f), 0x80u32)
+    } else if first & 0xf0 == 0xe0 {
+        (3, u32::from(first & 0x0f), 0x800)
+    } else if first & 0xf8 == 0xf0 {
+        (4, u32::from(first & 0x07), 0x1_0000)
+    } else {
+        return Err(());
+    };
+    if bytes.len() < len {
+        // Incomplete only if the available continuation bytes are valid.
+        if bytes[1..].iter().all(|b| b & 0xc0 == 0x80) {
+            return Ok(None);
+        }
+        return Err(());
+    }
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return Err(());
+        }
+        value = (value << 6) | u32::from(byte & 0x3f);
+    }
+    if value < min || value > 0x10_ffff || (0xd800..0xe000).contains(&value) {
+        return Err(());
+    }
+    Ok(Some((value, len)))
+}
+
+fn encode_utf8(scalar: u32, out: &mut [u8; 4]) -> Option<usize> {
+    let ch = char::from_u32(scalar)?;
+    Some(ch.encode_utf8(out).len())
+}
+
+fn wide_char(context: &HostContext<'_>) -> Option<char> {
+    let value = context.arg(0) as u32;
+    if context.arg(0) as i64 == WEOF {
+        return None;
+    }
+    char::from_u32(value)
+}
+
+macro_rules! isw_builtin {
+    ($name:ident, $pred:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let pred: fn(char) -> bool = $pred;
+            Ok(i64::from(wide_char(context).is_some_and(pred)).into())
+        }
+    };
+}
+
+isw_builtin!(builtin_iswalpha, |c| c.is_alphabetic());
+isw_builtin!(builtin_iswalnum, |c| c.is_alphanumeric());
+isw_builtin!(builtin_iswdigit, |c| c.is_ascii_digit());
+isw_builtin!(builtin_iswxdigit, |c| c.is_ascii_hexdigit());
+isw_builtin!(builtin_iswspace, |c| c.is_whitespace());
+isw_builtin!(builtin_iswblank, |c| c == ' ' || c == '\t');
+isw_builtin!(builtin_iswcntrl, |c| c.is_control());
+isw_builtin!(builtin_iswprint, |c| !c.is_control());
+isw_builtin!(builtin_iswgraph, |c| !c.is_control() && !c.is_whitespace());
+isw_builtin!(builtin_iswpunct, |c| {
+    !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()
+});
+isw_builtin!(builtin_iswupper, |c| c.is_uppercase());
+isw_builtin!(builtin_iswlower, |c| c.is_lowercase());
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_towlower(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(match wide_char(context) {
+        Some(c) => i64::from(c.to_lowercase().next().unwrap_or(c) as u32).into(),
+        None => WEOF.into(),
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_towupper(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(match wide_char(context) {
+        Some(c) => i64::from(c.to_uppercase().next().unwrap_or(c) as u32).into(),
+        None => WEOF.into(),
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_btowc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = context.arg(0) as i32;
+    // UTF-8: only ASCII bytes are complete characters by themselves.
+    if (0..0x80).contains(&value) {
+        Ok(i64::from(value).into())
+    } else {
+        Ok(WEOF.into())
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_wctob(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match wide_char(context) {
+        Some(c) if (c as u32) < 0x80 => Ok(i64::from(c as u32).into()),
+        _ => Ok(WEOF.into()),
+    }
+}
+
+fn builtin_wcslen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(read_wide_string(context, context.arg(0))?.len().into())
+}
+
+fn read_wide_units(context: &HostContext<'_>, address: u64, count: usize) -> HostResult<Vec<u32>> {
+    if count > MAX_WIDE {
+        return Err(HostError::new("wide unit count exceeds bound"));
+    }
+    let bytes = context.read_bytes(address, count * 4)?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
+fn builtin_wmemcpy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let units = read_wide_units(context, context.arg(1), count)?;
+    write_wide_units(context, context.arg(0), &units)?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wmemmove(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // Reading all units first makes overlap safe by construction.
+    builtin_wmemcpy(context)
+}
+
+fn builtin_wmemset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if count > MAX_WIDE {
+        return Err(HostError::new("wide unit count exceeds bound"));
+    }
+    let units = vec![context.arg(1) as u32; count];
+    write_wide_units(context, context.arg(0), &units)?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wmemcmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let left = read_wide_units(context, context.arg(0), count)?;
+    let right = read_wide_units(context, context.arg(1), count)?;
+    for (a, b) in left.iter().zip(&right) {
+        if a != b {
+            return Ok((i64::from(*a) - i64::from(*b)).into());
+        }
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_wmemchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let units = read_wide_units(context, context.arg(0), count)?;
+    let wanted = context.arg(1) as u32;
+    match units.iter().position(|unit| *unit == wanted) {
+        Some(index) => Ok((context.arg(0) + (index as u64) * 4).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_wcscmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let left = read_wide_string(context, context.arg(0))?;
+    let right = read_wide_string(context, context.arg(1))?;
+    for index in 0..=left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return Ok((i64::from(a) - i64::from(b)).into());
+        }
+        if a == 0 {
+            break;
+        }
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_wcsncmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let left = read_wide_string(context, context.arg(0))?;
+    let right = read_wide_string(context, context.arg(1))?;
+    for index in 0..limit {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return Ok((i64::from(a) - i64::from(b)).into());
+        }
+        if a == 0 {
+            break;
+        }
+    }
+    Ok(0i64.into())
+}
+
+fn builtin_wcscpy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mut units = read_wide_string(context, context.arg(1))?;
+    units.push(0);
+    write_wide_units(context, context.arg(0), &units)?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wcsncpy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if limit > MAX_WIDE {
+        return Err(HostError::new("wide unit count exceeds bound"));
+    }
+    let source = read_wide_string(context, context.arg(1))?;
+    let mut units: Vec<u32> = source.into_iter().take(limit).collect();
+    units.resize(limit, 0);
+    write_wide_units(context, context.arg(0), &units)?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wcscat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let existing = read_wide_string(context, context.arg(0))?;
+    let mut addition = read_wide_string(context, context.arg(1))?;
+    addition.push(0);
+    write_wide_units(
+        context,
+        context.arg(0) + (existing.len() as u64) * 4,
+        &addition,
+    )?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wcsncat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let existing = read_wide_string(context, context.arg(0))?;
+    let mut addition: Vec<u32> = read_wide_string(context, context.arg(1))?
+        .into_iter()
+        .take(limit)
+        .collect();
+    addition.push(0);
+    write_wide_units(
+        context,
+        context.arg(0) + (existing.len() as u64) * 4,
+        &addition,
+    )?;
+    Ok(context.arg(0).into())
+}
+
+fn builtin_wcschr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let units = read_wide_string(context, context.arg(0))?;
+    let wanted = context.arg(1) as u32;
+    if wanted == 0 {
+        return Ok((context.arg(0) + (units.len() as u64) * 4).into());
+    }
+    match units.iter().position(|unit| *unit == wanted) {
+        Some(index) => Ok((context.arg(0) + (index as u64) * 4).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+fn builtin_wcsrchr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let units = read_wide_string(context, context.arg(0))?;
+    let wanted = context.arg(1) as u32;
+    if wanted == 0 {
+        return Ok((context.arg(0) + (units.len() as u64) * 4).into());
+    }
+    match units.iter().rposition(|unit| *unit == wanted) {
+        Some(index) => Ok((context.arg(0) + (index as u64) * 4).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+/// Parse a wide integer prefix; returns (value, units consumed,
+/// negative). Mirrors `parse_c_int` for `wchar_t` input.
+fn parse_wide_int(units: &[u32], base_arg: u64) -> (u128, usize, bool) {
+    let chars: Vec<char> = units
+        .iter()
+        .map(|unit| char::from_u32(*unit).unwrap_or('\0'))
+        .collect();
+    let mut index = 0usize;
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < chars.len() && (chars[index] == '+' || chars[index] == '-') {
+        negative = chars[index] == '-';
+        index += 1;
+    }
+    let mut base = u32::try_from(base_arg).unwrap_or(0);
+    if base == 0 {
+        base = if chars.get(index) == Some(&'0') && matches!(chars.get(index + 1), Some('x' | 'X'))
+        {
+            16
+        } else if chars.get(index) == Some(&'0') {
+            8
+        } else {
+            10
+        };
+    }
+    if base == 16
+        && chars.get(index) == Some(&'0')
+        && matches!(chars.get(index + 1), Some('x' | 'X'))
+    {
+        index += 2;
+    }
+    let start_digits = index;
+    let mut value: u128 = 0;
+    while index < chars.len() {
+        let Some(digit) = chars[index].to_digit(base) else {
+            break;
+        };
+        value = value
+            .saturating_mul(u128::from(base))
+            .saturating_add(u128::from(digit));
+        index += 1;
+    }
+    if index == start_digits {
+        return (0, 0, false);
+    }
+    (value, index, negative)
+}
+
+fn wide_strtol(context: &mut HostContext<'_>, unsigned: bool) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let units = read_wide_string(context, start)?;
+    let (value, consumed, negative) = parse_wide_int(&units, context.arg(2));
+    write_endptr(context, context.arg(1), start, consumed * 4);
+    if consumed == 0 {
+        return Ok(0i64.into());
+    }
+    if unsigned {
+        if value > u128::from(u64::MAX) {
+            context.set_errno(ERANGE);
+            return Ok(u64::MAX.into());
+        }
+        let value = value as u64;
+        return Ok(if negative {
+            value.wrapping_neg()
+        } else {
+            value
+        }
+        .into());
+    }
+    let limit = if negative {
+        (i64::MAX as u128) + 1
+    } else {
+        i64::MAX as u128
+    };
+    if value > limit {
+        context.set_errno(ERANGE);
+        return Ok(if negative { i64::MIN } else { i64::MAX }.into());
+    }
+    let signed = if negative {
+        (value as i64).wrapping_neg()
+    } else {
+        value as i64
+    };
+    Ok(signed.into())
+}
+
+fn builtin_wcstol(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtol(context, false)
+}
+
+fn builtin_wcstoll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtol(context, false)
+}
+
+fn builtin_wcstoul(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtol(context, true)
+}
+
+fn builtin_wcstoull(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtol(context, true)
+}
+
+/// Longest float prefix of a wide string, as (value, units consumed).
+fn parse_wide_float(units: &[u32]) -> Option<(f64, usize)> {
+    let text: String = units
+        .iter()
+        .filter_map(|unit| char::from_u32(*unit))
+        .collect();
+    let trimmed = text.trim_start();
+    let leading_chars = text.chars().count() - trimmed.chars().count();
+    let mut best: Option<(f64, usize)> = None;
+    for (end, _) in trimmed.char_indices().skip(1).chain([(trimmed.len(), ' ')]) {
+        if let Ok(value) = trimmed[..end].parse::<f64>() {
+            best = Some((value, leading_chars + trimmed[..end].chars().count()));
+        }
+    }
+    best
+}
+
+fn wide_strtod(context: &mut HostContext<'_>, single: bool) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let units = read_wide_string(context, start)?;
+    let (value, consumed) = parse_wide_float(&units).unwrap_or((0.0, 0));
+    write_endptr(context, context.arg(1), start, consumed * 4);
+    if single {
+        let value = value as f32;
+        context.cpu.v[0] = u128::from(value.to_bits());
+        Ok(u64::from(value.to_bits()).into())
+    } else {
+        // wcstod and wcstold (long double == double on AArch64).
+        context.cpu.v[0] = u128::from(value.to_bits());
+        Ok(value.to_bits().into())
+    }
+}
+
+fn builtin_wcstod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtod(context, false)
+}
+
+fn builtin_wcstold(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtod(context, false)
+}
+
+fn builtin_wcstof(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    wide_strtod(context, true)
+}
+
+/// Shared mbtowc/mbrtowc/mbrlen core. Returns the C return value:
+/// bytes consumed, 0 for the NUL character, -1 invalid (EILSEQ),
+/// -2 incomplete (mbrtowc/mbrlen only; mbtowc reports -1).
+fn multibyte_to_wide(
+    context: &mut HostContext<'_>,
+    pwc: u64,
+    source: u64,
+    limit: usize,
+    restartable: bool,
+) -> HostResult<HostReturn> {
+    if source == 0 {
+        // Query/reset shift state: UTF-8 is stateless.
+        return Ok(0i64.into());
+    }
+    if limit == 0 {
+        return Ok(if restartable { -2i64 } else { -1i64 }.into());
+    }
+    let bytes = context.read_bytes(source, limit.min(4))?;
+    match decode_utf8(&bytes) {
+        Ok(Some((0, _))) => {
+            if pwc != 0 {
+                context.memory.write_int(pwc, 4, 0)?;
+            }
+            Ok(0i64.into())
+        }
+        Ok(Some((scalar, len))) => {
+            if pwc != 0 {
+                context.memory.write_int(pwc, 4, u64::from(scalar))?;
+            }
+            Ok(i64::try_from(len).unwrap_or(0).into())
+        }
+        Ok(None) => Ok(if restartable { -2i64 } else { -1i64 }.into()),
+        Err(()) => {
+            context.set_errno(EILSEQ);
+            Ok((-1i64).into())
+        }
+    }
+}
+
+fn builtin_mbtowc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    multibyte_to_wide(context, context.arg(0), context.arg(1), limit, false)
+}
+
+fn builtin_mbrtowc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    multibyte_to_wide(context, context.arg(0), context.arg(1), limit, true)
+}
+
+fn builtin_mbrlen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let limit = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    multibyte_to_wide(context, 0, context.arg(0), limit, true)
+}
+
+fn builtin_wcrtomb(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mut buffer = [0u8; 4];
+    if context.arg(0) == 0 {
+        // Reset shift state; stateless UTF-8 needs one byte for NUL.
+        return Ok(1i64.into());
+    }
+    if let Some(len) = encode_utf8(context.arg(1) as u32, &mut buffer) {
+        context.write_bytes(context.arg(0), &buffer[..len])?;
+        Ok(i64::try_from(len).unwrap_or(0).into())
+    } else {
+        context.set_errno(EILSEQ);
+        Ok((-1i64).into())
+    }
+}
+
+/// `wcsnrtombs(dst, &src, nwc, len, ps)`: wide -> UTF-8 bytes.
+fn builtin_wcsnrtombs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dest = context.arg(0);
+    let source_ptr = context.arg(1);
+    if source_ptr == 0 {
+        return context.fail(EINVAL);
+    }
+    let source = context.memory.read_int(source_ptr, 8)?;
+    let max_wide = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    let capacity = usize::try_from(context.arg(3)).unwrap_or(usize::MAX);
+    let units = read_wide_string(context, source)?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut consumed = 0usize;
+    let mut terminated = false;
+    for unit in units.iter().take(max_wide) {
+        let mut buffer = [0u8; 4];
+        let Some(len) = encode_utf8(*unit, &mut buffer) else {
+            context.set_errno(EILSEQ);
+            return Ok((-1i64).into());
+        };
+        if dest != 0 && out.len() + len > capacity {
+            break;
+        }
+        out.extend_from_slice(&buffer[..len]);
+        consumed += 1;
+    }
+    if consumed == units.len().min(max_wide) && units.len() <= max_wide {
+        // Reached the terminating NUL.
+        if dest == 0 || out.len() < capacity {
+            out.push(0);
+            terminated = true;
+        }
+    }
+    if dest != 0 {
+        context.write_bytes(dest, &out)?;
+        let next = if terminated {
+            0
+        } else {
+            source + (consumed as u64) * 4
+        };
+        context.memory.write_int(source_ptr, 8, next)?;
+    }
+    let written = if terminated { out.len() - 1 } else { out.len() };
+    Ok(written.into())
+}
+
+/// `mbsnrtowcs(dst, &src, nms, len, ps)` / `mbsrtowcs(dst, &src, len, ps)`.
+fn multibyte_to_wide_string(
+    context: &mut HostContext<'_>,
+    max_bytes: Option<usize>,
+) -> HostResult<HostReturn> {
+    let dest = context.arg(0);
+    let source_ptr = context.arg(1);
+    if source_ptr == 0 {
+        return context.fail(EINVAL);
+    }
+    let source = context.memory.read_int(source_ptr, 8)?;
+    let capacity =
+        usize::try_from(context.arg(if max_bytes.is_some() { 3 } else { 2 })).unwrap_or(usize::MAX);
+    let bytes = context.read_cstring(source)?;
+    let limit = max_bytes.map_or(bytes.len(), |max| max.min(bytes.len()));
+    let mut units: Vec<u32> = Vec::new();
+    let mut pos = 0usize;
+    let mut terminated = false;
+    while pos < limit {
+        match decode_utf8(&bytes[pos..limit]) {
+            Ok(Some((scalar, len))) => {
+                if dest != 0 && units.len() >= capacity {
+                    break;
+                }
+                units.push(scalar);
+                pos += len;
+            }
+            Ok(None) => break,
+            Err(()) => {
+                context.set_errno(EILSEQ);
+                return Ok((-1i64).into());
+            }
+        }
+    }
+    if pos >= bytes.len() && max_bytes.map_or(true, |max| bytes.len() < max) {
+        terminated = true;
+    }
+    if dest != 0 {
+        let mut written = units.clone();
+        if terminated && written.len() < capacity {
+            written.push(0);
+        }
+        write_wide_units(context, dest, &written)?;
+        let next = if terminated { 0 } else { source + pos as u64 };
+        context.memory.write_int(source_ptr, 8, next)?;
+    }
+    Ok(units.len().into())
+}
+
+fn builtin_mbsnrtowcs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let max_bytes = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    multibyte_to_wide_string(context, Some(max_bytes))
+}
+
+fn builtin_mbsrtowcs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    multibyte_to_wide_string(context, None)
+}
+
+fn builtin_mbstowcs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // mbstowcs(dst, src, len): like mbsrtowcs with a fixed source.
+    let saved = context.cpu.x[1];
+    let holder = alloc_handle(context, 8)?;
+    context.memory.write_int(holder, 8, saved)?;
+    context.cpu.x[1] = holder;
+    let result = multibyte_to_wide_string(context, None);
+    context.cpu.x[1] = saved;
+    result
+}
+
+fn builtin_wcstombs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // wcstombs(dst, src, len)
+    let holder = alloc_handle(context, 8)?;
+    context.memory.write_int(holder, 8, context.arg(1))?;
+    let saved2 = context.cpu.x[2];
+    context.cpu.x[1] = holder;
+    context.cpu.x[2] = u64::MAX;
+    // capacity travels in arg(3) for wcsnrtombs; move len there.
+    context.cpu.x[3] = saved2;
+    let result = builtin_wcsnrtombs(context);
+    context.cpu.x[2] = saved2;
+    result
+}
+
+/// C-locale `wcscoll`: plain wide lexicographic comparison.
+fn builtin_wcscoll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_wcscmp(context)
+}
+
+/// C-locale `wcsxfrm`: the transformed form is the string itself.
+fn builtin_wcsxfrm(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let units = read_wide_string(context, context.arg(1))?;
+    let capacity = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if context.arg(0) != 0 && capacity > 0 {
+        let take = units.len().min(capacity - 1);
+        let mut written: Vec<u32> = units[..take].to_vec();
+        written.push(0);
+        write_wide_units(context, context.arg(0), &written)?;
+    }
+    Ok(units.len().into())
+}
+
+fn swprintf_common(context: &mut HostContext<'_>, args: &[u64]) -> HostResult<HostReturn> {
+    let format_units = read_wide_string(context, context.arg(2))?;
+    let format: String = format_units
+        .iter()
+        .filter_map(|unit| char::from_u32(*unit))
+        .collect();
+    let text = format_guest(context, &format, args)?;
+    let capacity = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let units: Vec<u32> = text.chars().map(|c| c as u32).collect();
+    if context.arg(0) != 0 && capacity > 0 {
+        let take = units.len().min(capacity - 1);
+        let mut written: Vec<u32> = units[..take].to_vec();
+        written.push(0);
+        write_wide_units(context, context.arg(0), &written)?;
+    }
+    if units.len() >= capacity {
+        // C99 swprintf returns negative on truncation.
+        return Ok((-1i64).into());
+    }
+    Ok(units.len().into())
+}
+
+fn builtin_swprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let args = varargs(context, 3);
+    swprintf_common(context, &args)
+}
+
+fn builtin_vswprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let args = va_list_args(context, context.arg(3))?;
+    swprintf_common(context, &args)
+}
+
+// --- Locale model (C/POSIX/C.UTF-8 only) ---
+
+fn locale_name_accepted(name: &str) -> bool {
+    matches!(name, "C" | "POSIX" | "C.UTF-8" | "C.utf8" | "")
+}
+
+fn locale_name_ptr(context: &mut HostContext<'_>) -> HostResult<u64> {
+    if context.state.locale_name_ptr == 0 {
+        let name = context.state.locale_name.clone();
+        context.state.locale_name_ptr = guest_cstring(context, &name)?;
+    }
+    Ok(context.state.locale_name_ptr)
+}
+
+fn builtin_setlocale(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(1) == 0 {
+        return Ok(locale_name_ptr(context)?.into());
+    }
+    let name = context.read_cstring_lossy(context.arg(1))?;
+    let effective = if name.is_empty() {
+        // "" = environment; only the guest env is consulted, and only
+        // C-family values are modelled.
+        context
+            .files
+            .env("LC_ALL")
+            .or_else(|| context.files.env("LANG"))
+            .unwrap_or("C")
+            .to_owned()
+    } else {
+        name
+    };
+    if !locale_name_accepted(&effective) {
+        return Ok(0u64.into());
+    }
+    let normalised = if effective.is_empty() || effective == "POSIX" {
+        "C".to_owned()
+    } else {
+        effective
+    };
+    if normalised != context.state.locale_name {
+        context.state.locale_name = normalised;
+        context.state.locale_name_ptr = 0;
+    }
+    Ok(locale_name_ptr(context)?.into())
+}
+
+fn builtin_newlocale(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let name = context.read_cstring_lossy(context.arg(1))?;
+    if !locale_name_accepted(&name) {
+        context.set_errno(ENOENT);
+        return Ok(0u64.into());
+    }
+    let handle = alloc_handle(context, 16)?;
+    let normalised = if name.is_empty() || name == "POSIX" {
+        "C".to_owned()
+    } else {
+        name
+    };
+    context.state.locale_handles.insert(handle, normalised);
+    Ok(handle.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_uselocale(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const LC_GLOBAL_LOCALE: u64 = u64::MAX;
+    let previous = context.state.current_locale;
+    if context.arg(0) == 0 {
+        // Query only.
+        return Ok(if previous == 0 {
+            LC_GLOBAL_LOCALE
+        } else {
+            previous
+        }
+        .into());
+    }
+    if context.arg(0) == LC_GLOBAL_LOCALE {
+        context.state.current_locale = 0;
+    } else if context.state.locale_handles.contains_key(&context.arg(0)) {
+        context.state.current_locale = context.arg(0);
+    } else {
+        context.set_errno(EINVAL);
+        return Ok(0u64.into());
+    }
+    Ok(if previous == 0 {
+        LC_GLOBAL_LOCALE
+    } else {
+        previous
+    }
+    .into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_freelocale(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context
+        .state
+        .locale_handles
+        .remove(&context.arg(0))
+        .is_some()
+    {
+        if context.state.current_locale == context.arg(0) {
+            context.state.current_locale = 0;
+        }
+        context.heap.free(context.arg(0));
+    }
+    Ok(0u64.into())
+}
+
+fn builtin_localeconv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.state.localeconv_ptr == 0 {
+        // struct lconv (LP64): 10 char* then 14 char fields.
+        let dot = guest_cstring(context, ".")?;
+        let empty = guest_cstring(context, "")?;
+        let address = alloc_handle(context, 96)?;
+        for index in 0..10u64 {
+            let value = if index == 0 { dot } else { empty };
+            context.memory.write_int(address + index * 8, 8, value)?;
+        }
+        // Numeric fields are CHAR_MAX (127) = "not available" in C locale.
+        context.write_bytes(address + 80, &[127u8; 14])?;
+        context.state.localeconv_ptr = address;
+    }
+    Ok(context.state.localeconv_ptr.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_ctype_mb_cur_max(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(4i64.into()) // UTF-8
+}
+
+/// C-locale `strcoll`: byte comparison.
+fn builtin_strcoll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strcmp(context)
+}
+
+/// C-locale `strxfrm`: the transformed form is the string itself.
+fn builtin_strxfrm(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let source = context.read_cstring(context.arg(1))?;
+    let capacity = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if context.arg(0) != 0 && capacity > 0 {
+        let take = source.len().min(capacity - 1);
+        context.write_bytes(context.arg(0), &source[..take])?;
+        context.write_bytes(context.arg(0) + take as u64, &[0])?;
+    }
+    Ok(source.len().into())
+}
+
+fn read_tm(context: &HostContext<'_>, address: u64) -> HostResult<[i32; 9]> {
+    let mut fields = [0i32; 9];
+    for (index, field) in fields.iter_mut().enumerate() {
+        *field = context.memory.read_int(address + (index as u64) * 4, 4)? as u32 as i32;
+    }
+    Ok(fields)
+}
+
+fn builtin_strftime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let capacity = usize::try_from(context.arg(1)).unwrap_or(0);
+    let format = context.read_cstring_lossy(context.arg(2))?;
+    let tm = read_tm(context, context.arg(3))?;
+    let (sec, min, hour, mday, mon, year, wday, yday) = (
+        tm[0],
+        tm[1],
+        tm[2],
+        tm[3],
+        tm[4],
+        tm[5] + 1900,
+        tm[6].rem_euclid(7) as usize,
+        tm[7],
+    );
+    let hour12 = match hour.rem_euclid(24) {
+        0 => 12,
+        h if h > 12 => h - 12,
+        h => h,
+    };
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        let month_name = MONTHS
+            .get(mon.rem_euclid(12) as usize)
+            .copied()
+            .unwrap_or("");
+        match spec {
+            '%' => out.push('%'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'Y' => out.push_str(&format!("{year:04}")),
+            'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            'C' => out.push_str(&format!("{:02}", year.div_euclid(100))),
+            'm' => out.push_str(&format!("{:02}", mon + 1)),
+            'd' => out.push_str(&format!("{mday:02}")),
+            'e' => out.push_str(&format!("{mday:2}")),
+            'H' => out.push_str(&format!("{hour:02}")),
+            'k' => out.push_str(&format!("{hour:2}")),
+            'I' => out.push_str(&format!("{hour12:02}")),
+            'l' => out.push_str(&format!("{hour12:2}")),
+            'M' => out.push_str(&format!("{min:02}")),
+            'S' => out.push_str(&format!("{sec:02}")),
+            'p' => out.push_str(if hour.rem_euclid(24) < 12 { "AM" } else { "PM" }),
+            'P' => out.push_str(if hour.rem_euclid(24) < 12 { "am" } else { "pm" }),
+            'A' => out.push_str(DAYS[wday]),
+            'a' => out.push_str(&DAYS[wday][..3]),
+            'B' | 'h' => out.push_str(month_name),
+            'b' => out.push_str(&month_name[..3.min(month_name.len())]),
+            'j' => out.push_str(&format!("{:03}", yday + 1)),
+            'u' => out.push_str(&format!("{}", if wday == 0 { 7 } else { wday })),
+            'w' => out.push_str(&format!("{wday}")),
+            'U' => out.push_str(&format!("{:02}", (yday - wday as i32 + 7) / 7)),
+            'W' => out.push_str(&format!("{:02}", (yday - ((wday as i32 + 6) % 7) + 7) / 7)),
+            'F' => out.push_str(&format!("{year:04}-{:02}-{mday:02}", mon + 1)),
+            'D' => out.push_str(&format!(
+                "{:02}/{mday:02}/{:02}",
+                mon + 1,
+                year.rem_euclid(100)
+            )),
+            'T' | 'X' => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
+            'R' => out.push_str(&format!("{hour:02}:{min:02}")),
+            'r' => out.push_str(&format!(
+                "{hour12:02}:{min:02}:{sec:02} {}",
+                if hour.rem_euclid(24) < 12 { "AM" } else { "PM" }
+            )),
+            'x' => out.push_str(&format!("{:02}/{mday:02}/{year:04}", mon + 1)),
+            'c' => out.push_str(&format!(
+                "{} {} {mday:2} {hour:02}:{min:02}:{sec:02} {year:04}",
+                &DAYS[wday][..3],
+                &month_name[..3.min(month_name.len())]
+            )),
+            'Z' => out.push_str("UTC"),
+            'z' => out.push_str("+0000"),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    if capacity == 0 || out.len() + 1 > capacity {
+        return Ok(0u64.into());
+    }
+    context.write_bytes(context.arg(0), out.as_bytes())?;
+    context.write_bytes(context.arg(0) + out.len() as u64, &[0])?;
+    Ok(out.len().into())
+}
+
+fn builtin_strtold(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // long double == double on AArch64 Bionic.
+    builtin_strtod(context)
+}
+
+fn builtin_strtold_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strtod(context)
+}
+
+fn builtin_strtoll_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strtol(context)
+}
+
+fn builtin_strtoull_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strtoul(context)
+}
+
+fn builtin_atof(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strtod(context)
+}
+
+// --- libm over Rust f64/f32; FP in v0/v1 per AAPCS64 ---
+
+fn fp_arg(context: &HostContext<'_>, index: usize) -> f64 {
+    f64::from_bits(context.cpu.v[index] as u64)
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn fp_return(context: &mut HostContext<'_>, value: f64) -> HostResult<HostReturn> {
+    context.cpu.v[0] = u128::from(value.to_bits());
+    Ok(value.to_bits().into())
+}
+
+fn fp_arg32(context: &HostContext<'_>, index: usize) -> f32 {
+    f32::from_bits(context.cpu.v[index] as u32)
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn fp_return32(context: &mut HostContext<'_>, value: f32) -> HostResult<HostReturn> {
+    context.cpu.v[0] = u128::from(value.to_bits());
+    Ok(u64::from(value.to_bits()).into())
+}
+
+/// Round to nearest, ties to even (MSRV-safe `round_ties_even`).
+fn round_even(value: f64) -> f64 {
+    let floor = value.floor();
+    let diff = value - floor;
+    if diff < 0.5 {
+        floor
+    } else if diff > 0.5 {
+        floor + 1.0
+    } else if floor % 2.0 == 0.0 {
+        floor
+    } else {
+        floor + 1.0
+    }
+}
+
+fn round_even32(value: f32) -> f32 {
+    round_even(f64::from(value)) as f32
+}
+
+macro_rules! libm_unary {
+    ($name:ident, $func:expr) => {
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let func: fn(f64) -> f64 = $func;
+            let input = fp_arg(context, 0);
+            let value = func(input);
+            if value.is_nan() && !input.is_nan() {
+                context.set_errno(EDOM);
+            }
+            fp_return(context, value)
+        }
+    };
+}
+
+macro_rules! libm_unary32 {
+    ($name:ident, $func:expr) => {
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let func: fn(f32) -> f32 = $func;
+            let input = fp_arg32(context, 0);
+            let value = func(input);
+            if value.is_nan() && !input.is_nan() {
+                context.set_errno(EDOM);
+            }
+            fp_return32(context, value)
+        }
+    };
+}
+
+macro_rules! libm_binary {
+    ($name:ident, $func:expr) => {
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let func: fn(f64, f64) -> f64 = $func;
+            let (a, b) = (fp_arg(context, 0), fp_arg(context, 1));
+            let value = func(a, b);
+            if value.is_nan() && !a.is_nan() && !b.is_nan() {
+                context.set_errno(EDOM);
+            }
+            fp_return(context, value)
+        }
+    };
+}
+
+macro_rules! libm_binary32 {
+    ($name:ident, $func:expr) => {
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let func: fn(f32, f32) -> f32 = $func;
+            let (a, b) = (fp_arg32(context, 0), fp_arg32(context, 1));
+            let value = func(a, b);
+            if value.is_nan() && !a.is_nan() && !b.is_nan() {
+                context.set_errno(EDOM);
+            }
+            fp_return32(context, value)
+        }
+    };
+}
+
+libm_unary!(builtin_sin, f64::sin);
+libm_unary!(builtin_cos, f64::cos);
+libm_unary!(builtin_tan, f64::tan);
+libm_unary!(builtin_asin, f64::asin);
+libm_unary!(builtin_acos, f64::acos);
+libm_unary!(builtin_atan, f64::atan);
+libm_unary!(builtin_sinh, f64::sinh);
+libm_unary!(builtin_cosh, f64::cosh);
+libm_unary!(builtin_tanh, f64::tanh);
+libm_unary!(builtin_asinh, f64::asinh);
+libm_unary!(builtin_acosh, f64::acosh);
+libm_unary!(builtin_atanh, f64::atanh);
+libm_unary!(builtin_exp, f64::exp);
+libm_unary!(builtin_exp2, f64::exp2);
+libm_unary!(builtin_expm1, f64::exp_m1);
+libm_unary!(builtin_log, f64::ln);
+libm_unary!(builtin_log2, f64::log2);
+libm_unary!(builtin_log10, f64::log10);
+libm_unary!(builtin_log1p, f64::ln_1p);
+libm_unary!(builtin_sqrt, f64::sqrt);
+libm_unary!(builtin_cbrt, f64::cbrt);
+libm_unary!(builtin_ceil, f64::ceil);
+libm_unary!(builtin_floor, f64::floor);
+libm_unary!(builtin_trunc, f64::trunc);
+libm_unary!(builtin_round, f64::round);
+libm_unary!(builtin_rint, round_even);
+libm_unary!(builtin_nearbyint, round_even);
+libm_unary!(builtin_fabs, f64::abs);
+
+libm_unary32!(builtin_sinf, f32::sin);
+libm_unary32!(builtin_cosf, f32::cos);
+libm_unary32!(builtin_tanf, f32::tan);
+libm_unary32!(builtin_asinf, f32::asin);
+libm_unary32!(builtin_acosf, f32::acos);
+libm_unary32!(builtin_atanf, f32::atan);
+libm_unary32!(builtin_sinhf, f32::sinh);
+libm_unary32!(builtin_coshf, f32::cosh);
+libm_unary32!(builtin_tanhf, f32::tanh);
+libm_unary32!(builtin_expf, f32::exp);
+libm_unary32!(builtin_exp2f, f32::exp2);
+libm_unary32!(builtin_logf, f32::ln);
+libm_unary32!(builtin_log2f, f32::log2);
+libm_unary32!(builtin_log10f, f32::log10);
+libm_unary32!(builtin_sqrtf, f32::sqrt);
+libm_unary32!(builtin_cbrtf, f32::cbrt);
+libm_unary32!(builtin_ceilf, f32::ceil);
+libm_unary32!(builtin_floorf, f32::floor);
+libm_unary32!(builtin_truncf, f32::trunc);
+libm_unary32!(builtin_roundf, f32::round);
+libm_unary32!(builtin_rintf, round_even32);
+libm_unary32!(builtin_fabsf, f32::abs);
+
+libm_binary!(builtin_pow, f64::powf);
+libm_binary!(builtin_atan2, f64::atan2);
+libm_binary!(builtin_hypot, f64::hypot);
+libm_binary!(builtin_fmod, |a, b| a % b);
+libm_binary!(builtin_remainder, |a, b| { a - round_even(a / b) * b });
+libm_binary!(builtin_fmax, f64::max);
+libm_binary!(builtin_fmin, f64::min);
+libm_binary!(builtin_fdim, |a, b| if a > b { a - b } else { 0.0 });
+libm_binary!(builtin_copysign, f64::copysign);
+#[allow(clippy::float_cmp)] // nextafter equality is exact by definition
+fn builtin_nextafter(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let (a, b) = (fp_arg(context, 0), fp_arg(context, 1));
+    let value = if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == b {
+        b
+    } else if (b > a) == (a >= 0.0) {
+        f64::from_bits(a.to_bits() + 1)
+    } else {
+        f64::from_bits(a.to_bits() - 1)
+    };
+    fp_return(context, value)
+}
+
+libm_binary32!(builtin_powf, f32::powf);
+libm_binary32!(builtin_atan2f, f32::atan2);
+libm_binary32!(builtin_hypotf, f32::hypot);
+libm_binary32!(builtin_fmodf, |a, b| a % b);
+libm_binary32!(builtin_fmaxf, f32::max);
+libm_binary32!(builtin_fminf, f32::min);
+libm_binary32!(builtin_copysignf, f32::copysign);
+
+fn builtin_scalbn(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg(context, 0) * f64::exp2(f64::from(context.arg(0) as i32));
+    fp_return(context, value)
+}
+
+fn builtin_ldexp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_scalbn(context)
+}
+
+fn builtin_scalbnf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg32(context, 0) * f32::exp2(context.arg(0) as i32 as f32);
+    fp_return32(context, value)
+}
+
+fn builtin_frexp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg(context, 0);
+    if value == 0.0 || !value.is_finite() {
+        if context.arg(0) != 0 {
+            context.memory.write_int(context.arg(0), 4, 0)?;
+        }
+        return fp_return(context, value);
+    }
+    let exponent = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1022;
+    let mantissa = f64::from_bits((value.to_bits() & !(0x7ffu64 << 52)) | (1022u64 << 52));
+    if context.arg(0) != 0 {
+        context
+            .memory
+            .write_int(context.arg(0), 4, u64::from(exponent as u32))?;
+    }
+    fp_return(context, mantissa)
+}
+
+fn builtin_modf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg(context, 0);
+    let integral = value.trunc();
+    if context.arg(0) != 0 {
+        context
+            .memory
+            .write_int(context.arg(0), 8, integral.to_bits())?;
+    }
+    fp_return(context, value - integral)
+}
+
+fn builtin_modff(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg32(context, 0);
+    let integral = value.trunc();
+    if context.arg(0) != 0 {
+        context
+            .memory
+            .write_int(context.arg(0), 4, u64::from(integral.to_bits()))?;
+    }
+    fp_return32(context, value - integral)
+}
+
+// --- Fortify (__*_chk): real size checks, abort on overflow ---
+
+fn fortify_abort(context: &mut HostContext<'_>, what: &str) -> HostReturn {
+    guest_abort(context, &format!("fortify: {what} buffer overflow"))
+}
+
+fn builtin_memmove_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__memmove_chk"));
+    }
+    builtin_memmove(context)
+}
+
+fn builtin_memcpy_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__memcpy_chk"));
+    }
+    builtin_memcpy(context)
+}
+
+fn builtin_memset_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__memset_chk"));
+    }
+    builtin_memset(context)
+}
+
+fn builtin_strlen_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    if bytes.len() as u64 > context.arg(1) {
+        return Ok(fortify_abort(context, "__strlen_chk"));
+    }
+    Ok(bytes.len().into())
+}
+
+fn builtin_strchr_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    if bytes.len() as u64 > context.arg(2) {
+        return Ok(fortify_abort(context, "__strchr_chk"));
+    }
+    builtin_strchr(context)
+}
+
+fn builtin_strncat_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let existing = context.read_cstring(context.arg(0))?;
+    let addition = context.read_cstring(context.arg(1))?;
+    let copied = addition.len().min(context.arg(2) as usize);
+    if (existing.len() + copied + 1) as u64 > context.arg(3) {
+        return Ok(fortify_abort(context, "__strncat_chk"));
+    }
+    builtin_strncat(context)
+}
+
+fn builtin_strcat_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let existing = context.read_cstring(context.arg(0))?;
+    let addition = context.read_cstring(context.arg(1))?;
+    if (existing.len() + addition.len() + 1) as u64 > context.arg(2) {
+        return Ok(fortify_abort(context, "__strcat_chk"));
+    }
+    builtin_strcat(context)
+}
+
+fn builtin_strcpy_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let source = context.read_cstring(context.arg(1))?;
+    if (source.len() + 1) as u64 > context.arg(2) {
+        return Ok(fortify_abort(context, "__strcpy_chk"));
+    }
+    builtin_strcpy(context)
+}
+
+fn builtin_vsnprintf_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (buf, size, flag, buflen, fmt, ap)
+    if context.arg(1) > context.arg(3) {
+        return Ok(fortify_abort(context, "__vsnprintf_chk"));
+    }
+    let format = context.read_cstring_lossy(context.arg(4))?;
+    let args = va_list_args(context, context.arg(5))?;
+    let text = format_guest(context, &format, &args)?;
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    write_formatted(context, context.arg(0), size, &text)
+}
+
+fn builtin_snprintf_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // (buf, size, flag, buflen, fmt, ...)
+    if context.arg(1) > context.arg(3) {
+        return Ok(fortify_abort(context, "__snprintf_chk"));
+    }
+    let format = context.read_cstring_lossy(context.arg(4))?;
+    let args = varargs(context, 5);
+    let text = format_guest(context, &format, &args)?;
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    write_formatted(context, context.arg(0), size, &text)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_umask(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let previous = context.state.umask_value;
+    context.state.umask_value = (context.arg(0) as u32) & 0o777;
+    Ok(u64::from(previous).into())
+}
+
+fn builtin_umask_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_umask(context)
+}
+
+// --- Formatted allocation / scanning ---
+
+fn builtin_vasprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = va_list_args(context, context.arg(2))?;
+    let text = format_guest(context, &format, &args)?;
+    let Some(address) = context.heap.alloc(text.len() + 1) else {
+        context.set_errno(ENOMEM);
+        return Ok((-1i64).into());
+    };
+    context.write_bytes(address, text.as_bytes())?;
+    context.write_bytes(address + text.len() as u64, &[0])?;
+    if context.arg(0) != 0 {
+        context.memory.write_int(context.arg(0), 8, address)?;
+    }
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+fn builtin_asprintf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = varargs(context, 2);
+    let text = format_guest(context, &format, &args)?;
+    let Some(address) = context.heap.alloc(text.len() + 1) else {
+        context.set_errno(ENOMEM);
+        return Ok((-1i64).into());
+    };
+    context.write_bytes(address, text.as_bytes())?;
+    context.write_bytes(address + text.len() as u64, &[0])?;
+    if context.arg(0) != 0 {
+        context.memory.write_int(context.arg(0), 8, address)?;
+    }
+    Ok(i64::try_from(text.len()).unwrap_or(i64::MAX).into())
+}
+
+fn builtin_vsscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let input = context.read_cstring(context.arg(0))?;
+    let format = context.read_cstring(context.arg(1))?;
+    let args = va_list_args(context, context.arg(2))?;
+    scan_guest(context, &input, &format, &args)
+}
+
+fn builtin_fseeko(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_fseek(context)
+}
+
+fn builtin_ftello(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_ftell(context)
+}
+
+// --- Filesystem leftovers ---
+
+fn builtin_remove(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    let result = if fs::metadata(&host_path).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir(&host_path)
+    } else {
+        fs::remove_file(&host_path)
+    };
+    match result {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+fn builtin_realpath(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // realpath failure is NULL + errno, not -1.
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => {
+            context.set_errno(errno);
+            return Ok(0u64.into());
+        }
+    };
+    let canonical = match host_path.canonicalize() {
+        Ok(path) => path,
+        Err(error) => {
+            context.set_errno(error.raw_os_error().unwrap_or(EIO));
+            return Ok(0u64.into());
+        }
+    };
+    let root = match context.files.ensure_root() {
+        Ok(root) => root,
+        Err(errno) => {
+            context.set_errno(errno);
+            return Ok(0u64.into());
+        }
+    };
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    let guest = match canonical.strip_prefix(&canonical_root) {
+        Ok(relative) if relative.as_os_str().is_empty() => "/".to_owned(),
+        Ok(relative) => format!("/{}", relative.to_string_lossy()),
+        Err(_) => {
+            context.set_errno(EACCES);
+            return Ok(0u64.into());
+        }
+    };
+    if context.arg(1) != 0 {
+        context.write_bytes(context.arg(1), guest.as_bytes())?;
+        context.write_bytes(context.arg(1) + guest.len() as u64, &[0])?;
+        Ok(context.arg(1).into())
+    } else {
+        Ok(guest_cstring(context, &guest)?.into())
+    }
+}
+
+fn builtin_posix_memalign(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let alignment = usize::try_from(context.arg(1)).unwrap_or(0);
+    let size = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if !alignment.is_power_of_two() || alignment % std::mem::size_of::<usize>() != 0 {
+        return Ok(i64::from(EINVAL).into());
+    }
+    match context.heap.alloc_aligned(size, alignment) {
+        Some(address) => {
+            if context.arg(0) != 0 {
+                context.memory.write_int(context.arg(0), 8, address)?;
+            }
+            Ok(0i64.into())
+        }
+        None => Ok(i64::from(ENOMEM).into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_memalign(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let alignment = usize::try_from(context.arg(0)).unwrap_or(0);
+    let size = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    if let Some(address) = context.heap.alloc_aligned(size, alignment.max(16)) {
+        Ok(address.into())
+    } else {
+        context.set_errno(ENOMEM);
+        Ok(0u64.into())
+    }
+}
+
+fn builtin_aligned_alloc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_memalign(context)
+}
+
+// --- Sleep (real, capped so the cooperative runtime cannot stall) ---
+
+const MAX_SLEEP: Duration = Duration::from_secs(5);
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_usleep(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let requested = Duration::from_micros(context.arg(0));
+    std::thread::sleep(requested.min(MAX_SLEEP));
+    Ok(0i64.into())
+}
+
+fn builtin_nanosleep(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EINVAL);
+    }
+    let seconds = context.memory.read_int(context.arg(0), 8)? as i64;
+    let nanos = context.memory.read_int(context.arg(0) + 8, 8)? as i64;
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return context.fail(EINVAL);
+    }
+    let requested = Duration::new(seconds as u64, nanos as u32);
+    std::thread::sleep(requested.min(MAX_SLEEP));
+    if context.arg(1) != 0 {
+        context.write_bytes(context.arg(1), &[0u8; 16])?;
+    }
+    Ok(0i64.into())
+}
+
+// --- pthread attr / timed wait ---
+
+fn builtin_pthread_mutexattr_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return pthread_return(EINVAL);
+    }
+    // Bionic pthread_mutexattr_t is one int: the mutex type.
+    context.memory.write_int(context.arg(0), 4, 0)?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutexattr_destroy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return pthread_return(EINVAL);
+    }
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutexattr_settype(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let kind = context.arg(1) as i32;
+    if context.arg(0) == 0 || !(0..=2).contains(&kind) {
+        return pthread_return(EINVAL);
+    }
+    context
+        .memory
+        .write_int(context.arg(0), 4, u64::from(kind as u32))?;
+    pthread_return(0)
+}
+
+fn builtin_pthread_mutexattr_gettype(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 || context.arg(1) == 0 {
+        return pthread_return(EINVAL);
+    }
+    let kind = context.memory.read_int(context.arg(0), 4)?;
+    context.memory.write_int(context.arg(1), 4, kind)?;
+    pthread_return(0)
+}
+
+/// Cooperative timed wait: unlock, drain the job queue (a queued
+/// signaller runs now), re-acquire. If nobody ran, wait for the
+/// deadline capped at 100 ms and report `ETIMEDOUT` — returning early
+/// is documented; blocking forever would stall the whole runtime.
+fn builtin_pthread_cond_timedwait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mutex = context.arg(1);
+    if mutex_owner(context, mutex)? != context.state.current_thread {
+        return pthread_return(EPERM);
+    }
+    let deadline = if context.arg(2) != 0 {
+        let seconds = context.memory.read_int(context.arg(2), 8)? as i64;
+        let nanos = context.memory.read_int(context.arg(2) + 8, 8)? as i64;
+        Some((seconds, nanos))
+    } else {
+        None
+    };
+    let queued_before = context.state.pending_jobs();
+    context.memory.write_int(mutex, 8, 0)?;
+    context.memory.write_int(mutex + 8, 8, 0)?;
+    drain_queue(context)?;
+    let ran = context.state.pending_jobs() < queued_before;
+    if mutex_owner(context, mutex)? != 0 {
+        return pthread_return(EDEADLK);
+    }
+    context
+        .memory
+        .write_int(mutex, 8, context.state.current_thread)?;
+    context.memory.write_int(mutex + 8, 8, 1)?;
+    if ran {
+        return pthread_return(0);
+    }
+    if let Some((seconds, nanos)) = deadline {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let target = Duration::new(
+            u64::try_from(seconds).unwrap_or(0),
+            u32::try_from(nanos.clamp(0, 999_999_999)).unwrap_or(0),
+        );
+        if let Some(remaining) = target.checked_sub(now) {
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+    pthread_return(ETIMEDOUT)
+}
+
+// --- flock / inotify / syslog ---
+
+fn builtin_flock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_UN: i32 = 8;
+    let fd = context.arg(0) as i32;
+    let operation = context.arg(1) as i32;
+    let path = match context.files.get_fd(fd) {
+        None => return context.fail(EBADF),
+        Some(GuestFd::File { path, .. }) => path.clone(),
+        Some(_) => return context.fail(EINVAL),
+    };
+    // Never blocks: a blocking flock could deadlock the single
+    // cooperative thread against itself. Contention is EAGAIN.
+    let holders = context.state.flock_holders.entry(path).or_default();
+    if operation & LOCK_UN != 0 {
+        holders.retain(|(holder, _)| *holder != fd);
+        return Ok(0i64.into());
+    }
+    let exclusive = if operation & LOCK_EX != 0 {
+        true
+    } else if operation & LOCK_SH != 0 {
+        false
+    } else {
+        return context.fail(EINVAL);
+    };
+    let contended = holders
+        .iter()
+        .any(|(holder, held_exclusive)| *holder != fd && (exclusive || *held_exclusive));
+    if contended {
+        return context.fail(EAGAIN);
+    }
+    holders.retain(|(holder, _)| *holder != fd);
+    holders.push((fd, exclusive));
+    Ok(0i64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_inotify_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.files.alloc_fd(GuestFd::Inotify {
+        watches: Vec::new(),
+        next_wd: 1,
+    });
+    Ok(i64::from(fd).into())
+}
+
+fn builtin_inotify_init1(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_inotify_init(context)
+}
+
+fn builtin_inotify_add_watch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    if !matches!(context.files.get_fd(fd), Some(GuestFd::Inotify { .. })) {
+        return context.fail(EBADF);
+    }
+    let host_path = match resolve_arg(context, context.arg(1), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    if !host_path.exists() {
+        return context.fail(ENOENT);
+    }
+    let mask = context.arg(2) as u32;
+    let Some(GuestFd::Inotify { watches, next_wd }) = context.files.get_fd_mut(fd) else {
+        return context.fail(EBADF);
+    };
+    if let Some((wd, _, stored)) = watches.iter_mut().find(|(_, path, _)| *path == host_path) {
+        *stored = mask;
+        return Ok(i64::from(*wd).into());
+    }
+    let wd = *next_wd;
+    *next_wd += 1;
+    watches.push((wd, host_path, mask));
+    Ok(i64::from(wd).into())
+}
+
+fn builtin_inotify_rm_watch(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let wd = context.arg(1) as i32;
+    match context.files.get_fd_mut(fd) {
+        Some(GuestFd::Inotify { watches, .. }) => {
+            let before = watches.len();
+            watches.retain(|(id, _, _)| *id != wd);
+            if watches.len() == before {
+                context.fail(EINVAL)
+            } else {
+                Ok(0i64.into())
+            }
+        }
+        _ => context.fail(EBADF),
+    }
+}
+
+fn builtin_openlog(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.syslog_ident = if context.arg(0) != 0 {
+        Some(context.read_cstring_lossy(context.arg(0))?)
+    } else {
+        None
+    };
+    Ok(0u64.into())
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn syslog_common(context: &mut HostContext<'_>, message: &str) -> HostResult<HostReturn> {
+    let tag = context
+        .state
+        .syslog_ident
+        .clone()
+        .unwrap_or_else(|| "syslog".to_owned());
+    context
+        .log
+        .android_log_print(LogPriority::Info, &tag, message);
+    Ok(0u64.into())
+}
+
+fn builtin_syslog(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = varargs(context, 2);
+    let message = format_guest(context, &format, &args)?;
+    syslog_common(context, &message)
+}
+
+fn builtin_vsyslog(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let format = context.read_cstring_lossy(context.arg(1))?;
+    let args = va_list_args(context, context.arg(2))?;
+    let message = format_guest(context, &format, &args)?;
+    syslog_common(context, &message)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_closelog(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.state.syslog_ident = None;
+    Ok(0u64.into())
+}
+
+// --- dl_iterate_phdr / syscall ---
+
+/// Iterate registered guest libraries. `dlpi_addr` is the lowest
+/// known symbol address page-aligned (the bridge is not told load
+/// bases yet — documented approximation), `dlpi_phdr` is NULL with
+/// `dlpi_phnum` 0 rather than fabricated program headers.
+fn builtin_dl_iterate_phdr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let callback = context.arg(0);
+    let data = context.arg(1);
+    if callback == 0 {
+        return context.fail(EINVAL);
+    }
+    let libraries: Vec<(String, u64)> = context
+        .state
+        .guest_libraries
+        .iter()
+        .map(|(name, symbols)| {
+            let base = symbols
+                .iter()
+                .map(|(_, address)| *address)
+                .min()
+                .unwrap_or(0)
+                & !0xfff;
+            (name.clone(), base)
+        })
+        .collect();
+    for (name, base) in libraries {
+        let info = alloc_handle(context, 64)?;
+        let name_ptr = guest_cstring(context, &name)?;
+        context.memory.write_int(info, 8, base)?;
+        context.memory.write_int(info + 8, 8, name_ptr)?;
+        context.memory.write_int(info + 16, 8, 0)?;
+        context.memory.write_int(info + 24, 2, 0)?;
+        let result = context.call_guest(callback, [info, 64, data, 0, 0, 0, 0, 0])?;
+        if result != 0 {
+            return Ok((result as i64).into());
+        }
+    }
+    Ok(0i64.into())
+}
+
+/// `syscall(nr, ...)`: AArch64 numbers for the subset the bridge can
+/// serve honestly; everything else is `-1`/`ENOSYS`. Futex waits
+/// never block (cooperative model): value mismatch or a drained
+/// queue both surface as `EAGAIN`.
+fn builtin_syscall(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let number = context.arg(0);
+    let saved: Vec<u64> = (0..8).map(|index| context.arg(index)).collect();
+    // Shift syscall args into x0.. for the reused handlers.
+    context.cpu.x[..7].copy_from_slice(&saved[1..8]);
+    let result = match number {
+        63 => builtin_read(context),
+        64 => builtin_write(context),
+        57 => builtin_close(context),
+        29 => builtin_ioctl(context),
+        96 => Ok(context.state.current_thread.into()), // set_tid_address
+        98 => syscall_futex(context),
+        101 => builtin_nanosleep(context),
+        113 => builtin_clock_gettime(context),
+        124 => builtin_sched_yield(context),
+        160 => syscall_uname(context),
+        167 => builtin_prctl(context),
+        172 => builtin_getpid(context),
+        174 => builtin_getuid(context),
+        175 => builtin_geteuid(context),
+        176 => builtin_getgid(context),
+        177 => builtin_getegid(context),
+        178 => builtin_gettid(context),
+        214 => Ok(HOST_HEAP_BASE.into()), // brk: report heap base, no growth
+        215 => builtin_munmap(context),
+        222 => builtin_mmap(context),
+        226 => builtin_mprotect(context),
+        278 => syscall_getrandom(context),
+        283 => Ok(0i64.into()), // membarrier: single thread, nothing to fence
+        93 | 94 => {
+            context.exit(saved[1] as i32);
+            Ok(0u64.into())
+        }
+        _ => context.fail(ENOSYS),
+    };
+    for (index, value) in saved.iter().enumerate() {
+        context.cpu.x[index] = *value;
+    }
+    result
+}
+
+fn syscall_futex(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const FUTEX_WAIT: u64 = 0;
+    const FUTEX_WAKE: u64 = 1;
+    let operation = context.arg(1) & !128; // strip FUTEX_PRIVATE_FLAG
+    match operation {
+        FUTEX_WAKE => Ok(0i64.into()),
+        FUTEX_WAIT => {
+            let current = context.memory.read_int(context.arg(0), 4)? as u32;
+            if current != context.arg(2) as u32 {
+                return context.fail(EAGAIN);
+            }
+            drain_queue(context)?;
+            context.fail(EAGAIN)
+        }
+        _ => context.fail(ENOSYS),
+    }
+}
+
+fn syscall_uname(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EINVAL);
+    }
+    // struct utsname: six 65-byte fields.
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+        .map_or_else(|_| "localhost".to_owned(), |text| text.trim().to_owned());
+    let fields = ["Linux", &hostname, "6.0.0", "#1", "aarch64", ""];
+    context.write_bytes(context.arg(0), &[0u8; 65 * 6])?;
+    for (index, field) in fields.iter().enumerate() {
+        let bytes = field.as_bytes();
+        let take = bytes.len().min(64);
+        context.write_bytes(context.arg(0) + (index as u64) * 65, &bytes[..take])?;
+    }
+    Ok(0i64.into())
+}
+
+fn syscall_getrandom(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let count = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let mut file = match fs::File::open("/dev/urandom") {
+        Ok(file) => file,
+        Err(error) => return context.fail_io(&error),
+    };
+    read_host_into_guest(context, context.arg(0), count, &mut file).map(|result| match result {
+        Ok(done) => HostReturn::from(done),
+        Err(errno) => {
+            context.set_errno(errno);
+            HostReturn::from(-1i64)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13170,6 +15439,574 @@ mod tests {
             "closedir",
         ];
         assert_eq!(symbols.len(), 87);
+        for name in symbols {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+    }
+
+    fn write_wide(process: &mut GuestProcess, address: u64, text: &str) {
+        let mut bytes = Vec::new();
+        for ch in text.chars() {
+            bytes.extend_from_slice(&(ch as u32).to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        write_guest(process, address, &bytes);
+    }
+
+    fn read_wide(process: &GuestProcess, address: u64, units: usize) -> Vec<u32> {
+        read_guest(process, address, units * 4)
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn wide_char_utf8_round_trip() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        // "héllo" as UTF-8 bytes and as wide units.
+        write_guest(&mut process, scratch, "héllo\0".as_bytes());
+        write_wide(&mut process, scratch + 64, "héllo");
+        assert_eq!(
+            stub_call(&mut process, "wcslen", [scratch + 64, 0, 0, 0, 0, 0, 0, 0]),
+            5
+        );
+        // mbrtowc decodes the 2-byte é at offset 1.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "mbrtowc",
+                [scratch + 128, scratch + 1, 4, 0, 0, 0, 0, 0]
+            ),
+            2
+        );
+        assert_eq!(read_wide(&process, scratch + 128, 1), vec!['é' as u32]);
+        // Incomplete sequence is -2, invalid is -1.
+        write_guest(&mut process, scratch + 160, &[0xc3]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "mbrtowc",
+                [0, scratch + 160, 1, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX - 1
+        );
+        write_guest(&mut process, scratch + 160, &[0xff, 0]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "mbrtowc",
+                [0, scratch + 160, 2, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        // wcrtomb encodes back.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "wcrtomb",
+                [scratch + 192, 'é' as u64, 0, 0, 0, 0, 0, 0]
+            ),
+            2
+        );
+        assert_eq!(read_guest(&process, scratch + 192, 2), "é".as_bytes());
+        // mbsrtowcs converts the whole string and NULs the source ptr.
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(scratch + 256, 8, scratch)
+            .unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "mbsrtowcs",
+                [scratch + 320, scratch + 256, 16, 0, 0, 0, 0, 0]
+            ),
+            5
+        );
+        assert_eq!(
+            read_wide(&process, scratch + 320, 6),
+            vec![
+                'h' as u32,
+                'é' as u32,
+                'l' as u32,
+                'l' as u32,
+                'o' as u32,
+                0
+            ]
+        );
+        assert_eq!(process.read_u64(scratch + 256).unwrap(), 0);
+        // wcsnrtombs converts back to UTF-8.
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(scratch + 256, 8, scratch + 64)
+            .unwrap();
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "wcsnrtombs",
+                [scratch + 448, scratch + 256, 16, 32, 0, 0, 0, 0]
+            ),
+            6
+        );
+        assert_eq!(read_guest(&process, scratch + 448, 7), b"h\xc3\xa9llo\0");
+        // Classification and case mapping.
+        assert_eq!(
+            stub_call(&mut process, "iswalpha", ['é' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "iswxdigit", ['g' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "towupper", ['é' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            'É' as u64
+        );
+        // Wide numeric parsing with endptr in wide units.
+        write_wide(&mut process, scratch + 512, "  -42x");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "wcstol",
+                [scratch + 512, scratch + 576, 10, 0, 0, 0, 0, 0]
+            ),
+            (-42i64) as u64
+        );
+        assert_eq!(
+            process.read_u64(scratch + 576).unwrap(),
+            scratch + 512 + 5 * 4
+        );
+        write_wide(&mut process, scratch + 512, "2.5!");
+        stub_call(
+            &mut process,
+            "wcstod",
+            [scratch + 512, scratch + 576, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(f64::from_bits(process.interpreter().cpu.v[0] as u64), 2.5);
+        assert_eq!(
+            process.read_u64(scratch + 576).unwrap(),
+            scratch + 512 + 3 * 4
+        );
+    }
+
+    #[test]
+    fn libm_sin_cos_and_family() {
+        let mut process = load_minimal();
+        let call_fp = |process: &mut GuestProcess, name: &str, input: f64| -> f64 {
+            process.interpreter_mut().cpu.v[0] = u128::from(input.to_bits());
+            stub_call(process, name, [0; 8]);
+            f64::from_bits(process.interpreter().cpu.v[0] as u64)
+        };
+        assert!((call_fp(&mut process, "sin", 0.5) - 0.5f64.sin()).abs() < 1e-15);
+        assert!((call_fp(&mut process, "cos", 0.5) - 0.5f64.cos()).abs() < 1e-15);
+        assert!((call_fp(&mut process, "atan", 1.0) - std::f64::consts::FRAC_PI_4).abs() < 1e-15);
+        assert_eq!(call_fp(&mut process, "sqrt", 16.0), 4.0);
+        assert_eq!(call_fp(&mut process, "floor", -1.5), -2.0);
+        // pow(2, 10) with both FP args in v0/v1.
+        process.interpreter_mut().cpu.v[0] = u128::from(2.0f64.to_bits());
+        process.interpreter_mut().cpu.v[1] = u128::from(10.0f64.to_bits());
+        stub_call(&mut process, "pow", [0; 8]);
+        assert_eq!(
+            f64::from_bits(process.interpreter().cpu.v[0] as u64),
+            1024.0
+        );
+        // asin out of domain is NaN.
+        assert!(call_fp(&mut process, "asin", 2.0).is_nan());
+    }
+
+    #[test]
+    fn fortify_chk_aborts_on_overflow() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        write_guest(&mut process, scratch, b"hello\0");
+        // Within bounds: works.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "__memmove_chk",
+                [scratch + 64, scratch, 6, 16, 0, 0, 0, 0]
+            ),
+            scratch + 64
+        );
+        assert_eq!(read_guest(&process, scratch + 64, 6), b"hello\0");
+        // Overflow: aborts instead of writing.
+        let address = process
+            .bridge()
+            .unwrap()
+            .stub_address("__memmove_chk")
+            .unwrap();
+        let outcome = process.call(address, [scratch + 64, scratch, 32, 16, 0, 0, 0, 0], 1000);
+        assert_eq!(outcome, CallOutcome::Exited(ABORT_EXIT_CODE));
+    }
+
+    #[test]
+    fn strftime_vasprintf_and_posix_memalign() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        // tm for 2026-12-24 16:47:58, Thursday (wday 4), yday 357.
+        let tm: [i32; 9] = [58, 47, 16, 24, 11, 126, 4, 357, 0];
+        let mut tm_bytes = Vec::new();
+        for field in tm {
+            tm_bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        write_guest(&mut process, scratch, &tm_bytes);
+        write_guest(&mut process, scratch + 64, b"%Y-%m-%d %H:%M:%S %A\0");
+        let len = stub_call(
+            &mut process,
+            "strftime",
+            [scratch + 128, 64, scratch + 64, scratch, 0, 0, 0, 0],
+        );
+        assert_eq!(len, 28);
+        assert_eq!(
+            read_guest(&process, scratch + 128, 29),
+            b"2026-12-24 16:47:58 Thursday\0"
+        );
+        // Too-small buffer returns 0.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "strftime",
+                [scratch + 128, 8, scratch + 64, scratch, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // vasprintf through a hand-built AAPCS64 va_list: gr_top points
+        // past two saved registers, gr_offs = -16.
+        write_guest(&mut process, scratch + 256, b"n=%d s=%s\0");
+        write_guest(&mut process, scratch + 320, b"ok\0");
+        let regs = scratch + 384;
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(regs, 8, 42)
+            .unwrap();
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(regs + 8, 8, scratch + 320)
+            .unwrap();
+        let va_list = scratch + 448;
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(va_list, 8, regs + 16) // stack
+            .unwrap();
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(va_list + 8, 8, regs + 16) // gr_top
+            .unwrap();
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(va_list + 24, 4, u64::from((-16i32) as u32))
+            .unwrap();
+        let written = stub_call(
+            &mut process,
+            "vasprintf",
+            [scratch + 512, scratch + 256, va_list, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(written, 9);
+        let text_ptr = process.read_u64(scratch + 512).unwrap();
+        assert_ne!(text_ptr, 0);
+        assert_eq!(read_guest(&process, text_ptr, 10), b"n=42 s=ok\0");
+        // posix_memalign honours alignment and free() accepts it.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "posix_memalign",
+                [scratch + 576, 256, 100, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let aligned = process.read_u64(scratch + 576).unwrap();
+        assert_eq!(aligned % 256, 0);
+        write_guest(&mut process, aligned, b"aligned!");
+        assert_eq!(read_guest(&process, aligned, 8), b"aligned!");
+        stub_call(&mut process, "free", [aligned, 0, 0, 0, 0, 0, 0, 0]);
+        // Invalid alignment is EINVAL, returned not errno.
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "posix_memalign",
+                [scratch + 576, 24, 100, 0, 0, 0, 0, 0]
+            ),
+            u64::from(EINVAL as u32)
+        );
+        // swprintf with %ls.
+        write_wide(&mut process, scratch + 640, "w=%ls n=%d");
+        write_wide(&mut process, scratch + 768, "hé");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "swprintf",
+                [scratch + 832, 32, scratch + 640, scratch + 768, 7, 0, 0, 0]
+            ),
+            8
+        );
+        assert_eq!(
+            read_wide(&process, scratch + 832, 9),
+            "w=hé n=7"
+                .chars()
+                .map(|c| c as u32)
+                .chain([0])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn locale_mutexattr_inotify_syscall_model() {
+        let mut process = load_minimal();
+        let base = process.config().load_base;
+        let scratch = base + 0x1200;
+        // Only C-family locales are modelled; others are refused.
+        write_guest(&mut process, scratch, b"C.UTF-8\0");
+        assert_ne!(
+            stub_call(&mut process, "setlocale", [6, scratch, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        write_guest(&mut process, scratch, b"fr_FR.UTF-8\0");
+        assert_eq!(
+            stub_call(&mut process, "setlocale", [6, scratch, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        write_guest(&mut process, scratch, b"C\0");
+        let handle = stub_call(&mut process, "newlocale", [0x3f, scratch, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(handle, 0);
+        assert_eq!(
+            stub_call(&mut process, "uselocale", [handle, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX // previous was the global locale
+        );
+        assert_eq!(
+            stub_call(&mut process, "uselocale", [0, 0, 0, 0, 0, 0, 0, 0]),
+            handle
+        );
+        stub_call(&mut process, "freelocale", [handle, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stub_call(&mut process, "__ctype_get_mb_cur_max", [0; 8]), 4);
+        let lconv = stub_call(&mut process, "localeconv", [0; 8]);
+        assert_ne!(lconv, 0);
+        let decimal_point = process.read_u64(lconv).unwrap();
+        assert_eq!(read_guest(&process, decimal_point, 2), b".\0");
+        // Recursive mutex via attr.
+        let attr = scratch + 128;
+        let mutex = scratch + 192;
+        write_guest(&mut process, mutex, &[0u8; 40]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutexattr_init",
+                [attr, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutexattr_settype",
+                [attr, 1, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_init",
+                [mutex, attr, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_lock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_lock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_unlock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutex_unlock",
+                [mutex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_mutexattr_destroy",
+                [attr, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // inotify: init, watch an existing sandbox path, read is EAGAIN.
+        write_guest(&mut process, scratch + 256, b"/watch-me\0");
+        let fd = stub_call(
+            &mut process,
+            "open",
+            [scratch + 256, 0o101, 0o644, 0, 0, 0, 0, 0],
+        );
+        assert!(fd < 1024);
+        stub_call(&mut process, "close", [fd, 0, 0, 0, 0, 0, 0, 0]);
+        let inotify_fd = stub_call(&mut process, "inotify_init", [0; 8]);
+        assert!(inotify_fd < 1024);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "inotify_add_watch",
+                [inotify_fd, scratch + 256, 0xfff, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "read",
+                [inotify_fd, scratch + 320, 64, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        // syscall(gettid) and an unknown number failing ENOSYS.
+        assert_eq!(
+            stub_call(&mut process, "syscall", [178, 0, 0, 0, 0, 0, 0, 0]),
+            MAIN_THREAD_ID
+        );
+        assert_eq!(
+            stub_call(&mut process, "syscall", [9999, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // remove + realpath over the sandbox.
+        let resolved = stub_call(
+            &mut process,
+            "realpath",
+            [scratch + 256, scratch + 384, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(resolved, scratch + 384);
+        assert_eq!(read_guest(&process, scratch + 384, 10), b"/watch-me\0");
+        assert_eq!(
+            stub_call(&mut process, "remove", [scratch + 256, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "realpath",
+                [scratch + 256, scratch + 384, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn free_fire_83_symbol_surface_resolves() {
+        let bridge = HostBridge::with_bionic_defaults();
+        let symbols = [
+            "remove",
+            "dl_iterate_phdr",
+            "__strchr_chk",
+            "strtold_l",
+            "iswxdigit",
+            "iswalpha",
+            "__memmove_chk",
+            "wmemcmp",
+            "towlower",
+            "wcstol",
+            "vasprintf",
+            "wcstod",
+            "mbtowc",
+            "wcstold",
+            "wcstoul",
+            "newlocale",
+            "wcstof",
+            "mbrlen",
+            "atan",
+            "wcstoll",
+            "wmemmove",
+            "iswcntrl",
+            "wmemset",
+            "strxfrm",
+            "btowc",
+            "iswupper",
+            "closelog",
+            "__ctype_get_mb_cur_max",
+            "openlog",
+            "pthread_mutexattr_settype",
+            "pthread_mutexattr_init",
+            "vsscanf",
+            "acos",
+            "wcscoll",
+            "wcsnrtombs",
+            "strtoll_l",
+            "__strlen_chk",
+            "uselocale",
+            "strftime",
+            "iswlower",
+            "mbrtowc",
+            "wcsxfrm",
+            "fseeko",
+            "setlocale",
+            "__umask_chk",
+            "sin",
+            "asin",
+            "ftello",
+            "towupper",
+            "inotify_add_watch",
+            "wcstoull",
+            "cos",
+            "localeconv",
+            "pthread_cond_timedwait",
+            "usleep",
+            "mbsnrtowcs",
+            "strtold",
+            "iswpunct",
+            "nanosleep",
+            "__vsnprintf_chk",
+            "flock",
+            "pthread_mutexattr_destroy",
+            "inotify_init",
+            "wmemchr",
+            "tan",
+            "syslog",
+            "strcoll",
+            "__strncat_chk",
+            "strtoull_l",
+            "iswspace",
+            "iswdigit",
+            "wctob",
+            "iswblank",
+            "swprintf",
+            "iswprint",
+            "syscall",
+            "wcslen",
+            "freelocale",
+            "wcrtomb",
+            "realpath",
+            "posix_memalign",
+            "mbsrtowcs",
+            "wmemcpy",
+        ];
+        assert_eq!(symbols.len(), 83);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
