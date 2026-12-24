@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 pub mod guest;
 pub mod host;
+pub mod jni_bridge;
 
 pub use guest::{
     CallOutcome, GuestConfig, GuestError, GuestProcess, GuestResult, LoadedLibrary, SvcDecision,
@@ -19,6 +20,10 @@ pub use guest::{
 pub use host::{
     GuestFiles, GuestHeap, HostBridge, HostContext, HostError, HostFn, HostResolver, HostResult,
     HostReturn, ERRNO_ADDRESS,
+};
+pub use jni_bridge::{
+    JniBridge, JniError, JniResult, RegisteredNative, JNI_ENV_ADDRESS, JNI_INVOKE_TABLE_SLOTS,
+    JNI_TABLE_SLOTS, JNI_VM_ADDRESS,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
