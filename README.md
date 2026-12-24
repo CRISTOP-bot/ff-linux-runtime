@@ -8,20 +8,31 @@ sin Waydroid y sin máquinas virtuales.
 
 **El juego todavía no se puede ejecutar.** Este repositorio contiene la base
 verificable: parser APK (incluido conjunto de splits), análisis ELF con
-símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro con FP/NEON y atómicas (base
-semántica del futuro traductor JIT), registro de compatibilidad
-Android/Bionic/JNI/syscalls con un subconjunto puro implementado,
-cargador guest ELF con relocalizaciones y ejecución en el intérprete, puente Bionic llamable desde guest (heap, memoria, log, archivos con sandbox y errno), diagnóstico del host, telemetría de frames y el núcleo del sistema de
-controles personalizable. 86 tests verdes y clippy limpio. No hay comando
-`run` funcional y el CLI lo dice explícitamente en vez de simularlo.
+símbolos dinámicos y relocalizaciones, intérprete AArch64 seguro con FP/NEON
+y atómicas, JIT AArch64→x86_64 experimental por bloques integrado al
+cargador guest (`run-apk --jit`, `bench-cpu --jit`; los inicializadores
+siguen corriendo en el intérprete durante la carga), registro de
+compatibilidad Android/Bionic/JNI/syscalls con un subconjunto puro
+implementado, cargador guest ELF con relocalizaciones y ejecución en el
+intérprete, puente Bionic llamable desde guest (heap, memoria, log,
+archivos con sandbox y errno, stdio, sockets, mmap, libm/libz), superficie
+gráfica grabadora (buffers/shaders/texturas/draw calls, sin ventana real),
+puente JNI con `JNI_OnLoad`/`RegisterNatives`, diagnóstico del host,
+telemetría de frames y el núcleo del sistema de controles personalizable.
+La evaluación de compatibilidad (`inspect`/`assess`) refleja ese estado:
+intérprete/JIT como experimental y Bionic como parcial, sin afirmar que
+el juego arranque.
 
-El bloqueo central es físico, no de voluntad: las variantes Android actuales
-de Free Fire se distribuyen para `arm64-v8a` y `armeabi-v7a` (ARM), mientras
-el hardware objetivo (AMD A9-9425) es x86_64. Una capa tipo Wine (cargador
-ELF + Bionic + JNI) no basta: el código ARM no puede ejecutarse directamente
-en una CPU x86_64. Hace falta traducción dinámica de instrucciones
-AArch64→x86_64, además de la capa de compatibilidad Android. Ver
-[COMPATIBILITY.md](COMPATIBILITY.md).
+El antiguo bloqueo «hace falta traducción» ya no es literal —intérprete y
+JIT existen y se prueban en CI—, pero sigue sin existir un camino de
+arranque completo del juego: las variantes Android actuales se distribuyen
+para `arm64-v8a` y `armeabi-v7a` (ARM) y el hardware objetivo (AMD
+A9-9425) es x86_64, y aun con traducción faltan capa Java/Activity,
+renderizado real, audio y la validación con un APK legítimo. `run-apk`
+reporta exactamente hasta dónde llegó; salir con código 0 solo significa
+que el `JNI_OnLoad` de la biblioteca principal devolvió una versión JNI
+válida, no que el juego corra. No hay comando `run` y el CLI lo dice
+explícitamente en vez de simularlo. Ver [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Qué funciona hoy
 
@@ -38,6 +49,16 @@ AArch64→x86_64, además de la capa de compatibilidad Android. Ver
   — perfil de controles WASD + ratón con detección de conflictos.
 - `ff-runtime telemetry <frame-times.txt>` — FPS medio, percentiles de frame
   time y lows del 1 % / 0,1 %.
+- `ff-runtime run-apk <base.apk> [split.apk ...] [--data-dir <dir>]
+  [--max-instructions N] [--jit]` — pipeline de arranque guest: carga las
+  bibliotecas `arm64-v8a` de los splits en el intérprete con los puentes
+  Bionic/JNI/gráficos, ejecuta inicializadores y `JNI_OnLoad`, y reporta
+  con honestidad hasta dónde llegó (símbolos sin resolver, bibliotecas
+  faltantes, frames/draw calls grabados). Con `--jit`, `JNI_OnLoad` corre
+  en el JIT experimental y el reporte indica si hubo fallback al intérprete.
+- `ff-runtime bench-cpu [instrucciones] [--jit]` — benchmark sintético del
+  bucle de conteo en intérprete (y en JIT con `--jit`) con MIPS medidos en
+  el host actual; no es una medición de FPS del juego.
 
 ## Compilar y probar
 
