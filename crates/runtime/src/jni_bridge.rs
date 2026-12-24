@@ -34,14 +34,16 @@
 //! `jni.h` actually dereferences.
 //!
 //! Single-threaded model: `AttachCurrentThread` hands back the one
-//! `JNIEnv`; there is no per-thread env table yet.
+//! `JNIEnv`; there is no per-thread env table yet. `GetEnv` accepts the
+//! JNI 1.6 and 1.8 versions exposed by this model; unsupported versions
+//! return `JNI_EVERSION` without writing the output pointer.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use ff_aarch64::Permissions;
-use ff_android_compat::jni::{is_valid_signature, JNI_VERSION_1_6};
+use ff_android_compat::jni::{is_valid_signature, JNI_VERSION_1_6, JNI_VERSION_1_8};
 
 use crate::guest::{CallOutcome, GuestProcess};
 use crate::host::{HostBridge, HostContext, HostError, HostReturn};
@@ -948,7 +950,7 @@ fn dispatch_vm(
         // GetEnv(vm, out, version)
         6 => {
             let version = ctx.arg(2) as u32;
-            if version > JNI_VERSION_1_6 {
+            if !matches!(version, JNI_VERSION_1_6 | JNI_VERSION_1_8) {
                 JNI_EVERSION
             } else {
                 write_u64(ctx, ctx.arg(1), JNI_ENV_ADDRESS);
@@ -2141,6 +2143,43 @@ mod tests {
         assert_eq!(natives[1].name, "len");
         assert_eq!(natives[1].signature, "()I");
         assert!(natives.iter().all(|n| n.address != 0));
+    }
+
+    #[test]
+    fn get_env_accepts_supported_versions_and_rejects_others_without_output() {
+        let (mut process, _jni) = load_and_attach();
+        let out = process.config().load_base + 0x1200;
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(out, 8, 0xfeed_face)
+            .expect("seed output");
+        let stub = process
+            .bridge()
+            .unwrap()
+            .stub_address("__jni_vm_6_GetEnv")
+            .expect("GetEnv stub registered");
+        for version in [u64::from(JNI_VERSION_1_6), u64::from(JNI_VERSION_1_8)] {
+            assert_eq!(
+                process.call(stub, [JNI_VM_ADDRESS, out, version, 0, 0, 0, 0, 0], 10_000),
+                CallOutcome::Returned(JNI_OK)
+            );
+            assert_eq!(process.read_u64(out).unwrap(), JNI_ENV_ADDRESS);
+            process
+                .interpreter_mut()
+                .memory
+                .write_int(out, 8, 0xfeed_face)
+                .unwrap();
+        }
+        assert_eq!(
+            process.call(
+                stub,
+                [JNI_VM_ADDRESS, out, 0x0001_0007, 0, 0, 0, 0, 0],
+                10_000
+            ),
+            CallOutcome::Returned(JNI_EVERSION)
+        );
+        assert_eq!(process.read_u64(out).unwrap(), 0xfeed_face);
     }
 
     #[test]
