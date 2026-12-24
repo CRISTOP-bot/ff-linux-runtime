@@ -13782,7 +13782,14 @@ mod tests {
         // loader previously aborted on these three unresolved imports.
         let root = temp_root("chkalt");
         let mut process = load_files(
-            &["__open_2", "__read_chk", "sigaltstack", "write", "close", "lseek"],
+            &[
+                "__open_2",
+                "__read_chk",
+                "sigaltstack",
+                "write",
+                "close",
+                "lseek",
+            ],
             &root,
         );
         let base = process.config().load_base;
@@ -13844,7 +13851,11 @@ mod tests {
         // (ss_sp@0, ss_flags@8, ss_size@16), old at 0x1280.
         let stack = base + 0x1200;
         let old = base + 0x1280;
-        for (at, value) in [(stack, u64::from(0x5000)), (stack + 8, 0), (stack + 16, 8192)] {
+        for (at, value) in [
+            (stack, u64::from(0x5000)),
+            (stack + 8, 0),
+            (stack + 16, 8192),
+        ] {
             process
                 .interpreter_mut()
                 .memory
