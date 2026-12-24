@@ -13851,11 +13851,7 @@ mod tests {
         // (ss_sp@0, ss_flags@8, ss_size@16), old at 0x1280.
         let stack = base + 0x1200;
         let old = base + 0x1280;
-        for (at, value) in [
-            (stack, 0x5000u64),
-            (stack + 8, 0),
-            (stack + 16, 8192),
-        ] {
+        for (at, value) in [(stack, 0x5000u64), (stack + 8, 0), (stack + 16, 8192)] {
             process
                 .interpreter_mut()
                 .memory
