@@ -604,7 +604,7 @@ impl Interpreter {
             return self.advance(pc);
         }
         // CBZ/CBNZ: sf 011010 op imm19 Rt.
-        if insn & 0x7f00_0000 == 0x3400_0000 {
+        if insn & 0x7e00_0000 == 0x3400_0000 {
             let is_64 = insn >> 31 == 1;
             let value = self.cpu.reg(insn & 0x1f);
             let is_zero = if is_64 { value == 0 } else { value as u32 == 0 };
@@ -616,7 +616,7 @@ impl Interpreter {
             return self.advance(pc);
         }
         // TBZ/TBNZ: b5 011011 op b40 imm14 Rt.
-        if insn & 0x7f00_0000 == 0x3600_0000 {
+        if insn & 0x7e00_0000 == 0x3600_0000 {
             let bit = (((insn >> 31) & 1) << 5) | ((insn >> 19) & 0x1f);
             let value = self.cpu.reg(insn & 0x1f);
             let bit_set = (value >> bit) & 1 == 1;
@@ -3736,6 +3736,26 @@ mod tests {
         vm.run(100);
         assert_eq!(vm.cpu.x[1], 0, "branch must skip the movz");
         assert_eq!(vm.cpu.x[2], 7);
+    }
+
+    #[test]
+    fn cbnz_and_tbnz_decode_op_bit() {
+        // cbnz x0, +2 (0xb500_0040): sf=1 011010 op=1 imm19=2 Rt=0.
+        // tbnz x0, #0, +2 (0x3700_0040): b5=0 011011 op=1 b40=0 imm14=2 Rt=0.
+        let program = [
+            movz64(0, 1),
+            0xb500_0040,
+            movz64(1, 1),
+            0x3700_0040,
+            movz64(2, 2),
+            movz64(3, 7),
+            svc(0),
+        ];
+        let mut vm = machine(&program);
+        vm.run(100);
+        assert_eq!(vm.cpu.x[1], 0, "cbnz must skip");
+        assert_eq!(vm.cpu.x[2], 0, "tbnz must skip");
+        assert_eq!(vm.cpu.x[3], 7);
     }
 
     #[test]
