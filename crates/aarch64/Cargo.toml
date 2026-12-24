@@ -1,0 +1,11 @@
+[package]
+name = "ff-aarch64"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Safe AArch64 interpreter core for the Free Fire Linux runtime"
+
+
+[lints]
+workspace = true
