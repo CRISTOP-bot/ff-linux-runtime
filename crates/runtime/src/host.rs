@@ -110,7 +110,12 @@
 //! a `syscall()` subset (futex never blocks: cooperative `EAGAIN`),
 //! inotify fds that accept watches but generate no events yet, and
 //! sleeps capped at 5 s per call so a guest cannot stall the
-//! cooperative runtime forever.
+//! cooperative runtime forever. The next load layer found by running
+//! the real Free Fire 1.135.1 APK through `run-apk` (2026-12-24) added
+//! `__open_2` (fortify alias of `open`), `__read_chk` (fortify `read`
+//! with a `buflen` check) and `sigaltstack` (alternate-stack state
+//! recorded/queried, never used for delivery, which does not exist);
+//! `syscall()` also dispatches 132/134/135 to the same handlers.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -1116,6 +1121,11 @@ pub struct BridgeState {
     /// in bridge state (std file locking needs Rust 1.89; MSRV 1.75),
     /// so locks contend between guest fds, not with host processes.
     flock_holders: HashMap<PathBuf, Vec<(i32, bool)>>,
+    /// Alternate signal stack model set by `sigaltstack`
+    /// (`(ss_sp, ss_flags, ss_size)`); delivery does not exist yet,
+    /// so this is recorded/queried state only, never used to run a
+    /// handler on guest-controlled memory.
+    alt_stack: Option<(u64, i32, u64)>,
 }
 
 impl Default for BridgeState {
@@ -1177,6 +1187,7 @@ impl Default for BridgeState {
             current_locale: 0,
             localeconv_ptr: 0,
             flock_holders: HashMap::new(),
+            alt_stack: None,
         }
     }
 }
@@ -1335,11 +1346,13 @@ impl HostBridge {
             ("__tls_get_addr", builtin_tls_get_addr),
             ("__errno", builtin_errno),
             ("open", builtin_open),
+            ("__open_2", builtin_open),
             ("open64", builtin_open),
             ("openat", builtin_openat),
             ("openat64", builtin_openat),
             ("close", builtin_close),
             ("read", builtin_read),
+            ("__read_chk", builtin_read_chk),
             ("write", builtin_write),
             ("lseek", builtin_lseek),
             ("lseek64", builtin_lseek),
@@ -1473,6 +1486,7 @@ impl HostBridge {
             ("perror", builtin_perror),
             ("signal", builtin_signal),
             ("sigaction", builtin_sigaction),
+            ("sigaltstack", builtin_sigaltstack),
             ("raise", builtin_raise),
             // C++ ABI / process teardown (module docs).
             ("__cxa_atexit", builtin_cxa_atexit),
@@ -5920,6 +5934,76 @@ fn builtin_sigaction(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         context.state.signal_handlers.insert(signum, handler);
     }
     Ok(0i64.into())
+}
+
+/// `sigaltstack(ss, old)` on an AArch64 Bionic guest.
+///
+/// Guest `stack_t` layout (asm-generic): `ss_sp` u64 @0, `ss_flags` i32
+/// @8, `ss_size` usize @16 (24 bytes, with padding to 32 in the ABI).
+/// State is recorded in the bridge (`alt_stack`); signal *delivery*
+/// does not exist in this cooperative runtime (handlers are recorded,
+/// `raise` invokes them synchronously), so an alternate stack is never
+/// used to execute guest code — this handler only models the
+/// install/query semantics honestly: `SS_DISABLE` (2) clears it,
+/// `SS_ONSTACK` (1) / `SS_AUTODISARM` (0x80000000) are reported in
+/// `old` only when previously installed, `ss_size` below `MINSIGSTKSZ`
+/// (2048) is `EINVAL`, and a null `ss_sp` with size > 0 contents is
+/// `ENOMEM`-free `EINVAL` mirroring the kernel. `old` (when given)
+/// receives the previously installed stack, or `SS_DISABLE` with
+/// `ss_sp = 0, ss_size = 0` when none was installed.
+fn builtin_sigaltstack(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const SS_ONSTACK: i32 = 1;
+    const SS_DISABLE: i32 = 2;
+    const SS_AUTODISARM: i32 = 0x8000_0000u32 as i32;
+    const MINSIGSTKSZ: u64 = 2048;
+    let ss = context.arg(0);
+    let old = context.arg(1);
+    let previous = context.state.alt_stack;
+    if old != 0 {
+        context.write_bytes(old, &[0u8; 32])?;
+        match previous {
+            Some((sp, flags, size)) => {
+                context.memory.write_int(old, 8, sp)?;
+                context
+                    .memory
+                    .write_int(old + 8, 4, u64::from(flags as u32))?;
+                context.memory.write_int(old + 16, 8, size)?;
+            }
+            None => {
+                context
+                    .memory
+                    .write_int(old + 8, 4, u64::from(SS_DISABLE as u32))?;
+            }
+        }
+    }
+    if ss == 0 {
+        return Ok(0i64.into());
+    }
+    let sp = context.memory.read_int(ss, 8)?;
+    let flags = context.memory.read_int(ss + 8, 4)? as u32 as i32;
+    let size = context.memory.read_int(ss + 16, 8)?;
+    if flags & SS_DISABLE != 0 {
+        context.state.alt_stack = None;
+        return Ok(0i64.into());
+    }
+    if flags & !(SS_ONSTACK | SS_AUTODISARM) != 0 {
+        return context.fail(EINVAL);
+    }
+    if sp == 0 || size < MINSIGSTKSZ {
+        return context.fail(EINVAL);
+    }
+    context.state.alt_stack = Some((sp, flags, size));
+    Ok(0i64.into())
+}
+
+/// `__read_chk(fd, buf, count, buflen)` (Bionic fortify): identical to
+/// `read`, except `count > buflen` aborts like the other `__*_chk`
+/// builtins. `buflen` is the compiler-known object size passed in x3.
+fn builtin_read_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__read_chk"));
+    }
+    builtin_read(context)
 }
 
 /// `raise` with a registered handler invokes it synchronously as a
@@ -12936,6 +13020,9 @@ fn builtin_syscall(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         101 => builtin_nanosleep(context),
         113 => builtin_clock_gettime(context),
         124 => builtin_sched_yield(context),
+        132 => builtin_sigaltstack(context),
+        134 => builtin_sigprocmask(context),
+        135 => builtin_sigaction(context),
         160 => syscall_uname(context),
         167 => builtin_prctl(context),
         172 => builtin_getpid(context),
@@ -13686,6 +13773,117 @@ mod tests {
             0
         );
         assert_eq!(call(&mut process, "getenv", [tag, 0, 0, 0, 0, 0, 0, 0]), 0);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn open2_read_chk_and_sigaltstack_surface() {
+        // Real-APK load surface (Free Fire 1.135.1 via run-apk): the
+        // loader previously aborted on these three unresolved imports.
+        let root = temp_root("chkalt");
+        let mut process = load_files(
+            &["__open_2", "__read_chk", "sigaltstack", "write", "close", "lseek"],
+            &root,
+        );
+        let base = process.config().load_base;
+        let stub = |process: &GuestProcess, name: &str| {
+            process
+                .bridge()
+                .expect("bridge")
+                .stub_address(name)
+                .unwrap()
+        };
+        let call = |process: &mut GuestProcess, name: &str, args: [u64; 8]| {
+            let address = stub(process, name);
+            match process.call(address, args, 100_000) {
+                CallOutcome::Returned(value) => value,
+                other => panic!("{name} stub call failed: {other:?}"),
+            }
+        };
+        let name = base + 0x13c0; // "nope.txt" guest string
+        let buffer = base + 0x13a0;
+        // __open_2(path, flags, mode) == open(path, flags, mode).
+        let fd = call(
+            &mut process,
+            "__open_2",
+            [name, 0o100 | 0o2, 0o644, 0, 0, 0, 0, 0],
+        );
+        assert!(fd >= 3, "__open_2 fd from 3, got {fd}");
+        assert_eq!(
+            call(
+                &mut process,
+                "write",
+                [fd, base + 0x1380, 11, 0, 0, 0, 0, 0]
+            ),
+            11
+        );
+        assert_eq!(call(&mut process, "close", [fd, 0, 0, 0, 0, 0, 0, 0]), 0);
+        // Reopen O_RDONLY and read through __read_chk within bounds.
+        let fd = call(&mut process, "__open_2", [name, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(fd >= 3, "reopen fd {fd}");
+        assert_eq!(
+            call(&mut process, "__read_chk", [fd, buffer, 5, 64, 0, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            &process.read_u64(buffer).unwrap().to_le_bytes()[..5],
+            b"hello"
+        );
+        // __read_chk with count > buflen aborts (fortify), never returns.
+        let overflow = process.call(
+            stub(&process, "__read_chk"),
+            [fd, buffer, 65, 64, 0, 0, 0, 0],
+            100_000,
+        );
+        assert!(
+            matches!(overflow, CallOutcome::Exited(ABORT_EXIT_CODE)),
+            "fortify overflow must abort, got {overflow:?}"
+        );
+        // sigaltstack: query-empty -> SS_DISABLE; install -> query echoes
+        // it back; disable clears it again. Guest stack_t at 0x1200
+        // (ss_sp@0, ss_flags@8, ss_size@16), old at 0x1280.
+        let stack = base + 0x1200;
+        let old = base + 0x1280;
+        for (at, value) in [(stack, u64::from(0x5000)), (stack + 8, 0), (stack + 16, 8192)] {
+            process
+                .interpreter_mut()
+                .memory
+                .write_int(at, 8, value)
+                .expect("guest stack_t slot");
+        }
+        assert_eq!(
+            call(&mut process, "sigaltstack", [0, old, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            process.read_u64(old + 8).unwrap() as u32 as i32,
+            2,
+            "empty alt stack reports SS_DISABLE"
+        );
+        assert_eq!(
+            call(&mut process, "sigaltstack", [stack, old, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut process, "sigaltstack", [0, old, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(old).unwrap(), 0x5000);
+        assert_eq!(process.read_u64(old + 16).unwrap(), 8192);
+        // Too-small alternate stack is EINVAL (kernel MINSIGSTKSZ rule).
+        process
+            .interpreter
+            .memory
+            .write_int(stack + 16, 8, 16)
+            .expect("guest stack_t size");
+        assert_eq!(
+            call(&mut process, "sigaltstack", [stack, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            EINVAL
+        );
         fs::remove_dir_all(&root).ok();
     }
 
