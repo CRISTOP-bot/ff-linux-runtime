@@ -13883,7 +13883,7 @@ mod tests {
         assert_eq!(process.read_u64(old + 16).unwrap(), 8192);
         // Too-small alternate stack is EINVAL (kernel MINSIGSTKSZ rule).
         process
-            .interpreter
+            .interpreter_mut()
             .memory
             .write_int(stack + 16, 8, 16)
             .expect("guest stack_t size");
