@@ -6185,13 +6185,11 @@ macro_rules! media_format_getter {
                         context.write_bytes(out, &(*value as f32).to_bits().to_le_bytes())?;
                     } else {
                         let bits = <$wide>::from(*value);
-                        context
-                            .memory
-                            .write_int(
-                                out,
-                                std::mem::size_of::<$wide>() as u32,
-                                bits as u64,
-                            )?;
+                        context.memory.write_int(
+                            out,
+                            std::mem::size_of::<$wide>() as u32,
+                            bits as u64,
+                        )?;
                     }
                     Ok(1u64.into())
                 }
