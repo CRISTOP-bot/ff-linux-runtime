@@ -1207,9 +1207,13 @@ fn dispatch_egl(inner: &mut Inner, name: &str, ctx: &mut HostContext<'_>) -> Hos
             }
             let address = SURFACE_SLOTS_BASE + (inner.next_surface_slot as u64) * 64;
             inner.next_surface_slot += 1;
-            inner
-                .surfaces
-                .insert(address, SurfaceState { window, pbuffer_size: (0, 0) });
+            inner.surfaces.insert(
+                address,
+                SurfaceState {
+                    window,
+                    pbuffer_size: (0, 0),
+                },
+            );
             address
         }
         "eglCreatePbufferSurface" => {
@@ -2836,7 +2840,14 @@ mod tests {
         };
         let display = call(&mut process, "eglGetDisplay", [0; 8]);
         assert_ne!(display, 0);
-        assert_eq!(call(&mut process, "eglInitialize", [display, 0, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            call(
+                &mut process,
+                "eglInitialize",
+                [display, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
         // Attribute list {EGL_WIDTH=320, EGL_HEIGHT=240, EGL_NONE}.
         let attribs = call(&mut process, "malloc", [24, 0, 0, 0, 0, 0, 0, 0]);
         process
@@ -2872,7 +2883,11 @@ mod tests {
         assert_ne!(surface, 0, "pbuffer surface created");
         let out = call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            call(&mut process, "eglQuerySurface", [display, surface, 0x3057, out, 0, 0, 0, 0]),
+            call(
+                &mut process,
+                "eglQuerySurface",
+                [display, surface, 0x3057, out, 0, 0, 0, 0]
+            ),
             1
         );
         let mut buf = [0u8; 8];
@@ -2883,7 +2898,11 @@ mod tests {
             .expect("read width");
         assert_eq!(i32::from_le_bytes(buf[..4].try_into().unwrap()), 320);
         assert_eq!(
-            call(&mut process, "eglQuerySurface", [display, surface, 0x3056, out, 0, 0, 0, 0]),
+            call(
+                &mut process,
+                "eglQuerySurface",
+                [display, surface, 0x3056, out, 0, 0, 0, 0]
+            ),
             1
         );
         let mut buf = [0u8; 8];
@@ -2895,16 +2914,28 @@ mod tests {
         assert_eq!(i32::from_le_bytes(buf[..4].try_into().unwrap()), 240);
         // eglSurfaceAttrib: known handle ok, unknown handle fails.
         assert_eq!(
-            call(&mut process, "eglSurfaceAttrib", [display, surface, 0x3033, 0x0002, 0, 0, 0, 0]),
+            call(
+                &mut process,
+                "eglSurfaceAttrib",
+                [display, surface, 0x3033, 0x0002, 0, 0, 0, 0]
+            ),
             1
         );
         assert_eq!(
-            call(&mut process, "eglSurfaceAttrib", [display, 0xDEAD, 0x3033, 0x0002, 0, 0, 0, 0]),
+            call(
+                &mut process,
+                "eglSurfaceAttrib",
+                [display, 0xDEAD, 0x3033, 0x0002, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(gfx.pending_egl_error(), EGL_BAD_SURFACE);
         assert_eq!(
-            call(&mut process, "eglDestroySurface", [display, surface, 0, 0, 0, 0, 0, 0]),
+            call(
+                &mut process,
+                "eglDestroySurface",
+                [display, surface, 0, 0, 0, 0, 0, 0]
+            ),
             1
         );
     }
