@@ -18053,7 +18053,6 @@ mod tests {
         assert_eq!(process.read_u64(OPTIND_ADDRESS).unwrap() as u32, 5);
     }
 
-
     #[test]
     fn libc_init_calls_guest_main_and_records_exit() {
         let mut process = load_minimal();
