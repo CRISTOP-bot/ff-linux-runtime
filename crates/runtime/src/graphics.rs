@@ -249,6 +249,10 @@ struct WindowState {
 #[derive(Debug, Clone)]
 struct SurfaceState {
     window: u64,
+    /// Pbuffer size for `eglCreatePbufferSurface` surfaces
+    /// (`(width, height)`; `(0, 0)` for window surfaces, whose size
+    /// comes from the window model instead).
+    pbuffer_size: (i32, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -456,6 +460,8 @@ pub const GRAPHICS_FUNCTIONS: &[&str] = &[
     "eglCreateContext",
     "eglDestroyContext",
     "eglCreateWindowSurface",
+    "eglCreatePbufferSurface",
+    "eglSurfaceAttrib",
     "eglDestroySurface",
     "eglMakeCurrent",
     "eglSwapBuffers",
@@ -1201,8 +1207,57 @@ fn dispatch_egl(inner: &mut Inner, name: &str, ctx: &mut HostContext<'_>) -> Hos
             }
             let address = SURFACE_SLOTS_BASE + (inner.next_surface_slot as u64) * 64;
             inner.next_surface_slot += 1;
-            inner.surfaces.insert(address, SurfaceState { window });
+            inner
+                .surfaces
+                .insert(address, SurfaceState { window, pbuffer_size: (0, 0) });
             address
+        }
+        "eglCreatePbufferSurface" => {
+            if !inner.initialized {
+                return Ok(inner.egl_fail(EGL_NOT_INITIALIZED));
+            }
+            if ctx.arg(1) != CONFIG_ADDRESS {
+                return Ok(inner.egl_fail(EGL_BAD_PARAMETER));
+            }
+            // Attribute list: EGL_WIDTH (0x3057) / EGL_HEIGHT (0x3056),
+            // defaulting to the EGL spec defaults 64x64 when absent.
+            let attribs = read_attrib_list(ctx, ctx.arg(2))?;
+            let width = attribs
+                .iter()
+                .find(|(key, _)| *key == 0x3057)
+                .map_or(64, |(_, value)| *value);
+            let height = attribs
+                .iter()
+                .find(|(key, _)| *key == 0x3056)
+                .map_or(64, |(_, value)| *value);
+            if width <= 0 || height <= 0 {
+                return Ok(inner.egl_fail(EGL_BAD_PARAMETER));
+            }
+            if inner.surfaces.len() >= MAX_EGL_OBJECTS {
+                return Ok(inner.egl_fail(EGL_BAD_ACCESS));
+            }
+            let address = SURFACE_SLOTS_BASE + (inner.next_surface_slot as u64) * 64;
+            inner.next_surface_slot += 1;
+            inner.surfaces.insert(
+                address,
+                SurfaceState {
+                    window: 0,
+                    pbuffer_size: (width, height),
+                },
+            );
+            address
+        }
+        "eglSurfaceAttrib" => {
+            // Recording surface: mutable surface attributes do not
+            // exist (nothing is rendered). Unknown handles are
+            // EGL_BAD_SURFACE; known handles accept the call as a
+            // documented no-op (the attribute changes nothing
+            // observable in the recording model).
+            if inner.surfaces.contains_key(&ctx.arg(1)) {
+                EGL_TRUE
+            } else {
+                inner.egl_fail(EGL_BAD_SURFACE)
+            }
         }
         "eglDestroySurface" => {
             if inner.surfaces.remove(&ctx.arg(1)).is_some() {
@@ -1264,10 +1319,26 @@ fn dispatch_egl(inner: &mut Inner, name: &str, ctx: &mut HostContext<'_>) -> Hos
             let window = inner
                 .window_index(surface.window)
                 .map(|i| inner.window_info(i));
+            let is_pbuffer = surface.window == 0;
             let value = match arg_i32(ctx, 2) {
-                0x3057 => window.map(|w| w.width),  // EGL_WIDTH
-                0x3056 => window.map(|w| w.height), // EGL_HEIGHT
-                0x3028 => Some(1),                  // EGL_CONFIG_ID
+                0x3057 => {
+                    // EGL_WIDTH
+                    if is_pbuffer {
+                        Some(surface.pbuffer_size.0)
+                    } else {
+                        window.map(|w| w.width)
+                    }
+                }
+                0x3056 => {
+                    // EGL_HEIGHT
+                    if is_pbuffer {
+                        Some(surface.pbuffer_size.1)
+                    } else {
+                        window.map(|w| w.height)
+                    }
+                }
+                0x3028 => Some(1), // EGL_CONFIG_ID
+                0x3033 => Some(if is_pbuffer { 0x0002 } else { 0x0004 }), // EGL_SURFACE_TYPE
                 _ => None,
             };
             match value {
@@ -2219,6 +2290,11 @@ mod tests {
         "eglChooseConfig",
         "eglCreateContext",
         "eglCreateWindowSurface",
+        "eglCreatePbufferSurface",
+        "eglSurfaceAttrib",
+        "eglQuerySurface",
+        "eglDestroySurface",
+        "malloc",
         "eglMakeCurrent",
         "eglSwapBuffers",
         "eglGetProcAddress",
@@ -2734,6 +2810,103 @@ mod tests {
         let outcome = process.call(base + PROC_ADDRESS, [0; 8], 100_000);
         assert_eq!(outcome, CallOutcome::Returned(1));
         assert_eq!(gfx.pending_egl_error(), EGL_SUCCESS);
+    }
+
+    #[test]
+    fn egl_pbuffer_surface_and_attrib() {
+        let (mut process, gfx) = load_with_graphics();
+        let bridge = process.bridge().expect("bridge");
+        // Both new symbols resolve through the graphics surface.
+        assert!(bridge.stub_address("eglCreatePbufferSurface").is_some());
+        assert!(bridge.stub_address("eglSurfaceAttrib").is_some());
+        // Helpers in this module's test style (host-side calls via
+        // stub addresses, exactly like the other graphics tests).
+        let stub = |process: &GuestProcess, name: &str| -> u64 {
+            process
+                .bridge()
+                .expect("bridge")
+                .stub_address(name)
+                .unwrap_or_else(|| panic!("{name} registered"))
+        };
+        let call = |process: &mut GuestProcess, name: &str, args: [u64; 8]| -> u64 {
+            match process.call(stub(process, name), args, 100_000) {
+                CallOutcome::Returned(value) => value,
+                other => panic!("{name} failed: {other:?}"),
+            }
+        };
+        let display = call(&mut process, "eglGetDisplay", [0; 8]);
+        assert_ne!(display, 0);
+        assert_eq!(call(&mut process, "eglInitialize", [display, 0, 0, 0, 0, 0, 0, 0]), 1);
+        // Attribute list {EGL_WIDTH=320, EGL_HEIGHT=240, EGL_NONE}.
+        let attribs = call(&mut process, "malloc", [24, 0, 0, 0, 0, 0, 0, 0]);
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(attribs, &0x3057i32.to_le_bytes())
+            .expect("attribs");
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(attribs + 4, &320i32.to_le_bytes())
+            .expect("attribs");
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(attribs + 8, &0x3056i32.to_le_bytes())
+            .expect("attribs");
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(attribs + 12, &240i32.to_le_bytes())
+            .expect("attribs");
+        process
+            .interpreter_mut()
+            .memory
+            .write_bytes(attribs + 16, &0x3038i32.to_le_bytes())
+            .expect("attribs");
+        let surface = call(
+            &mut process,
+            "eglCreatePbufferSurface",
+            [display, CONFIG_ADDRESS, attribs, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(surface, 0, "pbuffer surface created");
+        let out = call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            call(&mut process, "eglQuerySurface", [display, surface, 0x3057, out, 0, 0, 0, 0]),
+            1
+        );
+        let mut buf = [0u8; 8];
+        process
+            .interpreter()
+            .memory
+            .read_bytes(out, &mut buf)
+            .expect("read width");
+        assert_eq!(i32::from_le_bytes(buf[..4].try_into().unwrap()), 320);
+        assert_eq!(
+            call(&mut process, "eglQuerySurface", [display, surface, 0x3056, out, 0, 0, 0, 0]),
+            1
+        );
+        let mut buf = [0u8; 8];
+        process
+            .interpreter()
+            .memory
+            .read_bytes(out, &mut buf)
+            .expect("read height");
+        assert_eq!(i32::from_le_bytes(buf[..4].try_into().unwrap()), 240);
+        // eglSurfaceAttrib: known handle ok, unknown handle fails.
+        assert_eq!(
+            call(&mut process, "eglSurfaceAttrib", [display, surface, 0x3033, 0x0002, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            call(&mut process, "eglSurfaceAttrib", [display, 0xDEAD, 0x3033, 0x0002, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(gfx.pending_egl_error(), EGL_BAD_SURFACE);
+        assert_eq!(
+            call(&mut process, "eglDestroySurface", [display, surface, 0, 0, 0, 0, 0, 0]),
+            1
+        );
     }
 
     #[test]
