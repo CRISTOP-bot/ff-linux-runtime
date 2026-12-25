@@ -8882,7 +8882,7 @@ fn guest_argv(context: &HostContext<'_>, argv: u64, index: i32) -> HostResult<u6
     if argv == 0 || index < 0 {
         return Ok(0);
     }
-    context.memory.read_int(argv + (index as u64) * 8, 8)
+    Ok(context.memory.read_int(argv + (index as u64) * 8, 8)?)
 }
 
 /// `getopt_long(argc, argv, shortopts, longopts, longindex)`:
@@ -8899,15 +8899,15 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
     let shortopts = context.arg(2);
     let longopts = context.arg(3);
     let longindex = context.arg(4);
-    context.getopt_sync();
+    getopt_sync(context);
     let mut optind = context.state.getopt_optind;
     if optind <= 0 {
         optind = 1;
     }
     if optind >= argc {
         context.state.getopt_optind = optind;
-        context.getopt_sync();
-        return Ok(u64::MAX); // -1
+        getopt_sync(context);
+        return Ok(u64::MAX.into()); // -1
     }
     // Collect a snapshot (pointer per element) for permutation.
     let mut elems: Vec<u64> = Vec::new();
@@ -8984,7 +8984,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                 }
                 context.state.getopt_optopt = 0;
                 context.state.getopt_optind = optind + 1;
-                context.getopt_sync();
+                getopt_sync(context);
                 return Ok(u64::from(b'?'));
             }
             // Argument handling.
@@ -9009,7 +9009,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                     }
                     context.state.getopt_optopt = val;
                     context.state.getopt_optind = optind + 1;
-                    context.getopt_sync();
+                    getopt_sync(context);
                     let lead = optstring.first().copied().unwrap_or(0);
                     return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
                 }
@@ -9029,11 +9029,11 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                     .memory
                     .write_int(flag_ptr, 4, u64::from(val as u32))?;
                 context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
-                context.getopt_sync();
+                getopt_sync(context);
                 return Ok(0u64.into());
             }
             context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
-            context.getopt_sync();
+            getopt_sync(context);
             return Ok(u64::from(val as u8));
         }
         if context.state.getopt_opterr != 0 {
@@ -9046,13 +9046,13 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
         }
         context.state.getopt_optopt = 0;
         context.state.getopt_optind = optind + 1;
-        context.getopt_sync();
+        getopt_sync(context);
         return Ok(u64::from(b'?'));
     }
     if current == b"--".to_vec() {
         context.state.getopt_optind = optind + 1;
-        context.getopt_sync();
-        return Ok(u64::MAX);
+        getopt_sync(context);
+        return Ok(u64::MAX.into());
     }
     if current.len() > 1 && current[0] == b'-' {
         // Short option cluster: we do not track intra-element position
@@ -9096,8 +9096,8 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
     context.state.getopt_optind = optind + 1;
     // Record the non-option position so the final optind after -1
     // points at the first non-option (permutation approximation).
-    context.getopt_sync();
-    return Ok(u64::MAX);
+    getopt_sync(context);
+    return Ok(u64::MAX.into());
 }
 
 /// Short-option processing for `getopt_long` (see module note there).
@@ -9164,7 +9164,7 @@ fn getopt_short(
         context.state.getopt_optarg = 0;
         if resume + 1 < body.len() {
             context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
-            context.getopt_sync();
+            getopt_sync(context);
             // optind stays on this element until the cluster ends.
             context
                 .memory
@@ -9172,7 +9172,7 @@ fn getopt_short(
             return Ok(u64::from(b'?'));
         }
         context.state.getopt_optind = optind + 1;
-        context.getopt_sync();
+        getopt_sync(context);
         return Ok(u64::from(b'?'));
     };
     let wants_arg = spec.get(pos + 1).copied() == Some(b':');
@@ -9187,7 +9187,7 @@ fn getopt_short(
             context.state.getopt_optarg = 0;
         }
         context.state.getopt_optind = optind + 1;
-        context.getopt_sync();
+        getopt_sync(context);
         return Ok(u64::from(ch));
     }
     if wants_arg {
@@ -9208,22 +9208,22 @@ fn getopt_short(
             context.state.getopt_optopt = i32::from(ch);
             context.state.getopt_optarg = 0;
             context.state.getopt_optind = optind + 1;
-            context.getopt_sync();
+            getopt_sync(context);
             let lead = optstring.first().copied().unwrap_or(0);
             return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
         }
-        context.getopt_sync();
+        getopt_sync(context);
         return Ok(u64::from(ch));
     }
     // Flag option.
     context.state.getopt_optarg = 0;
     if resume + 1 < body.len() {
         context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
-        context.getopt_sync();
+        getopt_sync(context);
         return Ok(u64::from(ch));
     }
     context.state.getopt_optind = optind + 1;
-    context.getopt_sync();
+    getopt_sync(context);
     Ok(u64::from(ch))
 }
 
@@ -9255,7 +9255,7 @@ fn builtin_epoll_create1(context: &mut HostContext<'_>) -> HostResult<HostReturn
     let fd = context.files.alloc_fd(GuestFd::Epoll {
         watches: Vec::new(),
     });
-    if flags & 0x8000_0 != 0 {
+    if flags & 0x80000 != 0 {
         context.files.fd_cloexec.insert(fd, 1);
     }
     Ok(i64::from(fd).into())
