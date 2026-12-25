@@ -15693,6 +15693,12 @@ fn builtin_atof(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 // --- libm over Rust f64/f32; FP in v0/v1 per AAPCS64 ---
 
 fn fp_arg(context: &HostContext<'_>, index: usize) -> f64 {
+    // AArch64 PCS: FP args travel in SIMD&FP registers v0..v7, and
+    // the stub harness places FP values there (see `sin` etc.). The
+    // integer registers x0..x7 carry pointer/int args only. (The
+    // earlier integer-only read made `logb` return the exponent of
+    // the first integer argument -- 0 -- i.e. log2(1)=0 for every
+    // input; the test caught it immediately.)
     f64::from_bits(context.cpu.v[index] as u64)
 }
 
@@ -20285,9 +20291,12 @@ mod tests {
             stub_call(&mut process, "clock_getres", [9, ts, 0, 0, 0, 0, 0, 0]),
             u64::MAX
         );
-        // difftime(100, 40) == 60.0 exactly (fp return in v0).
-        let diff = stub_call(&mut process, "difftime", [100, 40, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(diff, 60.0f64.to_bits());
+        // difftime(100, 40) == 60.0 exactly (args in x0/x1, result in v0).
+        stub_call(&mut process, "difftime", [100, 40, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            f64::from_bits(process.interpreter().cpu.v[0] as u64),
+            60.0
+        );
         // srand48(1) then lrand48: first value of the seeded sequence.
         // Seed state: (1 << 16) | 0x330E = 0x1330E.
         // X1 = (0x5DEECE66D * 0x1330E + 0xB) mod 2^48; lrand48 = X1 >> 17.
@@ -20303,54 +20312,20 @@ mod tests {
         assert_eq!(second, (state2 >> 17) & 0x7fff_ffff);
         assert!(second < (1u64 << 31), "lrand48 is 31-bit");
         // logb: 8.0 -> 3, 1.0 -> 0, 0.5 -> -1, 0.0 -> -inf, inf -> inf.
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [8.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            3.0f64.to_bits()
-        );
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [1.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            0.0f64.to_bits()
-        );
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [0.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            (-1.0f64).to_bits()
-        );
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [0.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            f64::NEG_INFINITY.to_bits()
-        );
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [f64::INFINITY.to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            f64::INFINITY.to_bits()
-        );
-        assert_eq!(
-            stub_call(
-                &mut process,
-                "logb",
-                [(-8.0f64).to_bits(), 0, 0, 0, 0, 0, 0, 0]
-            ),
-            3.0f64.to_bits()
-        );
+        // FP args travel in v0 (AArch64 PCS), results return in v0;
+        // set the register directly, like `libm_sin_cos_and_family`.
+        let call_logb = |process: &mut GuestProcess, input: f64| -> f64 {
+            process.interpreter_mut().cpu.v[0] = u128::from(input.to_bits());
+            stub_call(process, "logb", [0; 8]);
+            f64::from_bits(process.interpreter().cpu.v[0] as u64)
+        };
+        assert_eq!(call_logb(&mut process, 8.0), 3.0);
+        assert_eq!(call_logb(&mut process, 1.0), 0.0);
+        assert_eq!(call_logb(&mut process, 0.5), -1.0);
+        assert_eq!(call_logb(&mut process, 0.0), f64::NEG_INFINITY);
+        assert_eq!(call_logb(&mut process, f64::INFINITY), f64::INFINITY);
+        assert_eq!(call_logb(&mut process, -8.0), 3.0);
+        assert!(call_logb(&mut process, f64::NAN).is_nan());
         // isatty(1) == 0 (captured stdout is not a tty); bad fd = -1.
         assert_eq!(
             stub_call(&mut process, "isatty", [1, 0, 0, 0, 0, 0, 0, 0]),
