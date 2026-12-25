@@ -1971,8 +1971,13 @@ fn apply_relocations(
         }
         let Some(symbol) = elf.symbols.get(symbol_index) else {
             return Err(GuestError::Invalid(format!(
-                "{}: relocation references missing symbol index {symbol_index}",
-                library.name
+                "{}: relocation references missing symbol index {symbol_index} (parsed {} symbols from {} relocations; DT_GNU_HASH at {:?}, DT_HASH at {:?}, symtab {:?})",
+                library.name,
+                elf.symbols.len(),
+                elf.relocations.len(),
+                elf.dynamic.gnu_hash_address,
+                elf.dynamic.hash_address,
+                elf.dynamic.symbol_table_address.map(|a| format!("{a:#x}"))
             )));
         };
         if !symbol.is_undefined() {
@@ -2020,8 +2025,13 @@ fn apply_relocations(
             }
             let Some(symbol) = elf.symbols.get(symbol_index) else {
                 return Err(GuestError::Invalid(format!(
-                    "{}: relocation references missing symbol index {symbol_index}",
-                    library.name
+                    "{}: relocation references missing symbol index {symbol_index} (parsed {} symbols from {} relocations; DT_GNU_HASH at {:?}, DT_HASH at {:?}, symtab {:?})",
+                    library.name,
+                    elf.symbols.len(),
+                    elf.relocations.len(),
+                    elf.dynamic.gnu_hash_address,
+                    elf.dynamic.hash_address,
+                    elf.dynamic.symbol_table_address.map(|a| format!("{a:#x}"))
                 )));
             };
             let defined = if symbol.is_undefined() {
