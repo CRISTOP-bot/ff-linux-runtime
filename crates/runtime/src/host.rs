@@ -22358,12 +22358,14 @@ mod tests {
         let bsize = read_guest_u64(&process, sbuf);
         assert!(bsize >= 512, "f_bsize sane: {bsize}");
         // fscanf numbers from a stream.
+        let fopen_path = guest_cstring(&mut process, "/probe73.txt");
+        let fopen_mode = guest_cstring(&mut process, "r");
         let num_stream = stub_call(
             &mut process,
             "fopen",
             [
-                guest_cstring(&mut process, "/probe73.txt"),
-                guest_cstring(&mut process, "r"),
+                fopen_path,
+                fopen_mode,
                 0,
                 0,
                 0,
@@ -22394,12 +22396,13 @@ mod tests {
             "AMediaFormat_setInt32",
             [fmt_handle, width_key, 1920, 0, 0, 0, 0, 0],
         );
+        let duration_key = guest_cstring(&mut process, "durationUs");
         stub_call(
             &mut process,
             "AMediaFormat_setInt64",
             [
                 fmt_handle,
-                guest_cstring(&mut process, "durationUs"),
+                duration_key,
                 5_000_000,
                 0,
                 0,
@@ -22408,13 +22411,14 @@ mod tests {
                 0,
             ],
         );
+        let avc_value = guest_cstring(&mut process, "video/avc");
         stub_call(
             &mut process,
             "AMediaFormat_setString",
             [
                 fmt_handle,
                 mime_key,
-                guest_cstring(&mut process, "video/avc"),
+                avc_value,
                 0,
                 0,
                 0,
@@ -22439,7 +22443,7 @@ mod tests {
                 "AMediaFormat_getInt64",
                 [
                     fmt_handle,
-                    guest_cstring(&mut process, "durationUs"),
+                    duration_key,
                     out64,
                     0,
                     0,
@@ -22454,13 +22458,14 @@ mod tests {
         // Missing key -> false (0), output untouched sentinel.
         let missing = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, missing, &0xDEADBEEFu32.to_le_bytes());
+        let missing_key = guest_cstring(&mut process, "no-such-key");
         assert_eq!(
             stub_call(
                 &mut process,
                 "AMediaFormat_getInt32",
                 [
                     fmt_handle,
-                    guest_cstring(&mut process, "no-such-key"),
+                    missing_key,
                     missing,
                     0,
                     0,
@@ -22474,12 +22479,13 @@ mod tests {
         assert_eq!(read_guest_u64(&process, missing) as u32, 0xDEAD_BEEF);
         // Float entry.
         process.interpreter_mut().cpu.v[2] = u128::from(30.0f32.to_bits());
+        let framerate_key = guest_cstring(&mut process, "frame-rate");
         stub_call(
             &mut process,
             "AMediaFormat_setFloat",
             [
                 fmt_handle,
-                guest_cstring(&mut process, "frame-rate"),
+                framerate_key,
                 0,
                 0,
                 0,
@@ -22495,7 +22501,7 @@ mod tests {
                 "AMediaFormat_getFloat",
                 [
                     fmt_handle,
-                    guest_cstring(&mut process, "frame-rate"),
+                    framerate_key,
                     fout,
                     0,
                     0,
@@ -22598,11 +22604,12 @@ mod tests {
             0
         );
         // Codec: create -> configure -> buffers; dequeue stays -1.
+        let avc_mime = guest_cstring(&mut process, "video/avc");
         let codec = stub_call(
             &mut process,
             "AMediaCodec_createDecoderByType",
             [
-                guest_cstring(&mut process, "video/avc"),
+                avc_mime,
                 0,
                 0,
                 0,
