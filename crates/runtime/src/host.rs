@@ -10180,11 +10180,10 @@ fn builtin_getpwuid(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     for (index, value) in saved.into_iter().enumerate() {
         context.cpu.x[index] = value;
     }
-    match result? {
-        // getpwuid_r returns 0 on success (or errno code); the static
-        // variant returns the passwd pointer or NULL.
-        _ => Ok(passwd.into()),
-    }
+    // getpwuid_r returns 0 on success (or an errno code); the static
+    // variant returns the passwd pointer on success, NULL otherwise.
+    result?;
+    Ok(passwd.into())
 }
 
 /// `utimes(path, times)`: legacy utime(2) with `timeval[2]` (or NULL
@@ -10232,11 +10231,6 @@ fn builtin_utimes(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
-/// `alarm(seconds)`: schedule SIGALRM (14) after `seconds` host
-/// seconds (monotonic). Returns remaining seconds of the previous
-/// alarm (0 if none). Delivery happens when a later `poll`/`epoll_wait`
-/// wait observes the deadline (cooperative model: no host signal
-/// thread), synchronously raising SIGALRM then. `alarm(0)` disarms.
 /// If an `alarm` deadline passed, disarm and raise SIGALRM (14).
 fn deliver_due_alarm(context: &mut HostContext<'_>) {
     let now = context.monotonic_start.elapsed();
@@ -10248,11 +10242,17 @@ fn deliver_due_alarm(context: &mut HostContext<'_>) {
     }
 }
 
+/// `alarm(seconds)`: schedule SIGALRM (14) after `seconds` host
+/// seconds (monotonic). Returns remaining seconds of the previous
+/// alarm (0 if none). Delivery happens when a later `poll`/`epoll_wait`
+/// wait observes the deadline (cooperative model: no host signal
+/// thread), synchronously raising SIGALRM then. `alarm(0)` disarms.
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
 fn builtin_alarm(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let seconds = context.arg(0);
     let now = context.monotonic_start.elapsed();
     let previous = match context.state.alarm_at {
-        Some(at) if at > now => (at - now).as_secs(),
+        Some(at) if at > now => at.checked_sub(now).map_or(0, |d| d.as_secs()),
         _ => 0,
     };
     context.state.alarm_at = if seconds == 0 {
@@ -18816,6 +18816,149 @@ mod tests {
         assert_eq!(
             stub_call(&mut process, "__libc_init", [0, 0, 0, 0, 0, 0, 0, 0]),
             u64::MAX
+        );
+    }
+
+
+    #[test]
+    fn real_apk_21_symbol_surface() {
+        let mut process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        for name in [
+            "fchmod",
+            "fchown",
+            "mremap",
+            "sched_get_priority_max",
+            "pthread_setschedparam",
+            "pipe",
+            "ldexpf",
+            "sincosf",
+            "sincos",
+            "inet_addr",
+            "get_crc_table",
+            "puts",
+            "putchar",
+            "getpwuid",
+            "utimes",
+            "alarm",
+            "ctime",
+        ] {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+        assert_eq!(
+            bridge.stub_address("SL_IID_ENVIRONMENTALREVERB"),
+            Some(SL_IID_ENVIRONMENTALREVERB_ADDRESS)
+        );
+        assert_eq!(
+            bridge.stub_address("SL_IID_ANDROIDCONFIGURATION"),
+            Some(SL_IID_ANDROIDCONFIGURATION_ADDRESS)
+        );
+        assert_eq!(process.read_u64(SL_IID_NULL_ADDRESS).unwrap(), 0);
+        assert_eq!(process.read_u64(SL_IID_EFFECTSEND_ADDRESS).unwrap() as u8, 0x57);
+        assert_eq!(
+            stub_call(&mut process, "sched_get_priority_max", [2, 0, 0, 0, 0, 0, 0, 0]),
+            99
+        );
+        assert_eq!(
+            stub_call(&mut process, "sched_get_priority_min", [9, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        let text = guest_cstring(&mut process, "127.0.0.1");
+        assert_eq!(
+            stub_call(&mut process, "inet_addr", [text, 0, 0, 0, 0, 0, 0, 0]),
+            0x7f00_0001
+        );
+        let bad = guest_cstring(&mut process, "nope");
+        assert_eq!(
+            stub_call(&mut process, "inet_addr", [bad, 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(u32::MAX)
+        );
+        let table = stub_call(&mut process, "get_crc_table", [0; 8]);
+        assert_ne!(table, 0);
+        assert_eq!(process.read_u64(table).unwrap() as u32, 0);
+        assert_eq!(process.read_u64(table + 4).unwrap() as u32, 0x7707_3096);
+        let word = guest_cstring(&mut process, "hola");
+        assert_eq!(stub_call(&mut process, "puts", [word, 0, 0, 0, 0, 0, 0, 0]), 5);
+        assert_eq!(
+            stub_call(&mut process, "putchar", [u64::from(b'!'), 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'!')
+        );
+        let out = stdout_bytes(&process);
+        assert!(String::from_utf8_lossy(&out).contains("hola\n!"));
+        let cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, cell, &0u64.to_le_bytes());
+        let text_ptr = stub_call(&mut process, "ctime", [cell, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&read_guest(&process, text_ptr, 25), b"Thu Jan  1 00:00:00 1970\n\0");
+        assert_eq!(stub_call(&mut process, "ctime", [0, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stub_call(&mut process, "alarm", [3600, 0, 0, 0, 0, 0, 0, 0]), 0);
+        let prev = stub_call(&mut process, "alarm", [0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(prev >= 3599 && prev <= 3600, "prev={prev}");
+        let uid = stub_call(&mut process, "getuid", [0; 8]);
+        assert_ne!(stub_call(&mut process, "getpwuid", [uid, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "getpwuid", [uid + 7777, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        let fds = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stub_call(&mut process, "pipe", [fds, 0, 0, 0, 0, 0, 0, 0]), 0);
+        let rfd = process.read_u64(fds).unwrap() as u32 as i32;
+        let wfd = process.read_u64(fds + 4).unwrap() as u32 as i32;
+        assert!(rfd >= 3 && wfd == rfd + 1);
+        let hello = guest_cstring(&mut process, "abcd");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "write",
+                [u64::from(wfd as u32), hello, 4, 0, 0, 0, 0, 0]
+            ),
+            4
+        );
+        let pfd = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, pfd, &rfd.to_le_bytes());
+        write_guest(&mut process, pfd + 4, &1i16.to_le_bytes());
+        assert_eq!(stub_call(&mut process, "poll", [pfd, 1, 0, 0, 0, 0, 0, 0]), 1);
+        let buf = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "read",
+                [u64::from(rfd as u32), buf, 4, 0, 0, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(&read_guest(&process, buf, 4), b"abcd");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "close",
+                [u64::from(wfd as u32), 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "read", [u64::from(rfd as u32), buf, 4, 0, 0, 0, 0, 0]),
+            0
+        );
+        let path = guest_cstring(&mut process, "/mode.txt");
+        let wmode = guest_cstring(&mut process, "w+");
+        let stream = stub_call(&mut process, "fopen", [path, wmode, 0, 0, 0, 0, 0, 0]);
+        let fd = stub_call(&mut process, "fileno", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stub_call(&mut process, "fchmod", [fd, 0o600, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stub_call(&mut process, "fchown", [fd, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stub_call(&mut process, "utimes", [path, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "fchmod", [999, 0o600, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        let region = stub_call(&mut process, "mmap", [0, 16, 3, 0x22, u64::MAX, 0, 0, 0]);
+        assert_ne!(region, u64::MAX);
+        write_guest(&mut process, region, b"0123456789abcdef");
+        let grown = stub_call(&mut process, "mremap", [region, 16, 8192, 1, 0, 0, 0, 0]);
+        assert_ne!(grown, u64::MAX);
+        assert_eq!(&read_guest(&process, grown, 16), b"0123456789abcdef");
+        assert_eq!(
+            stub_call(&mut process, "munmap", [grown, 8192, 0, 0, 0, 0, 0, 0]),
+            0
         );
     }
 
