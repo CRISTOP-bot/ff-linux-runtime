@@ -658,8 +658,39 @@ fn parse_dynamic(
             _ => {}
         }
     }
-    let symbols = parse_symbols(bytes, reader, class, segments, &info, strtab_offset);
-    let relocations = parse_relocations(bytes, reader, class, machine, segments, &info, &symbols);
+    // Relocations first: their maximum symbol index is a hard lower
+    // bound the .dynsym parse must reach (real libil2cpp.so round 4:
+    // every hash-based count came back short of index 2716 while the
+    // relocations themselves reference it). parse_relocations only
+    // borrows names from the symbol slice, so an empty slice is fine
+    // for counting; names are filled in on the second pass below.
+    let mut relocations =
+        parse_relocations(bytes, reader, class, machine, segments, &info, &[]);
+    let min_symbols = relocations
+        .iter()
+        .map(|r| r.symbol_index)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    let mut symbols = parse_symbols(
+        bytes,
+        reader,
+        class,
+        segments,
+        &info,
+        strtab_offset,
+        min_symbols,
+    );
+    // Second pass: backfill relocation symbol names now that the
+    // real table exists.
+    for relocation in &mut relocations {
+        if symbols.get(relocation.symbol_index).is_some_and(|s| !s.name.is_empty()) {
+            relocation.symbol_name = symbols
+                .get(relocation.symbol_index)
+                .filter(|s| !s.name.is_empty())
+                .map(|s| s.name.clone());
+        }
+    }
     Ok((info, symbols, relocations))
 }
 
@@ -776,6 +807,7 @@ fn parse_symbols(
     segments: &[Segment],
     info: &DynamicInfo,
     strtab_offset: Option<usize>,
+    min_symbols: usize,
 ) -> Vec<DynamicSymbol> {
     let Some(symtab) = info
         .symbol_table_address
@@ -811,10 +843,14 @@ fn parse_symbols(
     // empty the table: grow to the segment bound. parse_symbols
     // stops at the first unreadable entry, so over-counting only
     // wastes a scan of trailing bytes, never invents symbols.
+    // `min_symbols` (max relocation index + 1, computed before this
+    // call) is a hard lower bound: the table must reach every symbol
+    // the relocations reference, or the loader fails on the first
+    // indexed relocation -- exactly the libil2cpp round-4 symptom.
     let count = if count == 0 {
-        segment_bound
+        segment_bound.max(min_symbols)
     } else {
-        count.min(segment_bound)
+        count.min(segment_bound).max(min_symbols)
     }
     .min(4_000_000);
     let entry_size = info.symbol_entry_size.unwrap_or(match class {
@@ -1336,6 +1372,98 @@ mod tests {
         assert!(info.symbols.len() >= 8, "symbols: {}", info.symbols.len());
         assert_eq!(info.symbols[7].name, "s7");
         assert_eq!(info.symbols[7].value, 0x7000);
+    }
+
+    /// Regression (libil2cpp.so real-APK rounds 1-4): FOUR identical
+    /// "missing symbol index 2716" failures despite three hash-count
+    /// fixes. Cause-agnostic cure: relocations are parsed first and
+    /// their maximum symbol index is a hard lower bound for the
+    /// .dynsym parse. This test builds a table whose GNU hash lies
+    /// (claims 1 symbol) while a RELA entry references index 2716;
+    /// the parse must still deliver at least 2717 symbols, bounded by
+    /// the segment, instead of failing the load.
+    #[test]
+    fn relocation_index_grows_symbol_table() {
+        // Layout: PT_LOAD 0..0x20000 (vaddr == offset), strtab at
+        // 0x1000, dynsym at 0x2000 (2717 entries * 24 = 0xFEB8 bytes,
+        // ends 0x101B8), rela at 0x11000 (one RELA entry referencing
+        // symbol 2716), gnu_hash at 0x12000 lying (count 1), dynamic
+        // at 0x13000.
+        let mut b = vec![0u8; 0x20000];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&183u16.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[52..54].copy_from_slice(&64u16.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let ph = 64;
+        b[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+        b[ph + 32..ph + 40].copy_from_slice(&0x20000u64.to_le_bytes());
+        b[ph + 40..ph + 48].copy_from_slice(&0x20000u64.to_le_bytes());
+        b[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        // strtab: NUL + "deep_symbol" + NUL -- deep_symbol at offset 1.
+        b[0x1000..0x1000 + 13].copy_from_slice(b"\0deep_symbol\0");
+        // dynsym[2716]: name "deep_symbol", GLOBAL FUNC, defined.
+        let deep = 0x2000 + 2716 * 24;
+        b[deep..deep + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[deep + 4] = 0x12;
+        b[deep + 6..deep + 8].copy_from_slice(&1u16.to_le_bytes());
+        b[deep + 8..deep + 16].copy_from_slice(&0x9000u64.to_le_bytes());
+        // One RELA: offset 0x3000, symbol 2716, type ABS64 (257).
+        let rela = 0x11000usize;
+        b[rela..rela + 8].copy_from_slice(&0x3000u64.to_le_bytes());
+        b[rela + 8..rela + 16].copy_from_slice(&((2716u64 << 32) | 257).to_le_bytes());
+        b[rela + 16..rela + 24].copy_from_slice(&0i64.to_le_bytes());
+        // Lying GNU hash: nbuckets=1, symoffset=1, bloom 1 -> count 1.
+        let gh = 0x12000usize;
+        b[gh..gh + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 4..gh + 8].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 8..gh + 12].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 12..gh + 16].copy_from_slice(&6u32.to_le_bytes());
+        // bucket[0] = 1, chain[1] terminating (hash LSB set).
+        b[gh + 24..gh + 28].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 28..gh + 32].copy_from_slice(&1u32.to_le_bytes());
+        // PT_DYNAMIC at 0x13000.
+        let dyn_entries: [(i64, u64); 9] = [
+            (5, 0x1000),
+            (6, 0x2000),
+            (11, 24),
+            (10, 13),
+            (7, 0x11000),
+            (8, 24),
+            (9, 24),
+            (0x6fff_fef5, 0x12000),
+            (0, 0),
+        ];
+        let ph2 = ph + 56;
+        b[ph2..ph2 + 4].copy_from_slice(&2u32.to_le_bytes());
+        b[ph2 + 4..ph2 + 8].copy_from_slice(&6u32.to_le_bytes());
+        b[ph2 + 8..ph2 + 16].copy_from_slice(&0x13000u64.to_le_bytes());
+        b[ph2 + 16..ph2 + 24].copy_from_slice(&0x13000u64.to_le_bytes());
+        b[ph2 + 32..ph2 + 40].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        b[ph2 + 40..ph2 + 48].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        for (i, (tag, value)) in dyn_entries.iter().enumerate() {
+            let at = 0x13000 + i * 16;
+            b[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        let info = parse_elf(&b).expect("deep-index elf parses");
+        assert!(
+            info.symbols.len() > 2716,
+            "symbols: {} relocations: {}",
+            info.symbols.len(),
+            info.relocations.len()
+        );
+        assert_eq!(info.symbols[2716].name, "deep_symbol");
+        assert_eq!(info.symbols[2716].value, 0x9000);
+        assert_eq!(info.relocations.len(), 1);
+        assert_eq!(info.relocations[0].symbol_index, 2716);
+        assert_eq!(info.relocations[0].symbol_name.as_deref(), Some("deep_symbol"));
     }
 
     #[test]
