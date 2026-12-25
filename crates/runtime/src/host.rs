@@ -8056,7 +8056,7 @@ fn poll_ready(context: &mut HostContext<'_>, fd: i32, events: i16) -> i16 {
                 revents |= POLLOUT;
             }
         }
-        Some(GuestFd::Epoll { .. }) | Some(GuestFd::Inotify { .. }) => {}
+        Some(GuestFd::Epoll { .. } | GuestFd::Inotify { .. }) => {}
     }
     revents
 }
@@ -17781,7 +17781,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "isdigit_l",
-                [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'7'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -17789,7 +17789,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "isdigit_l",
-                [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'x'), 0, 0, 0, 0, 0, 0, 0]
             ),
             0
         );
@@ -17797,7 +17797,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "isupper_l",
-                [b'Q' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'Q'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -17805,7 +17805,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswlower_l",
-                [b'q' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'q'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -17953,7 +17953,7 @@ mod tests {
         // argv = {"prog","filename","-v","--name=ff","--flag","--","-x"}
         let scratch = stub_call(&mut process, "malloc", [4096, 0, 0, 0, 0, 0, 0, 0]);
         let argv = scratch;
-        let mut make = |process: &mut GuestProcess, at: u64, text: &str| -> u64 {
+        let make = |process: &mut GuestProcess, at: u64, text: &str| -> u64 {
             let ptr = guest_cstring(process, text);
             write_guest(process, at, &ptr.to_le_bytes());
             ptr
