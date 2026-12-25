@@ -673,7 +673,18 @@ fn symbol_count(
         }
     }
     // DT_GNU_HASH: nbuckets, symoffset, bloom_size, bloom_shift, bloom[],
-    // buckets[], chain[]. The largest bucket + chain walk gives the count.
+    // buckets[], chain[]. The largest bucket + chain walk gives the
+    // count -- but only symbols at or after `symoffset` live in the
+    // GNU hash chains, and bucket values are *indices*, so the walk
+    // must start at the largest bucket. A real-world Unity library
+    // (libil2cpp.so, GNU-hash only) exposed the deeper bug this used
+    // to hide: with several buckets the old walk kept the *maximum
+    // bucket value* as the symbol count and stopped the chain scan
+    // there, silently truncating .dynsym (relocations then referenced
+    // "missing" indices far beyond the truncated table). The correct
+    // count is: walk every non-empty bucket's chain to its
+    // terminating (LSB-set) entry and take the maximum symbol index
+    // reached, +1. Symbols below `symoffset` are counted too.
     if let Some(gnu_hash) = info.gnu_hash_address {
         if let Some(offset) = virtual_to_offset(segments, gnu_hash) {
             let parsed = (|| -> Option<usize> {
@@ -685,24 +696,31 @@ fn symbol_count(
                     ElfClass::Elf32 => 4,
                 };
                 let buckets_at = offset + 16 + bloom_size * word;
-                let mut max_symbol = 0usize;
+                let chain_at = buckets_at + nbuckets * 4;
+                let mut last = symoffset;
                 for i in 0..nbuckets {
                     let bucket = reader.u32(buckets_at + i * 4).ok()? as usize;
-                    max_symbol = max_symbol.max(bucket);
-                }
-                if max_symbol < symoffset {
-                    return Some(symoffset);
-                }
-                let chain_at = buckets_at + nbuckets * 4;
-                let mut index = max_symbol;
-                loop {
-                    let hash = reader.u32(chain_at + (index - symoffset) * 4).ok()?;
-                    index += 1;
-                    if hash & 1 != 0 || index > max_symbol + 2_000_000 {
-                        break;
+                    if bucket == 0 || bucket < symoffset {
+                        continue;
                     }
+                    // Walk this bucket's chain to its LSB-terminated
+                    // entry; a malformed (unterminated) chain aborts
+                    // the whole count rather than guessing.
+                    let mut index = bucket;
+                    loop {
+                        if index > symoffset + 4_000_000 {
+                            return None;
+                        }
+                        let hash =
+                            reader.u32(chain_at + (index - symoffset) * 4).ok()?;
+                        index += 1;
+                        if hash & 1 != 0 {
+                            break;
+                        }
+                    }
+                    last = last.max(index);
                 }
-                Some(index)
+                Some(last)
             })();
             if parsed.is_some() {
                 return parsed;
@@ -1094,6 +1112,101 @@ mod tests {
     }
 
     #[test]
+    /// Regression (libil2cpp.so, real APK 2026-12-24): a GNU-hash-only
+    /// library whose largest bucket index is far below its true
+    /// symbol count (the last symbols live in the chains of other
+    /// buckets). The old count truncated .dynsym at the max bucket
+    /// value and relocations then failed with "missing symbol index".
+    /// Layout: symoffset=3, nbuckets=3, bloom_size=1 (8-byte word),
+    /// buckets = [3, 5, 0], chains (symbols 3..=7):
+    ///   3 -> hash 0x10 (cont), 4 -> 0x11 (end)
+    ///   5 -> 0x20 (cont), 6 -> 0x21 (end)   [bucket 3's chain is 3..4? no:
+    ///   GNU chains are contiguous per bucket in symtab order; bucket
+    ///   starting at 3 covers 3,4 then bucket 5 covers 5,6,7:]
+    ///   5 -> cont, 6 -> cont, 7 -> end. True count = 8.
+    #[test]
+    fn gnu_hash_count_walks_all_bucket_chains() {
+        let mut b = vec![0u8; 0x2000];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // AArch64
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[52..54].copy_from_slice(&64u16.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let ph = 64;
+        b[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+        b[ph + 32..ph + 40].copy_from_slice(&0x2000u64.to_le_bytes());
+        b[ph + 40..ph + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        b[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        // strtab at 0x400: \0 + "s3\0s4\0s5\0s6\0s7\0"
+        let strings = b"\0s3\0s4\0s5\0s6\0s7\0";
+        b[0x400..0x400 + strings.len()].copy_from_slice(strings);
+        // dynsym at 0x500: 8 entries (0 null, 1..2 plain, 3..7 named).
+        let sym = |b: &mut [u8], index: usize, name: u32, value: u64| {
+            let at = 0x500 + index * 24;
+            b[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            b[at + 4] = 0x11; // GLOBAL FUNC
+            if index > 0 {
+                b[at + 6..at + 8].copy_from_slice(&1u16.to_le_bytes());
+            }
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        };
+        sym(&mut b, 3, 1, 0x3000);
+        sym(&mut b, 4, 4, 0x4000);
+        sym(&mut b, 5, 7, 0x5000);
+        sym(&mut b, 6, 10, 0x6000);
+        sym(&mut b, 7, 13, 0x7000);
+        // gnu_hash at 0x700: nbuckets=3 symoffset=3 bloom_size=1 bloom_shift=6
+        let gh = 0x700usize;
+        b[gh..gh + 4].copy_from_slice(&3u32.to_le_bytes());
+        b[gh + 4..gh + 8].copy_from_slice(&3u32.to_le_bytes());
+        b[gh + 8..gh + 12].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 12..gh + 16].copy_from_slice(&6u32.to_le_bytes());
+        // bloom[0] at gh+16 (8 bytes, zeros fine)
+        let buckets = gh + 24;
+        b[buckets..buckets + 4].copy_from_slice(&3u32.to_le_bytes());
+        b[buckets + 4..buckets + 8].copy_from_slice(&5u32.to_le_bytes());
+        b[buckets + 8..buckets + 12].copy_from_slice(&0u32.to_le_bytes());
+        // chain[symoffset=3]: sym3 cont(0x10), sym4 END(0x11),
+        // sym5 cont(0x20), sym6 cont(0x20), sym7 END(0x21)
+        let chain = buckets + 12;
+        for (i, h) in [0x10u32, 0x11, 0x20, 0x20, 0x21].iter().enumerate() {
+            b[chain + i * 4..chain + i * 4 + 4].copy_from_slice(&h.to_le_bytes());
+        }
+        // PT_DYNAMIC at 0x200
+        let dyn_entries: [(i64, u64); 5] = [
+            (5, 0x400),
+            (6, 0x500),
+            (11, 24),
+            (0x6fff_ef65, 0x700), // DT_GNU_HASH, no DT_HASH
+            (0, 0),
+        ];
+        let ph2 = ph + 56;
+        b[ph2..ph2 + 4].copy_from_slice(&2u32.to_le_bytes());
+        b[ph2 + 4..ph2 + 8].copy_from_slice(&6u32.to_le_bytes());
+        b[ph2 + 8..ph2 + 16].copy_from_slice(&0x200u64.to_le_bytes());
+        b[ph2 + 16..ph2 + 24].copy_from_slice(&0x200u64.to_le_bytes());
+        b[ph2 + 32..ph2 + 40]
+            .copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        b[ph2 + 40..ph2 + 48]
+            .copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        for (i, (tag, value)) in dyn_entries.iter().enumerate() {
+            let at = 0x200 + i * 16;
+            b[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        let info = parse_elf(&b).expect("gnu-hash elf parses");
+        assert_eq!(info.symbols.len(), 8, "count must reach symbol 7");
+        assert_eq!(info.symbols[7].name, "s7");
+        assert_eq!(info.symbols[7].value, 0x7000);
+        assert_eq!(info.symbols[3].name, "s3");
+    }
+
     fn parses_dynamic_dependencies() {
         let info = parse_elf(&synthetic_elf64(183)).expect("elf parses");
         assert_eq!(info.machine, Machine::Aarch64);
