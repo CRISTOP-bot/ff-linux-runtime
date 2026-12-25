@@ -6277,7 +6277,7 @@ fn builtin_amedia_format_get_string(context: &mut HostContext<'_>) -> HostResult
     if out == 0 {
         return Ok(0u64.into());
     }
-    let value = match media_format_get(&context.state, format, &key) {
+    let value = match media_format_get(context.state, format, &key) {
         Some(MediaValue::Str(s)) => s.clone(),
         _ => return Ok(0u64.into()),
     };
@@ -6318,6 +6318,7 @@ fn builtin_amedia_extractor_delete(context: &mut HostContext<'_>) -> HostResult<
 /// the source fd. The bridge cannot demux real files, so tracks
 /// stay empty (documented): `getTrackCount` reports 0 and sample
 /// reads report EOF. The fd is validated like a real call.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_amedia_extractor_set_data_source_fd(
     context: &mut HostContext<'_>,
 ) -> HostResult<HostReturn> {
@@ -6389,6 +6390,7 @@ fn builtin_amedia_extractor_get_track_format(
 
 /// `AMediaExtractor_selectTrack(ex, track)`: select a configured
 /// track; AMEDIA_OK when it exists, error (-1007-ish) otherwise.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_amedia_extractor_select_track(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let ex = context.arg(0);
     let track = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
@@ -6446,6 +6448,7 @@ fn builtin_amedia_extractor_advance(_context: &mut HostContext<'_>) -> HostResul
 /// `AMediaExtractor_seekTo(ex, time_us, mode)`: seeks the sample
 /// cursor to the start of the selected track (there are no
 /// samples; with a selected track this resets the cursor).
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_amedia_extractor_seek_to(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let ex = context.arg(0);
     match context.state.media_extractors.get_mut(&ex) {
@@ -6488,6 +6491,7 @@ fn builtin_amedia_codec_delete(context: &mut HostContext<'_>) -> HostResult<Host
 /// `AMediaCodec_configure(codec, fmt, window, flags)`: copy the
 /// guest format in (host buffers are sized from its
 /// `max-input-size` entry when present, else the 64 KiB default).
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_amedia_codec_configure(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let codec_addr = context.arg(0);
     let format_addr = context.arg(1);
@@ -6635,6 +6639,7 @@ const SENSOR_TYPE_ACCELEROMETER: i32 = 1;
 const SENSOR_TYPE_GYROSCOPE: i32 = 4;
 
 /// `ASensorManager_getInstance()`: the singleton manager handle.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_asensor_manager_get_instance(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     // Stable sentinel handle in the errno-page spare region; the
     // manager functions ignore its contents (the model has no
@@ -6710,6 +6715,7 @@ fn builtin_asensor_manager_destroy_event_queue(
 /// `ASensorEventQueue_enableSensor(queue, sensor)`: records
 /// nothing (no events will arrive). Returns 0 for a modelled
 /// sensor, -1 otherwise (the NDK error convention here).
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_asensor_event_queue_enable_sensor(
     context: &mut HostContext<'_>,
 ) -> HostResult<HostReturn> {
@@ -6723,6 +6729,7 @@ fn builtin_asensor_event_queue_enable_sensor(
 }
 
 /// `ASensorEventQueue_disableSensor(queue, sensor)`: like enable.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_asensor_event_queue_disable_sensor(
     context: &mut HostContext<'_>,
 ) -> HostResult<HostReturn> {
@@ -6737,6 +6744,7 @@ fn builtin_asensor_event_queue_disable_sensor(
 
 /// `ASensorEventQueue_setEventRate(queue, sensor, us)`: rate is
 /// irrelevant (no events); validates the sensor handle.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_asensor_event_queue_set_event_rate(
     context: &mut HostContext<'_>,
 ) -> HostResult<HostReturn> {
