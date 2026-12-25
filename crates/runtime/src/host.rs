@@ -4509,7 +4509,10 @@ fn fd_write(
     }
     let is_pipe_write = matches!(
         context.files.get_fd(fd),
-        Some(GuestFd::Pipe { write_end: true, .. })
+        Some(GuestFd::Pipe {
+            write_end: true,
+            ..
+        })
     );
     if is_pipe_write {
         // No readers: SIGPIPE (raised synchronously) + EPIPE, POSIX.
