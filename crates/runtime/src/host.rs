@@ -1341,7 +1341,7 @@ impl HostBridge {
 
     fn register_bionic_defaults(&mut self) {
         type Builtin = fn(&mut HostContext<'_>) -> HostResult<HostReturn>;
-        let builtins: &[(&str, Builtin)] = &[
+        static BUILTINS: &[(&str, Builtin)] = &[
             ("malloc", builtin_malloc),
             ("calloc", builtin_calloc),
             ("realloc", builtin_realloc),
@@ -2156,7 +2156,7 @@ impl HostBridge {
             ("scalbnf", builtin_scalbnf),
             ("modff", builtin_modff),
         ];
-        for (name, handler) in builtins {
+        for (name, handler) in BUILTINS {
             // Fresh bridge: registration cannot fail.
             let _ = self.register(name, Box::new(*handler));
         }
@@ -3195,6 +3195,7 @@ fn builtin_getppid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(u64::from(proc_id("PPid:", 0)).into())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_gettid(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(context.state.current_thread.into())
 }
@@ -4718,9 +4719,9 @@ fn builtin_utimensat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             .unwrap_or_default();
         (
             now.as_secs() as i64,
-            now.subsec_nanos() as i64,
+            i64::from(now.subsec_nanos()),
             now.as_secs() as i64,
-            now.subsec_nanos() as i64,
+            i64::from(now.subsec_nanos()),
         )
     } else {
         (
@@ -4742,7 +4743,7 @@ fn builtin_utimensat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         } else {
             UNIX_EPOCH - Duration::from_secs(sec.unsigned_abs())
         };
-        Some(base + Duration::from_nanos(nsec.unsigned_abs() as u64))
+        Some(base + Duration::from_nanos(nsec.unsigned_abs()))
     };
     let mut applied = false;
     if let Some(mtime) = to_time(mtime_sec, mtime_nsec) {
@@ -5919,6 +5920,7 @@ fn builtin_random(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 
 /// `sleep(seconds)`: capped like `nanosleep` (guest cannot stall the
 /// cooperative runtime forever); partial-sleep remainder is 0.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_sleep(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let requested = Duration::from_secs(context.arg(0));
     std::thread::sleep(requested.min(MAX_SLEEP));
@@ -5932,6 +5934,7 @@ fn builtin_sleep(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 fn builtin_nice(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(19u64.into())
 }
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_srand(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     context.state.rand_state = context.arg(0) & 0xffff_ffff;
     Ok(0u64.into())
@@ -6169,7 +6172,7 @@ fn builtin_strcasestr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     if needle.is_empty() {
         return Ok(start.into());
     }
-    let fold = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(|b| b.to_ascii_lowercase()).collect() };
+    let fold = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(u8::to_ascii_lowercase).collect() };
     let haystack = fold(&haystack);
     let needle = fold(&needle);
     match haystack
@@ -7890,7 +7893,7 @@ fn fdset_write(context: &mut HostContext<'_>, set: u64, fd: i32, value: bool) ->
 
 fn builtin_select(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let nfds = context.arg(0) as i32;
-    if nfds < 0 || nfds > 1024 {
+    if !(0..=1024).contains(&nfds) {
         return context.fail(EINVAL);
     }
     let (readfds, writefds, exceptfds, timeout_ptr) = (
@@ -7949,7 +7952,7 @@ fn builtin_select(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// on AArch64 Bionic is 128 bytes, so an out-of-range fd aborts.
 fn builtin_fd_set_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
-    if fd < 0 || fd >= 1024 || (fd as u64) / 8 >= context.arg(2) {
+    if !(0..1024).contains(&fd) || (fd as u64) / 8 >= context.arg(2) {
         return Ok(fortify_abort(context, "__FD_SET_chk"));
     }
     fdset_write(context, context.arg(1), fd, true)?;
@@ -7957,9 +7960,10 @@ fn builtin_fd_set_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 }
 
 /// `__FD_ISSET_chk(fd, set, buflen)`: fortify `FD_ISSET`.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_fd_isset_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
-    if fd < 0 || fd >= 1024 || (fd as u64) / 8 >= context.arg(2) {
+    if !(0..1024).contains(&fd) || (fd as u64) / 8 >= context.arg(2) {
         return Ok(fortify_abort(context, "__FD_ISSET_chk"));
     }
     Ok(i64::from(fdset_read(context, context.arg(1), fd)).into())
@@ -8027,6 +8031,7 @@ fn static_inet_ntoa(context: &mut HostContext<'_>, addr_word: u64) -> HostResult
 /// `popen(command, mode)`: the cooperative runtime has no shell and
 /// no fork — spawning a shell would fake a process model that does
 /// not exist. Returns NULL + ENOSYS honestly so callers degrade.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_popen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let _ = (context.arg(0), context.arg(1));
     context.set_errno(ENOSYS);
@@ -8035,6 +8040,7 @@ fn builtin_popen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 
 /// `pclose(stream)`: counterpart of `popen`; no popen streams exist,
 /// so this is ENOSYS (or EBADF for non-streams).
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_pclose(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let _ = context.arg(0);
     context.set_errno(ENOSYS);
@@ -8044,6 +8050,7 @@ fn builtin_pclose(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// `ptrace(request, ...)`: anti-debug probes must not be faked into
 /// success. No host ptrace is performed; returns -1 + ENOSYS so
 /// callers observe the honest unsupported-environment answer.
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_ptrace(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let _ = context.arg(0);
     context.set_errno(ENOSYS);
@@ -9175,6 +9182,7 @@ fn static_tm(context: &mut HostContext<'_>, seconds: i64) -> HostResult<HostRetu
 }
 
 /// `mktime(tm)`: inverse of the UTC model (tm_isdst ignored, no DST).
+#[allow(clippy::unnecessary_wraps)]
 fn builtin_mktime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let tm = context.arg(0);
     if tm == 0 {
@@ -9182,7 +9190,7 @@ fn builtin_mktime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         return Ok((-1i64).into());
     }
     let field = |index: u64| -> i64 {
-        context.memory.read_int(tm + index * 4, 4).unwrap_or(0) as u32 as i32 as i64
+        i64::from(context.memory.read_int(tm + index * 4, 4).unwrap_or(0) as u32 as i32)
     };
     let (second, minute, hour, day, month0, year1900) =
         (field(0), field(1), field(2), field(3), field(4), field(5));
