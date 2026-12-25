@@ -2007,24 +2007,25 @@ fn apply_relocations(
     // symbol must be defined in a guest library with PT_TLS; a host
     // address can never satisfy it. `Ok(None)` is the weak-undefined
     // case, which resolves to offset/module 0.
-    let tls_symbol =
-        |symbol_index: usize, unresolved: &mut Vec<String>| -> GuestResult<Option<TlsSymbol>> {
-            if symbol_index == 0 {
-                // The referencing library's own module.
-                return match (library.tls_module, library.tls_tprel_offset) {
-                    (Some(module), Some(block_tprel_offset)) => Ok(Some(TlsSymbol {
-                        module,
-                        block_tprel_offset,
-                        value: 0,
-                    })),
-                    _ => Err(GuestError::Invalid(format!(
-                        "{}: TLS relocation against own module but the library has no PT_TLS",
-                        library.name
-                    ))),
-                };
-            }
-            let Some(symbol) = elf.symbols.get(symbol_index) else {
-                return Err(GuestError::Invalid(format!(
+    let tls_symbol = |symbol_index: usize,
+                      unresolved: &mut Vec<String>|
+     -> GuestResult<Option<TlsSymbol>> {
+        if symbol_index == 0 {
+            // The referencing library's own module.
+            return match (library.tls_module, library.tls_tprel_offset) {
+                (Some(module), Some(block_tprel_offset)) => Ok(Some(TlsSymbol {
+                    module,
+                    block_tprel_offset,
+                    value: 0,
+                })),
+                _ => Err(GuestError::Invalid(format!(
+                    "{}: TLS relocation against own module but the library has no PT_TLS",
+                    library.name
+                ))),
+            };
+        }
+        let Some(symbol) = elf.symbols.get(symbol_index) else {
+            return Err(GuestError::Invalid(format!(
                     "{}: relocation references missing symbol index {symbol_index} (parsed {} symbols from {} relocations; DT_GNU_HASH at {:?}, DT_HASH at {:?}, symtab {:?})",
                     library.name,
                     elf.symbols.len(),
@@ -2033,39 +2034,39 @@ fn apply_relocations(
                     elf.dynamic.hash_address,
                     elf.dynamic.symbol_table_address.map(|a| format!("{a:#x}"))
                 )));
-            };
-            let defined = if symbol.is_undefined() {
-                find_defined(libraries, own, &symbol.name)
-            } else {
-                Some((own, symbol))
-            };
-            match defined {
-                Some((index, defined)) => {
-                    let owner = &libraries[index];
-                    match (owner.tls_module, owner.tls_tprel_offset) {
-                        (Some(module), Some(block_tprel_offset)) => Ok(Some(TlsSymbol {
-                            module,
-                            block_tprel_offset,
-                            value: defined.value,
-                        })),
-                        _ => Err(GuestError::Invalid(format!(
-                            "TLS symbol {} is defined in {} which has no PT_TLS segment",
-                            symbol.name, owner.name
-                        ))),
-                    }
-                }
-                None => {
-                    if symbol.binding() == 2 {
-                        Ok(None)
-                    } else {
-                        if !unresolved.contains(&symbol.name) {
-                            unresolved.push(symbol.name.clone());
-                        }
-                        Ok(None)
-                    }
+        };
+        let defined = if symbol.is_undefined() {
+            find_defined(libraries, own, &symbol.name)
+        } else {
+            Some((own, symbol))
+        };
+        match defined {
+            Some((index, defined)) => {
+                let owner = &libraries[index];
+                match (owner.tls_module, owner.tls_tprel_offset) {
+                    (Some(module), Some(block_tprel_offset)) => Ok(Some(TlsSymbol {
+                        module,
+                        block_tprel_offset,
+                        value: defined.value,
+                    })),
+                    _ => Err(GuestError::Invalid(format!(
+                        "TLS symbol {} is defined in {} which has no PT_TLS segment",
+                        symbol.name, owner.name
+                    ))),
                 }
             }
-        };
+            None => {
+                if symbol.binding() == 2 {
+                    Ok(None)
+                } else {
+                    if !unresolved.contains(&symbol.name) {
+                        unresolved.push(symbol.name.clone());
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    };
 
     for relocation in &elf.relocations {
         let target = base.wrapping_add(relocation.offset);
