@@ -8958,7 +8958,6 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
             let val = context.memory.read_int(entry + 24, 4)? as u32 as i32;
             if name_bytes == opt_name.as_slice() {
                 found = Some((index, flag_ptr, has_arg, val));
-                index += 1;
                 break;
             }
             if opt_name.starts_with(name_bytes) && !name_bytes.is_empty() {
@@ -9375,7 +9374,7 @@ fn builtin_epoll_wait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             let revents = poll_ready(context, *fd, poll_events);
             let out_events = u32::from(revents as u16);
             if out_events != 0 {
-                ready_events.push((out_events, data));
+                ready_events.push((out_events, *data));
                 if ready_events.len() >= maxevents.max(1) {
                     break;
                 }
