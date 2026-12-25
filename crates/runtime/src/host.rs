@@ -5083,8 +5083,8 @@ fn logb_value(value: f64) -> f64 {
         // 53-bit mantissa field).
         let mantissa = bits & ((1u64 << 52) - 1);
         let lz = i64::from(mantissa.leading_zeros()); // >= 12 for subnormals
-                                                  // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
-                                                  // floor(log2) for subnormal in [2^-1033, 2^-1022):
+                                                      // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
+                                                      // floor(log2) for subnormal in [2^-1033, 2^-1022):
         let unbiased = -1074 + (52 - (lz - 12));
         return unbiased as f64;
     }
