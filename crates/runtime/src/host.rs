@@ -4508,33 +4508,33 @@ fn fd_write(
         Some(_) => {}
     }
     if let Some(GuestFd::Pipe {
-            buffer: queue_rc,
-            readers,
-            write_end,
-            nonblock,
-            ..
-        }) = context.files.get_fd_mut(fd)
-        {
-            if !*write_end {
-                return Ok(Err(EBADF));
-            }
-            if *readers.borrow() == 0 {
-                // No readers: SIGPIPE semantics (raised synchronously,
-                // like `raise`) + EPIPE, per POSIX.
-                let _ = raise_signal_guest(context, 13);
-                return Ok(Err(EPIPE));
-            }
-            let bytes = context.read_bytes(buffer, count)?;
-            let mut queue = queue_rc.borrow_mut();
-            let space = 65_536usize.saturating_sub(queue.len());
-            let take = bytes.len().min(space);
-            if take == 0 {
-                let _ = nonblock;
-                return Ok(Err(EAGAIN));
-            }
-            queue.extend(&bytes[..take]);
-            return Ok(Ok(take));
+        buffer: queue_rc,
+        readers,
+        write_end,
+        nonblock,
+        ..
+    }) = context.files.get_fd_mut(fd)
+    {
+        if !*write_end {
+            return Ok(Err(EBADF));
         }
+        if *readers.borrow() == 0 {
+            // No readers: SIGPIPE semantics (raised synchronously,
+            // like `raise`) + EPIPE, per POSIX.
+            let _ = raise_signal_guest(context, 13);
+            return Ok(Err(EPIPE));
+        }
+        let bytes = context.read_bytes(buffer, count)?;
+        let mut queue = queue_rc.borrow_mut();
+        let space = 65_536usize.saturating_sub(queue.len());
+        let take = bytes.len().min(space);
+        if take == 0 {
+            let _ = nonblock;
+            return Ok(Err(EAGAIN));
+        }
+        queue.extend(&bytes[..take]);
+        return Ok(Ok(take));
+    }
     let is_eventfd = matches!(context.files.get_fd(fd), Some(GuestFd::Eventfd { .. }));
     if is_eventfd {
         if count < 8 {
