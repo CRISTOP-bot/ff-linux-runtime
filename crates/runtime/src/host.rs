@@ -17867,11 +17867,7 @@ mod tests {
         assert!(epfd >= 3);
         write_guest(&mut process, value_cell, &7u64.to_le_bytes());
         assert_eq!(
-            stub_call(
-                &mut process,
-                "write",
-                [efd, value_cell, 8, 0, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "write", [efd, value_cell, 8, 0, 0, 0, 0, 0]),
             8
         );
         let event = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
@@ -17983,7 +17979,11 @@ mod tests {
             write_guest(&mut process, base, &name_ptr.to_le_bytes());
             write_guest(&mut process, base + 8, &u64::from(has as u32).to_le_bytes());
             write_guest(&mut process, base + 16, &flag_ptr.to_le_bytes());
-            write_guest(&mut process, base + 24, &u64::from(val as u32).to_le_bytes());
+            write_guest(
+                &mut process,
+                base + 24,
+                &u64::from(val as u32).to_le_bytes(),
+            );
         }
         let longindex = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         // First call: permutes past "filename", returns 'v'.
