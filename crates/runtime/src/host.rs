@@ -9158,11 +9158,12 @@ fn builtin_localtime_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
 /// database is not parsed); `localtime` shares it and returns a
 /// pointer to bridge-owned `tm` storage.
 fn builtin_gmtime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    static_tm(context, context.arg(0) as i64)
+    // `gmtime(const time_t *)`: dereference the pointer (like gmtime_r).
+    static_tm(context, context.memory.read_int(context.arg(0), 8)? as i64)
 }
 
 fn builtin_localtime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    static_tm(context, context.arg(0) as i64)
+    static_tm(context, context.memory.read_int(context.arg(0), 8)? as i64)
 }
 
 fn static_tm(context: &mut HostContext<'_>, seconds: i64) -> HostResult<HostReturn> {
