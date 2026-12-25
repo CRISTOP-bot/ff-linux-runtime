@@ -4874,8 +4874,8 @@ fn builtin_link(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 ///   host bytes back with `fd_write` after staging them into the
 ///   same scratch guest buffer; `*offset` advances by the bytes
 ///   sent. Non-file inputs with an explicit offset are ESPIPE.
-/// Output errors mid-copy return the bytes already sent (POSIX);
-/// a first-chunk error surfaces its errno.
+///   Output errors mid-copy return the bytes already sent (POSIX);
+///   a first-chunk error surfaces its errno.
 fn builtin_sendfile(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let out_fd = context.arg(0) as i32;
     let in_fd = context.arg(1) as i32;
@@ -4926,18 +4926,17 @@ fn builtin_sendfile(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         let want = (count - done).min(4096);
         let read = if let Some(off) = explicit {
             // read_at is positionless; clone the handle first.
-            let handle = match context.files.get_fd(in_fd) {
-                Some(GuestFd::File { file, .. }) => match file.try_clone() {
+            let handle = if let Some(GuestFd::File { file, .. }) = context.files.get_fd(in_fd) {
+                match file.try_clone() {
                     Ok(handle) => handle,
                     Err(error) => {
                         first_errno = Some(error.raw_os_error().unwrap_or(EIO));
                         break;
                     }
-                },
-                _ => {
-                    first_errno = Some(EBADF);
-                    break;
                 }
+            } else {
+                first_errno = Some(EBADF);
+                break;
             };
             let mut chunk = vec![0u8; want];
             match handle.read_at(&mut chunk, (off as u64) + done as u64) {
@@ -4992,9 +4991,9 @@ fn builtin_sendfile(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// are accepted but not applied, documented like `utimensat`.
 /// Non-file fds are EINVAL (directories need `utimensat`).
 fn builtin_futimens(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    let fd = context.arg(0) as i32;
     const UTIME_NOW: i64 = 1_073_741_823; // 0x3fffffff
     const UTIME_OMIT: i64 = 1_073_741_822; // 0x3ffffffe
+    let fd = context.arg(0) as i32;
     let path = match context.files.get_fd(fd) {
         Some(GuestFd::File { path, .. }) => path.clone(),
         Some(_) => return context.fail(EINVAL),
@@ -5083,7 +5082,7 @@ fn logb_value(value: f64) -> f64 {
         // effective exponent is -1022 - (leading zeros in the
         // 53-bit mantissa field).
         let mantissa = bits & ((1u64 << 52) - 1);
-        let lz = mantissa.leading_zeros() as i64; // >= 12 for subnormals
+        let lz = i64::from(mantissa.leading_zeros()); // >= 12 for subnormals
                                                   // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
                                                   // floor(log2) for subnormal in [2^-1033, 2^-1022):
         let unbiased = -1074 + (52 - (lz - 12));
@@ -5309,13 +5308,13 @@ fn builtin_wcsxfrm_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 #[allow(clippy::unnecessary_wraps)]
 fn builtin_toupper_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let byte = context.arg(0) as u8;
-    Ok(i64::from(byte.to_ascii_uppercase() as i32).into())
+    Ok(i64::from(i32::from(byte.to_ascii_uppercase())).into())
 }
 
 #[allow(clippy::unnecessary_wraps)]
 fn builtin_tolower_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let byte = context.arg(0) as u8;
-    Ok(i64::from(byte.to_ascii_lowercase() as i32).into())
+    Ok(i64::from(i32::from(byte.to_ascii_lowercase())).into())
 }
 
 /// Wide `isw*_l` twins: reuse the plain wide predicates (the locale
@@ -20520,7 +20519,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "pthread_attr_getstack",
-                [attr, saddr, ssize, 0, 0, 0, 0]
+                [attr, saddr, ssize, 0, 0, 0, 0, 0]
             ),
             0
         );
