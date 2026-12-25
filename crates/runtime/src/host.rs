@@ -18062,17 +18062,14 @@ mod tests {
         // real guest-code main is built in the library tests, here we
         // verify the handler plumbing with a tiny hand-assembled main:
         //   mov x0, #7 ; ret
-        // Code lives in guest heap memory (mapped), not raw 0x5000.
-        let main_addr = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
-        let code: &[u8] = &[
-            0xa7, 0x00, 0x80, 0xd2, // mov x0, #7  (d28000a7 le)
-            0xc0, 0x03, 0x5f, 0xd6, // ret         (d65f03c0 le)
-        ];
-        write_guest(&mut process, main_addr, code);
+        // Guest main lives in the RX segment of the synthetic ELF
+        // (base + 0x400, like WORKER_ADD1), not on the RW heap.
+        let main_addr = process.config().load_base + WORKER_ADD1;
+        let _ = main_addr; // WORKER_ADD1 code already in the ELF
         let result = stub_call(
             &mut process,
             "__libc_init",
-            [main_addr, 1, 0, 0, 0, 0, 0, 0],
+            [main_addr, 6, 0, 0, 0, 0, 0, 0],
         );
         assert_eq!(result, 7);
         // NULL main is EINVAL (-1), never a crash.
