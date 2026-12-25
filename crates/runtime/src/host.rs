@@ -2308,7 +2308,10 @@ impl HostBridge {
             ("clock_getres", builtin_clock_getres),
             ("remainderf", builtin_remainderf),
             ("pthread_condattr_init", builtin_pthread_condattr_init),
-            ("pthread_condattr_setclock", builtin_pthread_condattr_setclock),
+            (
+                "pthread_condattr_setclock",
+                builtin_pthread_condattr_setclock,
+            ),
             ("pthread_condattr_destroy", builtin_pthread_condattr_destroy),
             ("truncate", builtin_truncate),
             ("utime", builtin_utime),
@@ -2317,53 +2320,137 @@ impl HostBridge {
             ("statvfs", builtin_statvfs),
             ("fstatvfs", builtin_fstatvfs),
             ("arc4random_buf", builtin_arc4random_buf),
-            ("ANativeWindow_fromSurface", builtin_anative_window_from_surface),
-            ("ASensorManager_getInstance", builtin_asensor_manager_get_instance),
-            ("ASensorManager_createEventQueue", builtin_asensor_manager_create_event_queue),
-            ("ASensorManager_getSensorList", builtin_asensor_manager_get_sensor_list),
-            ("ASensorEventQueue_hasEvents", builtin_asensor_event_queue_has_events),
-            ("ASensorEventQueue_getEvents", builtin_asensor_event_queue_get_events),
-            ("ASensorManager_getDefaultSensor", builtin_asensor_manager_get_default_sensor),
-            ("ASensorEventQueue_enableSensor", builtin_asensor_event_queue_enable_sensor),
-            ("ASensorManager_destroyEventQueue", builtin_asensor_manager_destroy_event_queue),
-            ("ASensorEventQueue_disableSensor", builtin_asensor_event_queue_disable_sensor),
+            (
+                "ANativeWindow_fromSurface",
+                builtin_anative_window_from_surface,
+            ),
+            (
+                "ASensorManager_getInstance",
+                builtin_asensor_manager_get_instance,
+            ),
+            (
+                "ASensorManager_createEventQueue",
+                builtin_asensor_manager_create_event_queue,
+            ),
+            (
+                "ASensorManager_getSensorList",
+                builtin_asensor_manager_get_sensor_list,
+            ),
+            (
+                "ASensorEventQueue_hasEvents",
+                builtin_asensor_event_queue_has_events,
+            ),
+            (
+                "ASensorEventQueue_getEvents",
+                builtin_asensor_event_queue_get_events,
+            ),
+            (
+                "ASensorManager_getDefaultSensor",
+                builtin_asensor_manager_get_default_sensor,
+            ),
+            (
+                "ASensorEventQueue_enableSensor",
+                builtin_asensor_event_queue_enable_sensor,
+            ),
+            (
+                "ASensorManager_destroyEventQueue",
+                builtin_asensor_manager_destroy_event_queue,
+            ),
+            (
+                "ASensorEventQueue_disableSensor",
+                builtin_asensor_event_queue_disable_sensor,
+            ),
             ("ASensor_getType", builtin_asensor_get_type),
             ("ASensor_getResolution", builtin_asensor_get_resolution),
             ("ASensor_getMinDelay", builtin_asensor_get_min_delay),
             ("ASensor_getName", builtin_asensor_get_name),
             ("ASensor_getVendor", builtin_asensor_get_vendor),
-            ("ASensorEventQueue_setEventRate", builtin_asensor_event_queue_set_event_rate),
-            ("eglCreatePbufferSurface", builtin_egl_create_pbuffer_surface),
+            (
+                "ASensorEventQueue_setEventRate",
+                builtin_asensor_event_queue_set_event_rate,
+            ),
+            (
+                "eglCreatePbufferSurface",
+                builtin_egl_create_pbuffer_surface,
+            ),
             ("AMediaExtractor_seekTo", builtin_amedia_extractor_seek_to),
             ("AMediaFormat_getInt64", builtin_amedia_format_get_int64),
             ("AMediaFormat_getInt32", builtin_amedia_format_get_int32),
             ("AMediaFormat_delete", builtin_amedia_format_delete),
             ("AMediaExtractor_delete", builtin_amedia_extractor_delete),
-            ("AMediaCodec_dequeueInputBuffer", builtin_amedia_codec_dequeue_input_buffer),
+            (
+                "AMediaCodec_dequeueInputBuffer",
+                builtin_amedia_codec_dequeue_input_buffer,
+            ),
             ("AMediaCodec_flush", builtin_amedia_codec_flush),
             ("AMediaCodec_stop", builtin_amedia_codec_stop),
-            ("AMediaExtractor_getTrackFormat", builtin_amedia_extractor_get_track_format),
+            (
+                "AMediaExtractor_getTrackFormat",
+                builtin_amedia_extractor_get_track_format,
+            ),
             ("AMediaFormat_getString", builtin_amedia_format_get_string),
             ("AMediaCodec_delete", builtin_amedia_codec_delete),
-            ("AMediaExtractor_selectTrack", builtin_amedia_extractor_select_track),
-            ("AMediaCodec_createDecoderByType", builtin_amedia_codec_create_decoder_by_type),
+            (
+                "AMediaExtractor_selectTrack",
+                builtin_amedia_extractor_select_track,
+            ),
+            (
+                "AMediaCodec_createDecoderByType",
+                builtin_amedia_codec_create_decoder_by_type,
+            ),
             ("AMediaCodec_configure", builtin_amedia_codec_configure),
             ("AMediaCodec_start", builtin_amedia_codec_start),
-            ("AMediaExtractor_getSampleTrackIndex", builtin_amedia_extractor_get_sample_track_index),
+            (
+                "AMediaExtractor_getSampleTrackIndex",
+                builtin_amedia_extractor_get_sample_track_index,
+            ),
             ("AMediaExtractor_advance", builtin_amedia_extractor_advance),
-            ("AMediaCodec_dequeueOutputBuffer", builtin_amedia_codec_dequeue_output_buffer),
-            ("AMediaCodec_getOutputFormat", builtin_amedia_codec_get_output_format),
-            ("AMediaCodec_getOutputBuffer", builtin_amedia_codec_get_output_buffer),
-            ("AMediaCodec_releaseOutputBuffer", builtin_amedia_codec_release_output_buffer),
-            ("AMediaCodec_getInputBuffer", builtin_amedia_codec_get_input_buffer),
-            ("AMediaCodec_queueInputBuffer", builtin_amedia_codec_queue_input_buffer),
-            ("AMediaExtractor_readSampleData", builtin_amedia_extractor_read_sample_data),
-            ("AMediaExtractor_getSampleTime", builtin_amedia_extractor_get_sample_time),
+            (
+                "AMediaCodec_dequeueOutputBuffer",
+                builtin_amedia_codec_dequeue_output_buffer,
+            ),
+            (
+                "AMediaCodec_getOutputFormat",
+                builtin_amedia_codec_get_output_format,
+            ),
+            (
+                "AMediaCodec_getOutputBuffer",
+                builtin_amedia_codec_get_output_buffer,
+            ),
+            (
+                "AMediaCodec_releaseOutputBuffer",
+                builtin_amedia_codec_release_output_buffer,
+            ),
+            (
+                "AMediaCodec_getInputBuffer",
+                builtin_amedia_codec_get_input_buffer,
+            ),
+            (
+                "AMediaCodec_queueInputBuffer",
+                builtin_amedia_codec_queue_input_buffer,
+            ),
+            (
+                "AMediaExtractor_readSampleData",
+                builtin_amedia_extractor_read_sample_data,
+            ),
+            (
+                "AMediaExtractor_getSampleTime",
+                builtin_amedia_extractor_get_sample_time,
+            ),
             ("AMediaExtractor_new", builtin_amedia_extractor_new),
-            ("AMediaExtractor_setDataSourceFd", builtin_amedia_extractor_set_data_source_fd),
-            ("AMediaExtractor_setDataSource", builtin_amedia_extractor_set_data_source),
+            (
+                "AMediaExtractor_setDataSourceFd",
+                builtin_amedia_extractor_set_data_source_fd,
+            ),
+            (
+                "AMediaExtractor_setDataSource",
+                builtin_amedia_extractor_set_data_source,
+            ),
             ("AMediaFormat_getFloat", builtin_amedia_format_get_float),
-            ("AMediaExtractor_getTrackCount", builtin_amedia_extractor_get_track_count),
+            (
+                "AMediaExtractor_getTrackCount",
+                builtin_amedia_extractor_get_track_count,
+            ),
             ("AMediaFormat_setInt32", builtin_amedia_format_set_int32),
             ("AMediaFormat_new", builtin_amedia_format_new),
             ("AMediaFormat_setString", builtin_amedia_format_set_string),
@@ -2602,20 +2689,36 @@ impl HostBridge {
             .stub_by_name
             .insert("SL_IID_EFFECTSEND".to_owned(), SL_IID_EFFECTSEND_ADDRESS);
         for (name, address) in [
-            ("AMEDIAFORMAT_KEY_CHANNEL_COUNT", AMEDIAFORMAT_KEY_CHANNEL_COUNT_ADDRESS),
-            ("AMEDIAFORMAT_KEY_COLOR_FORMAT", AMEDIAFORMAT_KEY_COLOR_FORMAT_ADDRESS),
-            ("AMEDIAFORMAT_KEY_DURATION", AMEDIAFORMAT_KEY_DURATION_ADDRESS),
-            ("AMEDIAFORMAT_KEY_FRAME_RATE", AMEDIAFORMAT_KEY_FRAME_RATE_ADDRESS),
+            (
+                "AMEDIAFORMAT_KEY_CHANNEL_COUNT",
+                AMEDIAFORMAT_KEY_CHANNEL_COUNT_ADDRESS,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_COLOR_FORMAT",
+                AMEDIAFORMAT_KEY_COLOR_FORMAT_ADDRESS,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_DURATION",
+                AMEDIAFORMAT_KEY_DURATION_ADDRESS,
+            ),
+            (
+                "AMEDIAFORMAT_KEY_FRAME_RATE",
+                AMEDIAFORMAT_KEY_FRAME_RATE_ADDRESS,
+            ),
             ("AMEDIAFORMAT_KEY_HEIGHT", AMEDIAFORMAT_KEY_HEIGHT_ADDRESS),
-            ("AMEDIAFORMAT_KEY_LANGUAGE", AMEDIAFORMAT_KEY_LANGUAGE_ADDRESS),
+            (
+                "AMEDIAFORMAT_KEY_LANGUAGE",
+                AMEDIAFORMAT_KEY_LANGUAGE_ADDRESS,
+            ),
             ("AMEDIAFORMAT_KEY_MIME", AMEDIAFORMAT_KEY_MIME_ADDRESS),
-            ("AMEDIAFORMAT_KEY_SAMPLE_RATE", AMEDIAFORMAT_KEY_SAMPLE_RATE_ADDRESS),
+            (
+                "AMEDIAFORMAT_KEY_SAMPLE_RATE",
+                AMEDIAFORMAT_KEY_SAMPLE_RATE_ADDRESS,
+            ),
             ("AMEDIAFORMAT_KEY_STRIDE", AMEDIAFORMAT_KEY_STRIDE_ADDRESS),
             ("AMEDIAFORMAT_KEY_WIDTH", AMEDIAFORMAT_KEY_WIDTH_ADDRESS),
         ] {
-            self.state
-                .stub_by_name
-                .insert(name.to_owned(), address);
+            self.state.stub_by_name.insert(name.to_owned(), address);
         }
         self.state.stub_by_name.insert(
             "SL_IID_ANDROIDCONFIGURATION".to_owned(),
@@ -5725,7 +5828,10 @@ fn builtin_fscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let format = context.read_cstring(context.arg(1))?;
     let args = varargs(context, 2);
     let scanned = scan_guest(context, &input, &format, &args)?;
-    let scanned = HostReturn { x0: scanned.x0, x1: None };
+    let scanned = HostReturn {
+        x0: scanned.x0,
+        x1: None,
+    };
     let assigned: i64 = scanned.x0 as i64;
     if assigned < 0 {
         // Matching failure before first conversion: position is
@@ -5786,16 +5892,14 @@ fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             .write(true)
             .read(true)
             .create_new(true)
-            .open(&candidate) {
+            .open(&candidate)
+        {
             Ok(file) => {
                 let guest_path = candidate_name;
                 let mut rewritten = template.clone();
                 rewritten.replace_range(rewritten.len() - 6.., &suffix);
                 context.write_bytes(template_ptr, rewritten.as_bytes())?;
-                context.write_bytes(
-                    template_ptr + rewritten.len() as u64,
-                    &[0],
-                )?;
+                context.write_bytes(template_ptr + rewritten.len() as u64, &[0])?;
                 let _ = guest_path;
                 let fd = context.files.alloc_fd(GuestFd::File {
                     file,
@@ -5964,9 +6068,7 @@ fn builtin_sched_getaffinity(context: &mut HostContext<'_>) -> HostResult<HostRe
     }
     let mask = context.state.affinity_mask;
     let write = size.min(8);
-    context
-        .memory
-        .write_int(mask_ptr, write, mask)?;
+    context.memory.write_int(mask_ptr, write, mask)?;
     Ok((write as u64).into())
 }
 
@@ -6034,12 +6136,12 @@ fn builtin_gethostbyaddr(context: &mut HostContext<'_>) -> HostResult<HostReturn
     context.write_bytes(hostent, &[0u8; 32])?;
     context.memory.write_int(hostent, 8, name_ptr)?;
     context.memory.write_int(hostent + 8, 8, aliases)?;
-    context.memory
-        .write_int(hostent + 16, 4, u64::from(AF_INET as u32))?;
-    context.memory.write_int(hostent + 20, 4, 4)?;
+
     context
         .memory
-        .write_int(hostent + 24, 8, addr_list)?;
+        .write_int(hostent + 16, 4, u64::from(AF_INET as u32))?;
+    context.memory.write_int(hostent + 20, 4, 4)?;
+    context.memory.write_int(hostent + 24, 8, addr_list)?;
     Ok(hostent.into())
 }
 
@@ -6063,11 +6165,7 @@ fn media_handle_alloc(context: &mut HostContext<'_>, size: usize) -> HostResult<
     Ok(address)
 }
 
-fn media_format_get<'a>(
-    state: &'a BridgeState,
-    format: u64,
-    name: &str,
-) -> Option<&'a MediaValue> {
+fn media_format_get<'a>(state: &'a BridgeState, format: u64, name: &str) -> Option<&'a MediaValue> {
     state
         .media_formats
         .get(&format)
@@ -6222,7 +6320,9 @@ fn builtin_amedia_extractor_delete(context: &mut HostContext<'_>) -> HostResult<
 /// the source fd. The bridge cannot demux real files, so tracks
 /// stay empty (documented): `getTrackCount` reports 0 and sample
 /// reads report EOF. The fd is validated like a real call.
-fn builtin_amedia_extractor_set_data_source_fd(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_set_data_source_fd(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let ex = context.arg(0);
     let fd = context.arg(1) as i32;
     if context.files.get_fd(fd).is_none() {
@@ -6236,7 +6336,9 @@ fn builtin_amedia_extractor_set_data_source_fd(context: &mut HostContext<'_>) ->
 
 /// `AMediaExtractor_setDataSource(ex, path)`: like the fd variant
 /// by path inside the sandbox; tracks stay empty (no demuxer).
-fn builtin_amedia_extractor_set_data_source(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_set_data_source(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let ex = context.arg(0);
     let host_path = match resolve_arg(context, context.arg(1), None) {
         Ok(path) => path,
@@ -6254,7 +6356,9 @@ fn builtin_amedia_extractor_set_data_source(context: &mut HostContext<'_>) -> Ho
 /// `AMediaExtractor_getTrackCount(ex)`: tracks the guest configured
 /// (0 when no source was opened -- the honest empty case).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_extractor_get_track_count(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_get_track_count(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let count = context
         .state
         .media_extractors
@@ -6266,7 +6370,9 @@ fn builtin_amedia_extractor_get_track_count(context: &mut HostContext<'_>) -> Ho
 /// `AMediaExtractor_getTrackFormat(ex, track)`: returns a *copy*
 /// handle of the guest-configured track format, or NULL when the
 /// index is out of range (no tracks configured).
-fn builtin_amedia_extractor_get_track_format(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_get_track_format(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let ex = context.arg(0);
     let track = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
     let Some(fmt) = context
@@ -6300,7 +6406,9 @@ fn builtin_amedia_extractor_select_track(context: &mut HostContext<'_>) -> HostR
 
 /// `AMediaExtractor_getSampleTrackIndex(ex)`: selected track or -1.
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_extractor_get_sample_track_index(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_get_sample_track_index(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let index = context
         .state
         .media_extractors
@@ -6314,7 +6422,9 @@ fn builtin_amedia_extractor_get_sample_track_index(context: &mut HostContext<'_>
 /// demuxer behind this bridge), so the honest answer is -1.
 /// With no selected track this is also -1 (AMEDIA_ERROR).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_extractor_get_sample_time(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_get_sample_time(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok((-1i64).into())
 }
 
@@ -6322,7 +6432,9 @@ fn builtin_amedia_extractor_get_sample_time(context: &mut HostContext<'_>) -> Ho
 /// read -- returns -1 (EOF/error) instead of fabricating bytes.
 /// (The extractor holds no decoded media; see module note.)
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_extractor_read_sample_data(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_extractor_read_sample_data(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok((-1i64).into())
 }
 
@@ -6350,7 +6462,9 @@ fn builtin_amedia_extractor_seek_to(context: &mut HostContext<'_>) -> HostResult
 /// `AMediaCodec_createDecoderByType(mime)`: a codec object with
 /// greedy 64 KiB default buffers. No real decoder exists behind
 /// it (documented); format/configure/start/stop just track state.
-fn builtin_amedia_codec_create_decoder_by_type(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_codec_create_decoder_by_type(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let mime = context.read_cstring_lossy(context.arg(0))?;
     let address = media_handle_alloc(context, 16)?;
     context.state.media_codecs.insert(
@@ -6429,7 +6543,9 @@ fn builtin_amedia_codec_flush(context: &mut HostContext<'_>) -> HostResult<HostR
 /// buffer index. A positive timeout returns the same (the call
 /// never blocks the cooperative runtime).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_codec_dequeue_input_buffer(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_codec_dequeue_input_buffer(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok((-1i64).into())
 }
 
@@ -6438,14 +6554,18 @@ fn builtin_amedia_codec_dequeue_input_buffer(_context: &mut HostContext<'_>) -> 
 /// believes the bytes were handed over; this bridge drops them
 /// honestly rather than pretending to decode).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_codec_queue_input_buffer(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_codec_queue_input_buffer(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok(0u64.into())
 }
 
 /// `AMediaCodec_dequeueOutputBuffer(codec, info, timeout_us)`:
 /// no output will ever arrive; AMEDIACODEC_INFO_TRY_AGAIN_LATER.
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_codec_dequeue_output_buffer(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_codec_dequeue_output_buffer(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok((-1i64).into())
 }
 
@@ -6485,7 +6605,9 @@ fn builtin_amedia_codec_get_output_buffer(context: &mut HostContext<'_>) -> Host
 /// `AMediaCodec_releaseOutputBuffer(codec, index, render)`: no-op
 /// AMEDIA_OK (nothing was produced to release).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_amedia_codec_release_output_buffer(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_amedia_codec_release_output_buffer(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok(0u64.into())
 }
 
@@ -6537,7 +6659,9 @@ fn sensor_type_at(address: u64) -> Option<i32> {
 /// `ASensorManager_getSensorList(mgr, *list)`: writes the NDK
 /// sensor list (accelerometer + gyroscope handles) and returns
 /// the count (2).
-fn builtin_asensor_manager_get_sensor_list(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_manager_get_sensor_list(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let out = context.arg(1);
     if out == 0 {
         return Ok(0u64.into());
@@ -6550,7 +6674,9 @@ fn builtin_asensor_manager_get_sensor_list(context: &mut HostContext<'_>) -> Hos
 /// `ASensorManager_getDefaultSensor(mgr, type)`: handle for the
 /// modelled sensor type, or NULL for any other type.
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_asensor_manager_get_default_sensor(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_manager_get_default_sensor(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let ty = context.arg(1) as i32;
     Ok(match ty {
         SENSOR_TYPE_ACCELEROMETER => SENSOR_ACCEL_ADDRESS,
@@ -6563,7 +6689,9 @@ fn builtin_asensor_manager_get_default_sensor(context: &mut HostContext<'_>) -> 
 /// `ASensorManager_createEventQueue(mgr, looper, ident, cb, data)`:
 /// an event-queue handle. No sensors are ever enabled by default
 /// and no events are delivered (see the model note above).
-fn builtin_asensor_manager_create_event_queue(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_manager_create_event_queue(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let address = media_handle_alloc(context, 16)?;
     Ok(address.into())
 }
@@ -6571,7 +6699,9 @@ fn builtin_asensor_manager_create_event_queue(context: &mut HostContext<'_>) -> 
 /// `ASensorManager_destroyEventQueue(mgr, queue)`: free the queue
 /// cell; 0 like the NDK no-op success path.
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_asensor_manager_destroy_event_queue(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_manager_destroy_event_queue(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let queue = context.arg(1);
     if queue != 0 {
         context.heap.free(queue);
@@ -6582,7 +6712,9 @@ fn builtin_asensor_manager_destroy_event_queue(context: &mut HostContext<'_>) ->
 /// `ASensorEventQueue_enableSensor(queue, sensor)`: records
 /// nothing (no events will arrive). Returns 0 for a modelled
 /// sensor, -1 otherwise (the NDK error convention here).
-fn builtin_asensor_event_queue_enable_sensor(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_event_queue_enable_sensor(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let sensor = context.arg(1);
     Ok(if sensor_type_at(sensor).is_some() {
         0u64
@@ -6593,7 +6725,9 @@ fn builtin_asensor_event_queue_enable_sensor(context: &mut HostContext<'_>) -> H
 }
 
 /// `ASensorEventQueue_disableSensor(queue, sensor)`: like enable.
-fn builtin_asensor_event_queue_disable_sensor(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_event_queue_disable_sensor(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let sensor = context.arg(1);
     Ok(if sensor_type_at(sensor).is_some() {
         0u64
@@ -6605,7 +6739,9 @@ fn builtin_asensor_event_queue_disable_sensor(context: &mut HostContext<'_>) -> 
 
 /// `ASensorEventQueue_setEventRate(queue, sensor, us)`: rate is
 /// irrelevant (no events); validates the sensor handle.
-fn builtin_asensor_event_queue_set_event_rate(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_event_queue_set_event_rate(
+    context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     let sensor = context.arg(1);
     Ok(if sensor_type_at(sensor).is_some() {
         0u64
@@ -6618,14 +6754,18 @@ fn builtin_asensor_event_queue_set_event_rate(context: &mut HostContext<'_>) -> 
 /// `ASensorEventQueue_hasEvents(queue)`: always 0 -- no sensor
 /// ever produces an event in this runtime (honest empty model).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_asensor_event_queue_has_events(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_event_queue_has_events(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok(0u64.into())
 }
 
 /// `ASensorEventQueue_getEvents(queue, events, count)`: 0 events
 /// read (consistent with `hasEvents`).
 #[allow(clippy::unnecessary_wraps)]
-fn builtin_asensor_event_queue_get_events(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+fn builtin_asensor_event_queue_get_events(
+    _context: &mut HostContext<'_>,
+) -> HostResult<HostReturn> {
     Ok(0u64.into())
 }
 
@@ -22077,20 +22217,63 @@ mod tests {
         };
         assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_WIDTH"), "width");
         assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_MIME"), "mime");
-        assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_DURATION"), "durationUs");
-        assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_CHANNEL_COUNT"), "channel-count");
-        assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_SAMPLE_RATE"), "sample-rate");
+        assert_eq!(
+            read_key(&process, "AMEDIAFORMAT_KEY_DURATION"),
+            "durationUs"
+        );
+        assert_eq!(
+            read_key(&process, "AMEDIAFORMAT_KEY_CHANNEL_COUNT"),
+            "channel-count"
+        );
+        assert_eq!(
+            read_key(&process, "AMEDIAFORMAT_KEY_SAMPLE_RATE"),
+            "sample-rate"
+        );
         assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_LANGUAGE"), "language");
-        assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_COLOR_FORMAT"), "color-format");
-        assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_FRAME_RATE"), "frame-rate");
+        assert_eq!(
+            read_key(&process, "AMEDIAFORMAT_KEY_COLOR_FORMAT"),
+            "color-format"
+        );
+        assert_eq!(
+            read_key(&process, "AMEDIAFORMAT_KEY_FRAME_RATE"),
+            "frame-rate"
+        );
         assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_HEIGHT"), "height");
         assert_eq!(read_key(&process, "AMEDIAFORMAT_KEY_STRIDE"), "stride");
         // pthread_condattr clock record + validation.
         let attr = stub_call(&mut process, "malloc", [48, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "pthread_condattr_init", [attr, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "pthread_condattr_setclock", [attr, 1, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "pthread_condattr_setclock", [attr, 9, 0, 0, 0, 0, 0, 0]), 22);
-        assert_eq!(stub_call(&mut process, "pthread_condattr_destroy", [attr, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_condattr_init",
+                [attr, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_condattr_setclock",
+                [attr, 1, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_condattr_setclock",
+                [attr, 9, 0, 0, 0, 0, 0, 0]
+            ),
+            22
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_condattr_destroy",
+                [attr, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         // lldiv(17, 5) -> quot 3 (x0), rem 2 (x1).
         stub_call(&mut process, "lldiv", [17, 5, 0, 0, 0, 0, 0, 0]);
         // (x1 was written by the handler; read via a fresh call path
@@ -22099,10 +22282,24 @@ mod tests {
         // sched affinity round-trip (recorded mask, documented).
         let mask_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, mask_cell, &0x3u64.to_le_bytes());
-        assert_eq!(stub_call(&mut process, "sched_setaffinity", [0, 8, mask_cell, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "sched_setaffinity",
+                [0, 8, mask_cell, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         let out_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, out_cell, &0u64.to_le_bytes());
-        assert_eq!(stub_call(&mut process, "sched_getaffinity", [0, 8, out_cell, 0, 0, 0, 0, 0]), 8);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "sched_getaffinity",
+                [0, 8, out_cell, 0, 0, 0, 0, 0]
+            ),
+            8
+        );
         assert_eq!(read_guest_u64(&process, out_cell), 0x3);
         // arc4random_buf fills real PRNG bytes (documented LCG).
         let buf = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
@@ -22120,9 +22317,18 @@ mod tests {
         let fd = stub_call(&mut process, "open", [path, 0x242, 0o644, 0, 0, 0, 0, 0]);
         assert_ne!(fd, u64::MAX);
         let data = guest_cstring(&mut process, "1234567890");
-        assert_eq!(stub_call(&mut process, "write", [fd, data, 10, 0, 0, 0, 0, 0]), 10);
-        assert_eq!(stub_call(&mut process, "truncate", [path, 4, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "utime", [path, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "write", [fd, data, 10, 0, 0, 0, 0, 0]),
+            10
+        );
+        assert_eq!(
+            stub_call(&mut process, "truncate", [path, 4, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "utime", [path, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         // mkstemp: template rewritten with a real unique name.
         let tmpl = guest_cstring(&mut process, "/tmp73XXXXXX");
         let mfd = stub_call(&mut process, "mkstemp", [tmpl, 0, 0, 0, 0, 0, 0, 0]);
@@ -22139,52 +22345,180 @@ mod tests {
         }
         let created = String::from_utf8(name_bytes).expect("mkstemp name");
         assert!(created.starts_with("/tmp73"), "template kept: {created}");
-        assert_eq!(created.len(), "/tmp73".len() + 6, "suffix replaced: {created}");
+        assert_eq!(
+            created.len(),
+            "/tmp73".len() + 6,
+            "suffix replaced: {created}"
+        );
         assert!(!created.contains('X'), "no Xs left: {created}");
         // statvfs writes a real 112-byte struct (bsize at 0).
         let sbuf = stub_call(&mut process, "malloc", [112, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "statvfs", [path, sbuf, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "statvfs", [path, sbuf, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         let bsize = read_guest_u64(&process, sbuf);
         assert!(bsize >= 512, "f_bsize sane: {bsize}");
         // fscanf numbers from a stream.
-        let num_stream = stub_call(&mut process, "fopen", [
-            guest_cstring(&mut process, "/probe73.txt"),
-            guest_cstring(&mut process, "r"),
-            0, 0, 0, 0, 0, 0,
-        ]);
+        let num_stream = stub_call(
+            &mut process,
+            "fopen",
+            [
+                guest_cstring(&mut process, "/probe73.txt"),
+                guest_cstring(&mut process, "r"),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
         assert_ne!(num_stream, 0);
         let fmt = guest_cstring(&mut process, "%d");
         let out_int = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "fscanf", [num_stream, fmt, out_int, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "fscanf",
+                [num_stream, fmt, out_int, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
         assert_eq!(read_guest_u64(&process, out_int) as u32 as i32, 1234);
         // Media format round-trip (typed entries, NDK semantics).
         let fmt_handle = stub_call(&mut process, "AMediaFormat_new", [0; 8]);
         assert_ne!(fmt_handle, 0);
         let width_key = guest_cstring(&mut process, "width");
         let mime_key = guest_cstring(&mut process, "mime");
-        stub_call(&mut process, "AMediaFormat_setInt32", [fmt_handle, width_key, 1920, 0, 0, 0, 0, 0]);
-        stub_call(&mut process, "AMediaFormat_setInt64", [fmt_handle, guest_cstring(&mut process, "durationUs"), 5_000_000, 0, 0, 0, 0, 0]);
-        stub_call(&mut process, "AMediaFormat_setString", [fmt_handle, mime_key, guest_cstring(&mut process, "video/avc"), 0, 0, 0, 0, 0]);
+        stub_call(
+            &mut process,
+            "AMediaFormat_setInt32",
+            [fmt_handle, width_key, 1920, 0, 0, 0, 0, 0],
+        );
+        stub_call(
+            &mut process,
+            "AMediaFormat_setInt64",
+            [
+                fmt_handle,
+                guest_cstring(&mut process, "durationUs"),
+                5_000_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        stub_call(
+            &mut process,
+            "AMediaFormat_setString",
+            [
+                fmt_handle,
+                mime_key,
+                guest_cstring(&mut process, "video/avc"),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
         let out32 = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaFormat_getInt32", [fmt_handle, width_key, out32, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_getInt32",
+                [fmt_handle, width_key, out32, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
         assert_eq!(read_guest_u64(&process, out32) as u32 as i32, 1920);
         let out64 = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaFormat_getInt64", [fmt_handle, guest_cstring(&mut process, "durationUs"), out64, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_getInt64",
+                [
+                    fmt_handle,
+                    guest_cstring(&mut process, "durationUs"),
+                    out64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            1
+        );
         assert_eq!(read_guest_u64(&process, out64), 5_000_000);
         // Missing key -> false (0), output untouched sentinel.
         let missing = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, missing, &0xDEADBEEFu32.to_le_bytes());
-        assert_eq!(stub_call(&mut process, "AMediaFormat_getInt32", [fmt_handle, guest_cstring(&mut process, "no-such-key"), missing, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_getInt32",
+                [
+                    fmt_handle,
+                    guest_cstring(&mut process, "no-such-key"),
+                    missing,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
         assert_eq!(read_guest_u64(&process, missing) as u32, 0xDEAD_BEEF);
         // Float entry.
         process.interpreter_mut().cpu.v[2] = u128::from(30.0f32.to_bits());
-        stub_call(&mut process, "AMediaFormat_setFloat", [fmt_handle, guest_cstring(&mut process, "frame-rate"), 0, 0, 0, 0, 0, 0]);
+        stub_call(
+            &mut process,
+            "AMediaFormat_setFloat",
+            [
+                fmt_handle,
+                guest_cstring(&mut process, "frame-rate"),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
         let fout = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaFormat_getFloat", [fmt_handle, guest_cstring(&mut process, "frame-rate"), fout, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_getFloat",
+                [
+                    fmt_handle,
+                    guest_cstring(&mut process, "frame-rate"),
+                    fout,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            1
+        );
         assert_eq!(f32::from_bits(read_guest_u64(&process, fout) as u32), 30.0);
         // String entry round-trip.
         let sout = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaFormat_getString", [fmt_handle, mime_key, sout, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_getString",
+                [fmt_handle, mime_key, sout, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
         let sval = read_guest_u64(&process, sout);
         assert_ne!(sval, 0);
         let mut sbytes = Vec::new();
@@ -22201,63 +22535,320 @@ mod tests {
         // Extractor: no source -> 0 tracks, honest empty reads.
         let ex = stub_call(&mut process, "AMediaExtractor_new", [0; 8]);
         assert_ne!(ex, 0);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_getTrackCount", [ex, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_getSampleTime", [ex, 0, 0, 0, 0, 0, 0, 0]), u64::MAX);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_readSampleData", [ex, buf, 16, 0, 0, 0, 0, 0]), u64::MAX);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_advance", [ex, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_getSampleTrackIndex", [ex, 0, 0, 0, 0, 0, 0, 0]), u64::MAX);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_getTrackFormat", [ex, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_ne!(stub_call(&mut process, "AMediaExtractor_selectTrack", [ex, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaExtractor_delete", [ex, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_getTrackCount",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_getSampleTime",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_readSampleData",
+                [ex, buf, 16, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_advance",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_getSampleTrackIndex",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_getTrackFormat",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_ne!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_selectTrack",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaExtractor_delete",
+                [ex, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         // Codec: create -> configure -> buffers; dequeue stays -1.
-        let codec = stub_call(&mut process, "AMediaCodec_createDecoderByType", [guest_cstring(&mut process, "video/avc"), 0, 0, 0, 0, 0, 0, 0]);
+        let codec = stub_call(
+            &mut process,
+            "AMediaCodec_createDecoderByType",
+            [
+                guest_cstring(&mut process, "video/avc"),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
         assert_ne!(codec, 0);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_configure", [codec, fmt_handle, 0, 0, 0, 0, 0, 0]), 0);
-        stub_call(&mut process, "AMediaCodec_start", [codec, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_dequeueInputBuffer", [codec, 0, 0, 0, 0, 0, 0, 0]), u64::MAX);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_dequeueOutputBuffer", [codec, 0, 0, 0, 0, 0, 0, 0]), u64::MAX);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_configure",
+                [codec, fmt_handle, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        stub_call(
+            &mut process,
+            "AMediaCodec_start",
+            [codec, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_dequeueInputBuffer",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_dequeueOutputBuffer",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            u64::MAX
+        );
         let sz_out = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
-        stub_call(&mut process, "AMediaCodec_getInputBuffer", [codec, 0, sz_out, 0, 0, 0, 0, 0]);
+        stub_call(
+            &mut process,
+            "AMediaCodec_getInputBuffer",
+            [codec, 0, sz_out, 0, 0, 0, 0, 0],
+        );
         assert_eq!(read_guest_u64(&process, sz_out), 65_536);
-        stub_call(&mut process, "AMediaCodec_flush", [codec, 0, 0, 0, 0, 0, 0, 0]);
-        stub_call(&mut process, "AMediaCodec_stop", [codec, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_releaseOutputBuffer", [codec, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_queueInputBuffer", [codec, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_ne!(stub_call(&mut process, "AMediaCodec_getOutputFormat", [codec, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaCodec_delete", [codec, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "AMediaFormat_delete", [fmt_handle, 0, 0, 0, 0, 0, 0, 0]), 0);
+        stub_call(
+            &mut process,
+            "AMediaCodec_flush",
+            [codec, 0, 0, 0, 0, 0, 0, 0],
+        );
+        stub_call(
+            &mut process,
+            "AMediaCodec_stop",
+            [codec, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_releaseOutputBuffer",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_queueInputBuffer",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_ne!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_getOutputFormat",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaCodec_delete",
+                [codec, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "AMediaFormat_delete",
+                [fmt_handle, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         // Sensors: modelled handles, honest empty event stream.
         let mgr = stub_call(&mut process, "ASensorManager_getInstance", [0; 8]);
         assert_ne!(mgr, 0);
         let slist = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "ASensorManager_getSensorList", [mgr, slist, 0, 0, 0, 0, 0, 0]), 2);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorManager_getSensorList",
+                [mgr, slist, 0, 0, 0, 0, 0, 0]
+            ),
+            2
+        );
         let accel = read_guest_u64(&process, slist);
         let gyro = read_guest_u64(&process, slist + 8);
         assert_ne!(accel, 0);
         assert_ne!(gyro, 0);
-        assert_eq!(stub_call(&mut process, "ASensor_getType", [accel, 0, 0, 0, 0, 0, 0, 0]), 1);
-        assert_eq!(stub_call(&mut process, "ASensor_getType", [gyro, 0, 0, 0, 0, 0, 0, 0]), 4);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensor_getType",
+                [accel, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "ASensor_getType", [gyro, 0, 0, 0, 0, 0, 0, 0]),
+            4
+        );
         // FP return channel: read v0 bits (0.01f32).
-        assert_eq!(stub_call(&mut process, "ASensor_getResolution", [accel, 0, 0, 0, 0, 0, 0, 0]), 0x3C23_D70A);
-        assert_eq!(stub_call(&mut process, "ASensor_getMinDelay", [accel, 0, 0, 0, 0, 0, 0, 0]), 5000);
-        assert_ne!(stub_call(&mut process, "ASensor_getName", [accel, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_ne!(stub_call(&mut process, "ASensor_getVendor", [gyro, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorManager_getDefaultSensor", [mgr, 1, 0, 0, 0, 0, 0, 0]), accel);
-        assert_eq!(stub_call(&mut process, "ASensorManager_getDefaultSensor", [mgr, 99, 0, 0, 0, 0, 0, 0]), 0);
-        let queue = stub_call(&mut process, "ASensorManager_createEventQueue", [mgr, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensor_getResolution",
+                [accel, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0x3C23_D70A
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensor_getMinDelay",
+                [accel, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            5000
+        );
+        assert_ne!(
+            stub_call(
+                &mut process,
+                "ASensor_getName",
+                [accel, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_ne!(
+            stub_call(
+                &mut process,
+                "ASensor_getVendor",
+                [gyro, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorManager_getDefaultSensor",
+                [mgr, 1, 0, 0, 0, 0, 0, 0]
+            ),
+            accel
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorManager_getDefaultSensor",
+                [mgr, 99, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let queue = stub_call(
+            &mut process,
+            "ASensorManager_createEventQueue",
+            [mgr, 0, 0, 0, 0, 0, 0, 0],
+        );
         assert_ne!(queue, 0);
-        assert_eq!(stub_call(&mut process, "ASensorEventQueue_enableSensor", [queue, accel, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorEventQueue_setEventRate", [queue, accel, 1000, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorEventQueue_hasEvents", [queue, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorEventQueue_getEvents", [queue, buf, 4, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorEventQueue_disableSensor", [queue, accel, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "ASensorManager_destroyEventQueue", [mgr, queue, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorEventQueue_enableSensor",
+                [queue, accel, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorEventQueue_setEventRate",
+                [queue, accel, 1000, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorEventQueue_hasEvents",
+                [queue, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorEventQueue_getEvents",
+                [queue, buf, 4, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorEventQueue_disableSensor",
+                [queue, accel, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ASensorManager_destroyEventQueue",
+                [mgr, queue, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         // ANativeWindow_fromSurface: no Java surface -> NULL (documented).
-        assert_eq!(stub_call(&mut process, "ANativeWindow_fromSurface", [0, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "ANativeWindow_fromSurface",
+                [0, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         // gethostbyaddr: dotted-quad name for AF_INET (no PTR lookup).
         let addr_bytes = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, addr_bytes, &[192, 168, 1, 7]);
-        let hostent = stub_call(&mut process, "gethostbyaddr", [addr_bytes, 4, 2, 0, 0, 0, 0, 0]);
+        let hostent = stub_call(
+            &mut process,
+            "gethostbyaddr",
+            [addr_bytes, 4, 2, 0, 0, 0, 0, 0],
+        );
         assert_ne!(hostent, 0);
         assert_eq!(read_guest_u64(&process, hostent + 16) as u32 as i32, 2);
     }
