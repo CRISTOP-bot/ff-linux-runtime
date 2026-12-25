@@ -4810,7 +4810,8 @@ fn stream_orientation(context: &mut HostContext<'_>, stream: u64, wide: bool) ->
 /// semantics: returns `Err(errno)` for EBADF-style failures.
 fn stream_get_byte(context: &mut HostContext<'_>, stream: u64) -> HostResult<Option<u8>> {
     let Some(scratch) = context.heap.alloc(16) else {
-        return context.fail(ENOMEM);
+        context.set_errno(ENOMEM);
+        return Ok(None);
     };
     let result = stream_read(context, stream, scratch, 1)?;
     let byte = context.read_bytes(scratch, 1).unwrap_or_default();
@@ -19425,8 +19426,8 @@ mod tests {
             0
         );
         assert_eq!(
-            &read_guest(&process, errbuf, 24),
-            b"No such file or directory\0"[..24]
+            read_guest(&process, errbuf, 24).as_slice(),
+            &b"No such file or directory\0"[..24]
         );
         // Unknown errno -> glibc fallback text.
         assert_eq!(
