@@ -42,6 +42,11 @@ jobs:
           # explicit unavailable message, never a silent fake number).
           "$BIN" bench-cpu 300000 --jit | tee /tmp/bench-jit.txt
           grep -qi "jit" /tmp/bench-jit.txt
+          # End-to-end synthetic APK: pipeline must reach a valid
+          # JNI_OnLoad with the interpreter (no real APK involved).
+          "$BIN" run-apk-synthetic | tee /tmp/synth.txt
+          grep -q "com.example.game" /tmp/synth.txt
+          grep -q "JNI_OnLoad" /tmp/synth.txt
           # Honest failure modes: `run` must refuse, bad APK must fail.
           if "$BIN" run >/tmp/run-out.txt 2>&1; then
             echo "ERROR: bare 'run' must not succeed" >&2; exit 1
