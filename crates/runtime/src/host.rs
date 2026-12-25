@@ -20407,15 +20407,11 @@ mod tests {
             stub_call(&mut process, "sigsuspend", [mask, 0, 0, 0, 0, 0, 0, 0]),
             u64::MAX
         );
-        assert_eq!(
-            read_guest_u64(&process, ERRNO_ADDRESS) as u32 as i32,
-            EINTR
-        );
+        assert_eq!(read_guest_u64(&process, ERRNO_ADDRESS) as u32 as i32, EINTR);
         // link + futimens + sendfile over a real sandbox file.
         let src = guest_cstring(&mut process, "/probe33.txt");
         let dst = guest_cstring(&mut process, "/probe33_link.txt");
-        let in_fd = stub_call(&mut process, "open", [src, 0x242, 0o644, 0, 0, 0, 0, 0])
-            ;
+        let in_fd = stub_call(&mut process, "open", [src, 0x242, 0o644, 0, 0, 0, 0, 0]);
         assert_eq!(
             stub_call(&mut process, "write", [in_fd, name, 8, 0, 0, 0, 0, 0]),
             8
@@ -20438,8 +20434,7 @@ mod tests {
             0
         );
         let out = guest_cstring(&mut process, "/probe33_out.txt");
-        let out_fd =
-            stub_call(&mut process, "open", [out, 0x242, 0o644, 0, 0, 0, 0, 0]);
+        let out_fd = stub_call(&mut process, "open", [out, 0x242, 0o644, 0, 0, 0, 0, 0]);
         assert_eq!(
             stub_call(&mut process, "sendfile", [out_fd, in_fd, 0, 64, 0, 0, 0, 0]),
             8
