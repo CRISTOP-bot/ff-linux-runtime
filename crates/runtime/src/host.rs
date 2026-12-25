@@ -20454,7 +20454,30 @@ mod tests {
         // str*_l / wcs*_l delegation (C-locale model).
         let a = guest_cstring(&mut process, "abc");
         let bptr = guest_cstring(&mut process, "abd");
-
+        assert_eq!(
+            stub_call(&mut process, "strcmp", [a, bptr, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(&mut process, "strcoll_l", [a, bptr, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(&mut process, "toupper_l", [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        assert_eq!(
+            stub_call(&mut process, "tolower_l", [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'a')
+        );
+        assert_eq!(
+            stub_call(&mut process, "towupper_l", [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        assert_eq!(
+            stub_call(&mut process, "towlower_l", [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'a')
+        );
         assert_eq!(
             stub_call(&mut process, "iswblank_l", [9, 0, 0, 0, 0, 0, 0, 0]),
             1
@@ -20463,7 +20486,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswalpha_l",
-                [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'x'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -20471,7 +20494,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswdigit_l",
-                [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'7'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -20479,7 +20502,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswpunct_l",
-                [b'!' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'!'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -20487,7 +20510,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswxdigit_l",
-                [b'f' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'f'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -20495,7 +20518,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "iswupper_l",
-                [b'Z' as u64, 0, 0, 0, 0, 0, 0, 0]
+                [u64::from(b'Z'), 0, 0, 0, 0, 0, 0, 0]
             ),
             1
         );
