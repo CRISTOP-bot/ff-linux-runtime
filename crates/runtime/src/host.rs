@@ -8863,14 +8863,15 @@ fn builtin_execv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     context.fail(ENOSYS)
 }
 
-
 // --- getopt_long / tzset / epoll / eventfd / writev family ---
 
 /// Write `optind`/`optarg` mirrors back to their guest cells.
 fn getopt_sync(context: &mut HostContext<'_>) {
-    let _ = context
-        .memory
-        .write_int(OPTIND_ADDRESS, 4, u64::from(context.state.getopt_optind as u32));
+    let _ = context.memory.write_int(
+        OPTIND_ADDRESS,
+        4,
+        u64::from(context.state.getopt_optind as u32),
+    );
     let _ = context
         .memory
         .write_int(OPTARG_ADDRESS, 8, context.state.getopt_optarg);
@@ -9119,7 +9120,11 @@ fn getopt_short(
     } else {
         context.read_cstring(element_ptr)?.to_vec()
     };
-    let body: &[u8] = if element.len() > 1 { &element[1..] } else { &[] };
+    let body: &[u8] = if element.len() > 1 {
+        &element[1..]
+    } else {
+        &[]
+    };
     // optstring: leading ':' = silent missing-arg, leading '+'/'-'
     // selects POSIXLY_CORRECT/RETURN_IN_ORDER (treated as permute
     // unless '+': then stop at first non-option — handled by caller
@@ -9161,7 +9166,9 @@ fn getopt_short(
             context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
             context.getopt_sync();
             // optind stays on this element until the cluster ends.
-            context.memory.write_int(OPTIND_ADDRESS, 4, u64::from(optind as u32))?;
+            context
+                .memory
+                .write_int(OPTIND_ADDRESS, 4, u64::from(optind as u32))?;
             return Ok(u64::from(b'?'));
         }
         context.state.getopt_optind = optind + 1;
@@ -9169,8 +9176,8 @@ fn getopt_short(
         return Ok(u64::from(b'?'));
     };
     let wants_arg = spec.get(pos + 1).copied() == Some(b':');
-    let wants_optional = spec.get(pos + 1).copied() == Some(b':')
-        && spec.get(pos + 2).copied() == Some(b':');
+    let wants_optional =
+        spec.get(pos + 1).copied() == Some(b':') && spec.get(pos + 2).copied() == Some(b':');
     context.state.getopt_optopt = 0;
     if wants_optional {
         // Optional arg: only attached rest-of-element counts.
@@ -9245,7 +9252,9 @@ fn builtin_epoll_create1(context: &mut HostContext<'_>) -> HostResult<HostReturn
     if flags & !0x80000u64 != 0 {
         return context.fail(EINVAL);
     }
-    let fd = context.files.alloc_fd(GuestFd::Epoll { watches: Vec::new() });
+    let fd = context.files.alloc_fd(GuestFd::Epoll {
+        watches: Vec::new(),
+    });
     if flags & 0x8000_0 != 0 {
         context.files.fd_cloexec.insert(fd, 1);
     }
@@ -17762,19 +17771,35 @@ mod tests {
         assert!(bit(b' ', 32 | 256 | 64));
         assert!(!bit(b'-', 1));
         assert_eq!(
-            stub_call(&mut process, "isdigit_l", [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "isdigit_l",
+                [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
             1
         );
         assert_eq!(
-            stub_call(&mut process, "isdigit_l", [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "isdigit_l",
+                [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(
-            stub_call(&mut process, "isupper_l", [b'Q' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "isupper_l",
+                [b'Q' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
             1
         );
         assert_eq!(
-            stub_call(&mut process, "iswlower_l", [b'q' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "iswlower_l",
+                [b'q' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
             1
         );
         // tz data cells: daylight=0, timezone=0, tzname[0]="UTC".
@@ -17791,7 +17816,10 @@ mod tests {
             0
         );
         assert_eq!(process.read_u64(param).unwrap() as u32, 0);
-        assert_eq!(stub_call(&mut process, "getpriority", [0, 0, 0, 0, 0, 0, 0, 0]), 19);
+            stub_call(&mut process, "getpriority", [0, 0, 0, 0, 0, 0, 0, 0]),
+            19
+        );
+        assert_eq!(
         assert_eq!(
             stub_call(&mut process, "getpriority", [9, 0, 0, 0, 0, 0, 0, 0]),
             u64::MAX
@@ -17832,53 +17860,37 @@ mod tests {
         assert!(epfd >= 3);
         write_guest(&mut process, value_cell, &7u64.to_le_bytes());
         assert_eq!(
-            stub_call(&mut process, "write", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "write",
+                [efd, value_cell, 8, 0, 0, 0, 0, 0, 0, 0]
+            ),
             8
         );
         let event = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, event, &1u32.to_le_bytes()); // EPOLLIN
         write_guest(&mut process, event + 8, &0x1234u64.to_le_bytes());
         assert_eq!(
-            stub_call(
-                &mut process,
-                "epoll_ctl",
-                [epfd, 1, efd, event, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "epoll_ctl", [epfd, 1, efd, event, 0, 0, 0, 0]),
             0
         );
         assert_eq!(
-            stub_call(
-                &mut process,
-                "epoll_ctl",
-                [epfd, 1, efd, event, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "epoll_ctl", [epfd, 1, efd, event, 0, 0, 0, 0]),
             u64::MAX // EEXIST
         );
         let events = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            stub_call(
-                &mut process,
-                "epoll_wait",
-                [epfd, events, 4, 0, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "epoll_wait", [epfd, events, 4, 0, 0, 0, 0, 0]),
             1
         );
         assert_eq!(process.read_u64(events).unwrap() as u32 & 1, 1);
         assert_eq!(process.read_u64(events + 8).unwrap(), 0x1234);
         assert_eq!(
-            stub_call(
-                &mut process,
-                "epoll_ctl",
-                [epfd, 2, efd, 0, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "epoll_ctl", [epfd, 2, efd, 0, 0, 0, 0, 0]),
             0
         );
         assert_eq!(
-            stub_call(
-                &mut process,
-                "epoll_wait",
-                [epfd, events, 4, 0, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "epoll_wait", [epfd, events, 4, 0, 0, 0, 0, 0]),
             0
         );
         // writev/readv roundtrip on a real file.
@@ -17916,11 +17928,7 @@ mod tests {
         write_guest(&mut process, msgh + 40, &40u64.to_le_bytes());
         write_guest(&mut process, control, &24u64.to_le_bytes());
         write_guest(&mut process, control + 24, &16u64.to_le_bytes());
-        let first = stub_call(
-            &mut process,
-            "__cmsg_nxthdr",
-            [msgh, 0, 0, 0, 0, 0, 0, 0],
-        );
+        let first = stub_call(&mut process, "__cmsg_nxthdr", [msgh, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(first, control);
         let second = stub_call(
             &mut process,
