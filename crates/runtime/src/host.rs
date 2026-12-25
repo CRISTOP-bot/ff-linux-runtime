@@ -8056,8 +8056,7 @@ fn poll_ready(context: &mut HostContext<'_>, fd: i32, events: i16) -> i16 {
                 revents |= POLLOUT;
             }
         }
-        Some(GuestFd::Epoll { .. }) => {}
-        Some(GuestFd::Inotify { .. }) => {}
+        Some(GuestFd::Epoll { .. }) | Some(GuestFd::Inotify { .. }) => {}
     }
     revents
 }
@@ -8921,14 +8920,14 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
         if ptr == 0 {
             Ok(Vec::new())
         } else {
-            context.read_cstring(ptr).map(|b| b.to_vec())
+            context.read_cstring(ptr)
         }
     };
     let current = text_of(context, elems[optind as usize])?;
     let optstring: Vec<u8> = if shortopts == 0 {
         Vec::new()
     } else {
-        context.read_cstring(shortopts)?.to_vec()
+        context.read_cstring(shortopts)?
     };
     let is_long = current.starts_with(b"--") && current.len() > 2;
     if is_long {
@@ -8952,7 +8951,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
             if name_ptr == 0 {
                 break;
             }
-            let opt_name = context.read_cstring(name_ptr)?.to_vec();
+            let opt_name = context.read_cstring(name_ptr)?;
             let has_arg = context.memory.read_int(entry + 8, 4)? as u32 as i32;
             let flag_ptr = context.memory.read_int(entry + 16, 8)?;
             let val = context.memory.read_int(entry + 24, 4)? as u32 as i32;
@@ -9103,7 +9102,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
     // Record the non-option position so the final optind after -1
     // points at the first non-option (permutation approximation).
     getopt_sync(context);
-    return Ok(u64::MAX.into());
+    Ok(u64::MAX.into())
 }
 
 /// Short-option processing for `getopt_long` (see module note there).
@@ -9124,7 +9123,7 @@ fn getopt_short(
     let element = if element_ptr == 0 {
         Vec::new()
     } else {
-        context.read_cstring(element_ptr)?.to_vec()
+        context.read_cstring(element_ptr)?
     };
     let body: &[u8] = if element.len() > 1 {
         &element[1..]
@@ -17855,12 +17854,12 @@ mod tests {
             1
         );
         assert_eq!(
-            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0]),
+            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0]),
             8
         );
         assert_eq!(read_guest_u64(&process, value_cell), 5);
         assert_eq!(
-            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0]),
+            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0]),
             u64::MAX // EAGAIN (nonblock)
         );
         // epoll: add eventfd, wait sees it, modify, del.
@@ -17871,7 +17870,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "write",
-                [efd, value_cell, 8, 0, 0, 0, 0, 0, 0, 0]
+                [efd, value_cell, 8, 0, 0, 0, 0, 0]
             ),
             8
         );
@@ -17941,13 +17940,13 @@ mod tests {
         let second = stub_call(
             &mut process,
             "__cmsg_nxthdr",
-            [msgh, first, 0, 0, 0, 0, 0, 0, 0],
+            [msgh, first, 0, 0, 0, 0, 0, 0],
         );
         assert_eq!(second, control + 24);
         let third = stub_call(
             &mut process,
             "__cmsg_nxthdr",
-            [msgh, second, 0, 0, 0, 0, 0, 0, 0],
+            [msgh, second, 0, 0, 0, 0, 0, 0],
         );
         assert_eq!(third, 0);
     }
@@ -17982,9 +17981,9 @@ mod tests {
             (longopts + 32, flag_s, 0, flag_cell, 7),
         ] {
             write_guest(&mut process, base, &name_ptr.to_le_bytes());
-            write_guest(&mut process, base + 8, &u64::from(has as u32));
+            write_guest(&mut process, base + 8, &u64::from(has as u32).to_le_bytes());
             write_guest(&mut process, base + 16, &flag_ptr.to_le_bytes());
-            write_guest(&mut process, base + 24, &u64::from(val as u32));
+            write_guest(&mut process, base + 24, &u64::from(val as u32).to_le_bytes());
         }
         let longindex = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         // First call: permutes past "filename", returns 'v'.
