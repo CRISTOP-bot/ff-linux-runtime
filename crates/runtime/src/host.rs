@@ -14591,7 +14591,7 @@ mod tests {
         let info = scratch + 7168;
         assert_eq!(
             stub_call(&mut process, "dladdr", [malloc_at, info, 0, 0, 0, 0, 0, 0]),
-''            1
+            1
         );
     }
 
