@@ -714,9 +714,17 @@ fn symbol_count(
                     let mut index = bucket;
                     loop {
                         if index > symoffset + 4_000_000 {
-                            return None;
+                            break;
                         }
-                        let hash = reader.u32(chain_at + (index - symoffset) * 4).ok()?;
+                        let Ok(hash) = reader.u32(chain_at + (index - symoffset) * 4)
+                        else {
+                            // Chain ran past readable bytes: stop the
+                            // walk with what we have; the segment
+                            // fallback in parse_symbols bounds the
+                            // table, so a short hash can no longer
+                            // empty the whole symbol table.
+                            break;
+                        };
                         index += 1;
                         if hash & 1 != 0 {
                             break;
@@ -770,16 +778,47 @@ fn parse_symbols(
     info: &DynamicInfo,
     strtab_offset: Option<usize>,
 ) -> Vec<DynamicSymbol> {
-    let (Some(symtab), Some(count)) = (
-        info.symbol_table_address
-            .and_then(|addr| virtual_to_offset(segments, addr)),
-        symbol_count(reader, class, segments, info),
-    ) else {
+    let Some(symtab) = info
+        .symbol_table_address
+        .and_then(|addr| virtual_to_offset(segments, addr))
+    else {
         return Vec::new();
     };
-    if count > 2_000_000 {
-        return Vec::new();
+    let count = symbol_count(reader, class, segments, info).unwrap_or(0);
+    // Hard sanity bound from the containing segment: the table can
+    // never extend past its PT_LOAD's file end. This replaces the old
+    // "count > 2M => empty table" guard, which turned one bad hash
+    // word into a totally empty .dynsym (relocations then failed on
+    // the very first indexed symbol).
+    let entry_size_early = info.symbol_entry_size.unwrap_or(match class {
+        ElfClass::Elf64 => 24,
+        ElfClass::Elf32 => 16,
+    });
+    let segment_bound = segments
+        .iter()
+        .filter(|s| s.is_load())
+        .find(|s| {
+            let start = s.virtual_address;
+            let end = start.saturating_add(s.file_size);
+            info.symbol_table_address.is_some_and(|a| a >= start && a < end)
+        })
+        .map(|s| {
+            let symtab_vaddr = info.symbol_table_address.unwrap_or(0);
+            ((s.file_size - (symtab_vaddr - s.virtual_address)) / entry_size_early.max(1))
+                as usize
+        })
+        .unwrap_or(4_000_000);
+    // A hash that yields 0 (or a count far below the segment bound
+    // while relocations clearly index deep into the table) must not
+    // empty the table: grow to the segment bound. parse_symbols
+    // stops at the first unreadable entry, so over-counting only
+    // wastes a scan of trailing bytes, never invents symbols.
+    let count = if count == 0 {
+        segment_bound
+    } else {
+        count.min(segment_bound)
     }
+    .min(4_000_000);
     let entry_size = info.symbol_entry_size.unwrap_or(match class {
         ElfClass::Elf64 => 24,
         ElfClass::Elf32 => 16,
@@ -1224,6 +1263,81 @@ mod tests {
         assert_eq!(info.symbols[7].name, "s7");
         assert_eq!(info.symbols[7].value, 0x7000);
         assert_eq!(info.symbols[3].name, "s3");
+    }
+
+    /// Regression (libil2cpp.so, real APK 2026-12-24, rounds 2-3):
+    /// a GNU-hash-only library whose hash-based count comes back
+    /// empty/wrong must never yield an empty .dynsym -- relocations
+    /// then fail on the first indexed symbol ("missing symbol index
+    /// 2716" three runs in a row, byte-identical). Same layout as
+    /// `gnu_hash_count_walks_all_bucket_chains` but the GNU hash
+    /// header is corrupt (nbuckets huge), so the count path aborts;
+    /// parse_symbols must fall back to the segment bound and still
+    /// deliver all 8 symbols.
+    #[test]
+    fn broken_gnu_hash_falls_back_to_segment_bound() {
+        let mut b = vec![0u8; 0x2000];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&183u16.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[52..54].copy_from_slice(&64u16.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let ph = 64;
+        b[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+        b[ph + 32..ph + 40].copy_from_slice(&0x2000u64.to_le_bytes());
+        b[ph + 40..ph + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        b[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        let strings = b"\0s3\0s4\0s5\0s6\0s7\0";
+        b[0x400..0x400 + strings.len()].copy_from_slice(strings);
+        let sym = |b: &mut [u8], index: usize, name: u32, value: u64| {
+            let at = 0x500 + index * 24;
+            b[at..at + 4].copy_from_slice(&name.to_le_bytes());
+            b[at + 4] = 0x11;
+            if index > 0 {
+                b[at + 6..at + 8].copy_from_slice(&1u16.to_le_bytes());
+            }
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        };
+        sym(&mut b, 3, 1, 0x3000);
+        sym(&mut b, 4, 4, 0x4000);
+        sym(&mut b, 5, 7, 0x5000);
+        sym(&mut b, 6, 10, 0x6000);
+        sym(&mut b, 7, 13, 0x7000);
+        // Corrupt GNU hash: claims 0xFFFF_FFFF buckets -> count aborts.
+        let gh = 0x700usize;
+        b[gh..gh + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        b[gh + 4..gh + 8].copy_from_slice(&3u32.to_le_bytes());
+        b[gh + 8..gh + 12].copy_from_slice(&1u32.to_le_bytes());
+        b[gh + 12..gh + 16].copy_from_slice(&6u32.to_le_bytes());
+        let dyn_entries: [(i64, u64); 5] = [
+            (5, 0x400),
+            (6, 0x500),
+            (11, 24),
+            (0x6fff_fef5, 0x700),
+            (0, 0),
+        ];
+        let ph2 = ph + 56;
+        b[ph2..ph2 + 4].copy_from_slice(&2u32.to_le_bytes());
+        b[ph2 + 4..ph2 + 8].copy_from_slice(&6u32.to_le_bytes());
+        b[ph2 + 8..ph2 + 16].copy_from_slice(&0x200u64.to_le_bytes());
+        b[ph2 + 16..ph2 + 24].copy_from_slice(&0x200u64.to_le_bytes());
+        b[ph2 + 32..ph2 + 40].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        b[ph2 + 40..ph2 + 48].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        for (i, (tag, value)) in dyn_entries.iter().enumerate() {
+            let at = 0x200 + i * 16;
+            b[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        let info = parse_elf(&b).expect("broken-hash elf parses");
+        assert!(info.symbols.len() >= 8, "symbols: {}", info.symbols.len());
+        assert_eq!(info.symbols[7].name, "s7");
+        assert_eq!(info.symbols[7].value, 0x7000);
     }
 
     #[test]
