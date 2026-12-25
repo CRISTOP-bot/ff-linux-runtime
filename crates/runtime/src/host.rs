@@ -1817,6 +1817,8 @@ impl HostBridge {
             ("kill", builtin_kill),
             ("sigsetjmp", builtin_sigsetjmp),
             ("siglongjmp", builtin_siglongjmp),
+            ("setjmp", builtin_setjmp),
+            ("longjmp", builtin_longjmp),
             ("pthread_rwlock_init", builtin_rwlock_init),
             ("pthread_rwlock_rdlock", builtin_rwlock_rdlock),
             ("pthread_rwlock_wrlock", builtin_rwlock_wrlock),
@@ -11174,6 +11176,21 @@ fn builtin_sigsetjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(0i64.into())
 }
 
+/// `setjmp(buf)`: plain-jmp_buf twin of `sigsetjmp`. Bionic's
+/// `jmp_buf` is `sigjmp_buf` without the saved signal mask: the
+/// layout saved here (magic, x19-x30, sp, lr, nzcv, v8-v15) sits in
+/// the first 200 bytes our sigsetjmp writes, and `longjmp` only
+/// reads that common prefix, so buffers from either producer are
+/// interchangeable for the register image — the signal mask is
+/// deliberately NOT saved or restored by the plain pair.
+fn builtin_setjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_sigsetjmp(context)
+}
+
+fn builtin_longjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_siglongjmp(context)
+}
+
 fn builtin_siglongjmp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let buffer = context.arg(0);
     if buffer == 0 || context.memory.read_int(buffer, 8).unwrap_or(0) != SIGJMP_MAGIC {
@@ -18333,6 +18350,21 @@ mod tests {
             stub_call(&mut process, "siglongjmp", [buffer, 7, 0, 0, 0, 0, 0, 0]),
             7
         );
+        // Plain setjmp/longjmp share the sig register image; a zero
+        // value still comes back as 1 (POSIX).
+        let plain = stub_call(&mut process, "malloc", [512, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "setjmp", [plain, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "longjmp", [plain, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "longjmp", [plain, 42, 0, 0, 0, 0, 0, 0]),
+            42
+        );
         assert_eq!(stub_call(&mut process, "fork", [0; 8]), u64::MAX);
         assert_eq!(
             process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
@@ -18482,8 +18514,10 @@ mod tests {
             "ctime",
             "sincos",
             "putchar",
+            "setjmp",
+            "longjmp",
         ];
-        assert_eq!(symbols.len(), 128);
+        assert_eq!(symbols.len(), 130);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
