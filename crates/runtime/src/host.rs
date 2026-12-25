@@ -6181,16 +6181,21 @@ macro_rules! media_format_getter {
             }
             match media_format_get(&context.state, format, &key) {
                 Some(MediaValue::$variant(value)) => {
-                    if std::mem::size_of::<$wide>() == 4 {
-                        // f32 out-param: store the IEEE bits.
-                        context.write_bytes(out, &(*value as f32).to_bits().to_le_bytes())?;
-                    } else {
-                        let bits = <$wide>::from(*value);
-                        context.memory.write_int(
-                            out,
-                            std::mem::size_of::<$wide>() as u32,
-                            bits as u64,
-                        )?;
+                    // Typed out-param: integers store their value,
+                    // floats store their IEEE bits -- dispatched on
+                    // the *entry* type, not the getter width (the
+                    // getter macro is instantiated per variant).
+                    match value {
+                        MediaValue::Float(f) => {
+                            context.write_bytes(out, &f.to_bits().to_le_bytes())?;
+                        }
+                        MediaValue::Int32(n) => {
+                            context.memory.write_int(out, 4, u64::from(*n as u32))?;
+                        }
+                        MediaValue::Int64(n) => {
+                            context.memory.write_int(out, 8, *n as u64)?;
+                        }
+                        MediaValue::Str(_) => return Ok(0u64.into()),
                     }
                     Ok(1u64.into())
                 }
