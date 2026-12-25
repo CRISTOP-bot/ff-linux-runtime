@@ -1110,7 +1110,6 @@ mod tests {
         bytes
     }
 
-    #[test]
     /// Regression (libil2cpp.so, real APK 2026-12-24): a GNU-hash-only
     /// library whose largest bucket index is far below its true
     /// symbol count (the last symbols live in the chains of other
@@ -1204,6 +1203,7 @@ mod tests {
         assert_eq!(info.symbols[3].name, "s3");
     }
 
+    #[test]
     fn parses_dynamic_dependencies() {
         let info = parse_elf(&synthetic_elf64(183)).expect("elf parses");
         assert_eq!(info.machine, Machine::Aarch64);
