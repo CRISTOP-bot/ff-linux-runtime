@@ -1563,7 +1563,10 @@ impl HostBridge {
             ("__system_property_get", builtin_system_property_get),
             ("__system_property_find", builtin_system_property_find),
             ("__system_property_read", builtin_system_property_read),
-            ("__system_property_find_nth", builtin_system_property_find_nth),
+            (
+                "__system_property_find_nth",
+                builtin_system_property_find_nth,
+            ),
             ("__assert2", builtin_assert2),
             ("__vsprintf_chk", builtin_vsprintf_chk),
             ("__strrchr_chk", builtin_strrchr_chk),
@@ -4721,7 +4724,10 @@ fn builtin_utimensat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let mut applied = false;
     if let Some(mtime) = to_time(mtime_sec, mtime_nsec) {
         // Directory/file mtime: reopen by path (append(false) no-truncate).
-        let opened = fs::OpenOptions::new().read(true).write(true).open(&host_path);
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&host_path);
         let opened = opened.or_else(|_| fs::OpenOptions::new().read(true).open(&host_path));
         if let Ok(file) = opened {
             if file.set_modified(mtime).is_ok() {
@@ -4731,7 +4737,7 @@ fn builtin_utimensat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
     if let Some(atime) = to_time(atime_sec, atime_nsec) {
         let _ = atime; // atime cannot be set with File::set_modified (mtime only);
-        // documented: atime-only requests report success only if mtime also applied.
+                       // documented: atime-only requests report success only if mtime also applied.
     }
     if applied {
         Ok(0i64.into())
@@ -6140,9 +6146,7 @@ fn builtin_strcasestr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     if needle.is_empty() {
         return Ok(start.into());
     }
-    let fold = |bytes: &[u8]| -> Vec<u8> {
-        bytes.iter().map(|b| b.to_ascii_lowercase()).collect()
-    };
+    let fold = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(|b| b.to_ascii_lowercase()).collect() };
     let haystack = fold(&haystack);
     let needle = fold(&needle);
     match haystack
@@ -6159,7 +6163,10 @@ fn builtin_strnlen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let max = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
     let mut bytes = vec![0u8; max.min(1 << 20)];
     let _ = context.memory.read_bytes(context.arg(0), &mut bytes);
-    let len = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let len = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
     if len == bytes.len() && max > bytes.len() {
         // Longer than the probe chunk: fall back to bounded cstring read.
         let full = context.read_cstring(context.arg(0))?;
@@ -7863,8 +7870,12 @@ fn builtin_select(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     if nfds < 0 || nfds > 1024 {
         return context.fail(EINVAL);
     }
-    let (readfds, writefds, exceptfds, timeout_ptr) =
-        (context.arg(1), context.arg(2), context.arg(3), context.arg(4));
+    let (readfds, writefds, exceptfds, timeout_ptr) = (
+        context.arg(1),
+        context.arg(2),
+        context.arg(3),
+        context.arg(4),
+    );
     let deadline = if timeout_ptr == 0 {
         None
     } else {
@@ -13324,9 +13335,13 @@ fn builtin_vsprintf_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn>
 /// aborts like `abort()` (never returns).
 #[allow(clippy::unnecessary_wraps)]
 fn builtin_assert2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    let file = context.read_cstring_lossy(context.arg(0)).unwrap_or_default();
+    let file = context
+        .read_cstring_lossy(context.arg(0))
+        .unwrap_or_default();
     let line = context.arg(1) as i32;
-    let expr = context.read_cstring_lossy(context.arg(2)).unwrap_or_default();
+    let expr = context
+        .read_cstring_lossy(context.arg(2))
+        .unwrap_or_default();
     Ok(guest_abort(
         context,
         &format!("__assert2: {file}:{line}: {expr} failed"),
@@ -14447,16 +14462,16 @@ mod tests {
         write_guest(&mut process, scratch, b"hello WORLD hello\0");
         let needle = guest_cstring(&mut process, "WORLD");
         assert_eq!(
-            stub_call(
-                &mut process,
-                "memmem",
-                [scratch, 17, needle, 5, 0, 0, 0, 0]
-            ),
+            stub_call(&mut process, "memmem", [scratch, 17, needle, 5, 0, 0, 0, 0]),
             scratch + 6
         );
         let lower = guest_cstring(&mut process, "world");
         assert_eq!(
-            stub_call(&mut process, "strcasestr", [scratch, lower, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "strcasestr",
+                [scratch, lower, 0, 0, 0, 0, 0, 0]
+            ),
             scratch + 6
         );
         assert_eq!(
@@ -14501,7 +14516,11 @@ mod tests {
             .write_int(scratch + 4096, 8, 0)
             .unwrap();
         assert_eq!(
-            stub_call(&mut process, "gmtime_r", [scratch + 4096, tm, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "gmtime_r",
+                [scratch + 4096, tm, 0, 0, 0, 0, 0, 0]
+            ),
             tm
         );
         assert_eq!(process.read_u64(tm).unwrap() as u32 as i32, 0); // 1970-01-01 00:00:00 UTC
@@ -14523,8 +14542,14 @@ mod tests {
             0
         );
         // inet_ntoa / uname / getppid / nice / random / sleep(0).
-        assert_eq!(stub_call(&mut process, "sleep", [0, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "nice", [0, 0, 0, 0, 0, 0, 0, 0]), 19);
+        assert_eq!(
+            stub_call(&mut process, "sleep", [0, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "nice", [0, 0, 0, 0, 0, 0, 0, 0]),
+            19
+        );
         assert!(stub_call(&mut process, "getppid", [0; 8]) > 0);
         assert!(stub_call(&mut process, "random", [0; 8]) <= 0x7fff);
         let ip_ptr = stub_call(
@@ -14545,27 +14570,29 @@ mod tests {
             process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
             ENOSYS
         );
-        assert_eq!(stub_call(&mut process, "popen", [scratch, scratch, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "popen", [scratch, scratch, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         assert_eq!(
             process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
             ENOSYS
         );
         assert_eq!(
-            stub_call(&mut process, "mincore", [scratch, 4096, scratch + 6144, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "mincore",
+                [scratch, 4096, scratch + 6144, 0, 0, 0, 0, 0]
+            ),
             u64::MAX
         );
         // dladdr resolves a bridge stub by address.
-        let malloc_at = process
-            .bridge()
-            .unwrap()
-            .stub_address("malloc")
-            .unwrap();
+        let malloc_at = process.bridge().unwrap().stub_address("malloc").unwrap();
         let info = scratch + 7168;
         assert_eq!(
             stub_call(&mut process, "dladdr", [malloc_at, info, 0, 0, 0, 0, 0, 0]),
-            1
+''            1
         );
-
     }
 
     #[test]
