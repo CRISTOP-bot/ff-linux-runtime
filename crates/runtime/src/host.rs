@@ -2763,8 +2763,8 @@ impl HostBridge {
             .write_bytes(
                 SL_IID_ENVIRONMENTALREVERB_ADDRESS,
                 &[
-                    0xc2, 0xcd, 0xf5, 0x61, 0x4b, 0x4f, 0x11, 0xd0, 0x9a, 0x53, 0x00, 0x05,
-                    0x63, 0xce, 0x63, 0x2c,
+                    0xc2, 0xcd, 0xf5, 0x61, 0x4b, 0x4f, 0x11, 0xd0, 0x9a, 0x53, 0x00, 0x05, 0x63,
+                    0xce, 0x63, 0x2c,
                 ],
             )
             .map_err(GuestError::Memory)?;
@@ -2772,8 +2772,8 @@ impl HostBridge {
             .write_bytes(
                 SL_IID_EFFECTSEND_ADDRESS,
                 &[
-                    0x57, 0xa5, 0xe4, 0x54, 0x1d, 0x2d, 0x11, 0xd2, 0x8b, 0x44, 0x00, 0x02,
-                    0xa5, 0xd5, 0xc5, 0x1b,
+                    0x57, 0xa5, 0xe4, 0x54, 0x1d, 0x2d, 0x11, 0xd2, 0x8b, 0x44, 0x00, 0x02, 0xa5,
+                    0xd5, 0xc5, 0x1b,
                 ],
             )
             .map_err(GuestError::Memory)?;
@@ -2781,8 +2781,8 @@ impl HostBridge {
             .write_bytes(
                 SL_IID_ANDROIDCONFIGURATION_ADDRESS,
                 &[
-                    0xf8, 0x20, 0x68, 0xda, 0xae, 0x6d, 0x11, 0xd9, 0x9c, 0x6d, 0x00, 0x02,
-                    0xa5, 0xd5, 0xc5, 0x1b,
+                    0xf8, 0x20, 0x68, 0xda, 0xae, 0x6d, 0x11, 0xd9, 0x9c, 0x6d, 0x00, 0x02, 0xa5,
+                    0xd5, 0xc5, 0x1b,
                 ],
             )
             .map_err(GuestError::Memory)?;
@@ -4507,6 +4507,34 @@ fn fd_write(
         }
         Some(_) => {}
     }
+    if let Some(GuestFd::Pipe {
+            buffer: queue_rc,
+            readers,
+            write_end,
+            nonblock,
+            ..
+        }) = context.files.get_fd_mut(fd)
+        {
+            if !*write_end {
+                return Ok(Err(EBADF));
+            }
+            if *readers.borrow() == 0 {
+                // No readers: SIGPIPE semantics (raised synchronously,
+                // like `raise`) + EPIPE, per POSIX.
+                let _ = raise_signal_guest(context, 13);
+                return Ok(Err(EPIPE));
+            }
+            let bytes = context.read_bytes(buffer, count)?;
+            let mut queue = queue_rc.borrow_mut();
+            let space = 65_536usize.saturating_sub(queue.len());
+            let take = bytes.len().min(space);
+            if take == 0 {
+                let _ = nonblock;
+                return Ok(Err(EAGAIN));
+            }
+            queue.extend(&bytes[..take]);
+            return Ok(Ok(take));
+        }
     let is_eventfd = matches!(context.files.get_fd(fd), Some(GuestFd::Eventfd { .. }));
     if is_eventfd {
         if count < 8 {
@@ -4517,34 +4545,6 @@ fn fd_write(
         if add == u64::MAX {
             return Ok(Err(EINVAL));
         }
-        if let Some(GuestFd::Pipe {
-        buffer: queue_rc,
-        readers,
-        write_end,
-        nonblock,
-        ..
-    }) = context.files.get_fd_mut(fd)
-    {
-        if !*write_end {
-            return Ok(Err(EBADF));
-        }
-        if *readers.borrow() == 0 {
-            // No readers: SIGPIPE semantics (raised synchronously,
-            // like `raise`) + EPIPE, per POSIX.
-            let _ = raise_signal_guest(context, 13);
-            return Ok(Err(EPIPE));
-        }
-        let bytes = context.read_bytes(buffer, count)?;
-        let mut queue = queue_rc.borrow_mut();
-        let space = 65_536usize.saturating_sub(queue.len());
-        let take = bytes.len().min(space);
-        if take == 0 {
-            let _ = nonblock;
-            return Ok(Err(EAGAIN));
-        }
-        queue.extend(&bytes[..take]);
-        return Ok(Ok(take));
-    }
     if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
             match value.checked_add(add) {
                 Some(sum) => *value = sum,
@@ -9883,8 +9883,12 @@ fn pipe_common(context: &mut HostContext<'_>, flags: u64) -> HostResult<HostRetu
         context.files.fd_cloexec.insert(read_fd, 1);
         context.files.fd_cloexec.insert(write_fd, 1);
     }
-    context.memory.write_int(fds_ptr, 4, u64::from(read_fd as u32))?;
-    context.memory.write_int(fds_ptr + 4, 4, u64::from(write_fd as u32))?;
+    context
+        .memory
+        .write_int(fds_ptr, 4, u64::from(read_fd as u32))?;
+    context
+        .memory
+        .write_int(fds_ptr + 4, 4, u64::from(write_fd as u32))?;
     Ok(0i64.into())
 }
 
@@ -9924,7 +9928,11 @@ fn builtin_mremap(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
     // Copy contents out, drop old mapping, allocate the new size.
     let contents = context.read_bytes(old_addr, mapping.len.min(page_len))?;
-    let old = context.state.mappings.remove(&old_addr).expect("checked above");
+    let old = context
+        .state
+        .mappings
+        .remove(&old_addr)
+        .expect("checked above");
     if old.flags & 0x01 != 0 && old.flags & 0x20 == 0 && old.fd >= 0 {
         if let Some(GuestFd::File { file, .. }) = context.files.get_fd(old.fd) {
             if let Ok(file) = file.try_clone() {
@@ -10002,10 +10010,10 @@ fn builtin_pthread_setschedparam(context: &mut HostContext<'_>) -> HostResult<Ho
         // Unknown thread handle: ESRCH (3), never a fake success.
         return pthread_return(ESRCH);
     }
-    context
-        .state
-        .thread_sched
-        .insert(if thread == 0 { self_id } else { thread }, (policy, priority));
+    context.state.thread_sched.insert(
+        if thread == 0 { self_id } else { thread },
+        (policy, priority),
+    );
     pthread_return(0)
 }
 
@@ -10024,8 +10032,12 @@ fn builtin_sincos(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         return context.fail(EINVAL);
     }
     let value = fp_arg(context, 0);
-    context.memory.write_int(sin_ptr, 8, value.sin().to_bits())?;
-    context.memory.write_int(cos_ptr, 8, value.cos().to_bits())?;
+    context
+        .memory
+        .write_int(sin_ptr, 8, value.sin().to_bits())?;
+    context
+        .memory
+        .write_int(cos_ptr, 8, value.cos().to_bits())?;
     Ok(0i64.into())
 }
 
@@ -10253,8 +10265,7 @@ fn builtin_ctime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let seconds = context.memory.read_int(context.arg(0), 8)? as i64;
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let days = seconds.div_euclid(86_400);
     let day_seconds = seconds.rem_euclid(86_400);
@@ -18473,7 +18484,10 @@ mod tests {
         assert_eq!(bridge.stub_address("daylight"), Some(DAYLIGHT_ADDRESS));
         assert_eq!(bridge.stub_address("timezone"), Some(TIMEZONE_ADDRESS));
         assert_eq!(bridge.stub_address("_ctype_"), Some(CTYPE_ADDRESS));
-        assert_eq!(bridge.stub_address("SL_IID_NULL"), Some(SL_IID_NULL_ADDRESS));
+        assert_eq!(
+            bridge.stub_address("SL_IID_NULL"),
+            Some(SL_IID_NULL_ADDRESS)
+        );
         assert_eq!(
             bridge.stub_address("SL_IID_EFFECTSEND"),
             Some(SL_IID_EFFECTSEND_ADDRESS)
