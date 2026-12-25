@@ -20347,7 +20347,14 @@ mod tests {
             0
         );
         let buf = malloc(&mut process, 32);
-
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_getname_np",
+                [0, buf, 32, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
         assert_eq!(
             read_guest(&process, buf, 9),
             b"worker-1\0".to_vec(),
