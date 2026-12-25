@@ -14586,7 +14586,7 @@ mod tests {
         let ip_ptr = stub_call(
             &mut process,
             "inet_ntoa",
-            [u64::from(0x7f00_0001), 0, 0, 0, 0, 0, 0, 0],
+            [0x7f00_0001u64, 0, 0, 0, 0, 0, 0, 0],
         );
         assert_ne!(ip_ptr, 0);
         assert_eq!(&read_guest(&process, ip_ptr, 8), b"127.0.0.");
