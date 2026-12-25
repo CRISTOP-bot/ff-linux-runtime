@@ -802,11 +802,10 @@ fn parse_symbols(
             info.symbol_table_address
                 .is_some_and(|a| a >= start && a < end)
         })
-        .map(|s| {
+        .map_or(4_000_000, |s| {
             let symtab_vaddr = info.symbol_table_address.unwrap_or(0);
             ((s.file_size - (symtab_vaddr - s.virtual_address)) / entry_size_early.max(1)) as usize
-        })
-        .unwrap_or(4_000_000);
+        });
     // A hash that yields 0 (or a count far below the segment bound
     // while relocations clearly index deep into the table) must not
     // empty the table: grow to the segment bound. parse_symbols
