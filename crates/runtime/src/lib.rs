@@ -34,8 +34,8 @@ pub use jni_bridge::{
     JNI_TABLE_SLOTS, JNI_VM_ADDRESS,
 };
 pub use pipeline::{
-    bench_cpu, bench_cpu_jit, is_valid_jni_version, run_apk, BenchReport, JniOnLoadResult,
-    PipelineReport, RunOptions, DEFAULT_MAX_INSTRUCTIONS,
+    bench_cpu, bench_cpu_jit, is_valid_jni_version, run_apk, synthetic_split_set, BenchReport,
+    JniOnLoadResult, PipelineReport, RunOptions, DEFAULT_MAX_INSTRUCTIONS,
 };
 
 use ff_apk_parser::{Abi, ApkArchive, ApkReport};
