@@ -323,7 +323,6 @@ fn cmd_bench_cpu(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-
 /// `run-apk-synthetic`: end-to-end self-test exercised in CI with a
 /// fully synthetic split set (no real APK involved): a binary
 /// manifest + one arm64 `libtest.so` whose `JNI_OnLoad` runs the JNI
