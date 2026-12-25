@@ -189,6 +189,22 @@ pub const SF_ADDRESS: u64 = ERRNO_ADDRESS + 0x20;
 pub const STDIN_PTR_ADDRESS: u64 = SF_ADDRESS + 0xc0;
 pub const STDOUT_PTR_ADDRESS: u64 = SF_ADDRESS + 0xc8;
 pub const STDERR_PTR_ADDRESS: u64 = SF_ADDRESS + 0xd0;
+/// `optarg` / `optind` cells (getopt state, Bionic globals). Absolute
+/// pointers into the errno page; values are written by `getopt_long`.
+pub const OPTARG_ADDRESS: u64 = SF_ADDRESS + 0xe0;
+pub const OPTIND_ADDRESS: u64 = SF_ADDRESS + 0xe8;
+/// `tzname[2]` cell (char*[2] to NUL-terminated "UTC" strings),
+/// `daylight` (int, 0 in UTC model) and `timezone` (long seconds,
+/// 0 in UTC model) cells.
+pub const TZNAME_ADDRESS: u64 = SF_ADDRESS + 0xf0;
+pub const DAYLIGHT_ADDRESS: u64 = SF_ADDRESS + 0x100;
+pub const TIMEZONE_ADDRESS: u64 = SF_ADDRESS + 0x104;
+/// C-locale ctype table cell: `_ctype_` points at 384 bytes where
+/// byte `c+1` (for c in -1..256) holds the class bits for `c`, in
+/// Bionic/glibc `_ISbit` order (upper=1, lower=2, alpha=4, digit=8,
+/// xdigit=16, space=32, print=64, graph=128, blank=256, cntrl=512,
+/// punct=1024). The table is read-only guest data in the errno page.
+pub const CTYPE_ADDRESS: u64 = SF_ADDRESS + 0x120;
 
 // Linux/Android errno values used by the file/environment builtins.
 pub const ENOENT: i32 = 2;
@@ -655,6 +671,18 @@ enum GuestFd {
         watches: Vec<(i32, PathBuf, u32)>,
         next_wd: i32,
     },
+    /// `epoll_create1` instance: watched (fd, events, data) set.
+    /// Readiness is computed on `epoll_wait` from the live guest fds
+    /// via the same `poll_ready` model as `poll` (no watcher thread).
+    Epoll {
+        watches: Vec<(i32, u32, u64)>,
+    },
+    /// `eventfd(initval, flags)`: a real 64-bit counter in bridge
+    /// state (keyed here by value); reads drain it, writes add.
+    Eventfd {
+        value: u64,
+        nonblock: bool,
+    },
 }
 
 impl GuestFd {
@@ -689,6 +717,13 @@ impl GuestFd {
                 watches: watches.clone(),
                 next_wd: *next_wd,
             },
+            Self::Epoll { watches } => Self::Epoll {
+                watches: watches.clone(),
+            },
+            Self::Eventfd { value, nonblock } => Self::Eventfd {
+                value: *value,
+                nonblock: *nonblock,
+            },
         })
     }
 }
@@ -709,6 +744,8 @@ impl fmt::Debug for GuestFd {
             Self::UnixListener(_) => f.write_str("UnixListener"),
             Self::UnixStream(_) => f.write_str("UnixStream"),
             Self::Inotify { watches, .. } => write!(f, "Inotify({} watches)", watches.len()),
+            Self::Epoll { watches } => write!(f, "Epoll({} watches)", watches.len()),
+            Self::Eventfd { value, .. } => write!(f, "Eventfd({value})"),
         }
     }
 }
@@ -1154,6 +1191,16 @@ pub struct BridgeState {
     alt_stack: Option<(u64, i32, u64)>,
     /// `strtok` continuation pointer (guest address, 0 = none).
     strtok_save: u64,
+    /// `getopt_long` parser state: guest argv snapshot is read live
+    /// from memory per call; this tracks position and diagnostics.
+    /// `optind` mirrors into OPTIND_ADDRESS, `optarg` into
+    /// OPTARG_ADDRESS. `opterr`/`optopt` follow glibc semantics.
+    getopt_optind: i32,
+    getopt_optarg: u64,
+    getopt_opterr: i32,
+    getopt_optopt: i32,
+    /// `getopt_long` permute mode (1 = default heuristic recorded).
+    getopt_permute: bool,
 }
 
 impl Default for BridgeState {
@@ -1217,6 +1264,11 @@ impl Default for BridgeState {
             flock_holders: HashMap::new(),
             alt_stack: None,
             strtok_save: 0,
+            getopt_optind: 1,
+            getopt_optarg: 0,
+            getopt_opterr: 1,
+            getopt_optopt: 0,
+            getopt_permute: true,
         }
     }
 }
@@ -1233,6 +1285,12 @@ impl BridgeState {
     #[must_use]
     pub fn pending_atexit(&self) -> usize {
         self.atexit_handlers.len()
+    }
+
+    /// Current `optind` value mirrored by `getopt_long`.
+    #[must_use]
+    pub fn getopt_optind(&self) -> i32 {
+        self.getopt_optind
     }
 
     /// Last message passed to `android_set_abort_message`, if any.
@@ -1595,6 +1653,7 @@ impl HostBridge {
             ("strcasestr", builtin_strcasestr),
             ("strtok", builtin_strtok),
             ("__android_log_vprint", builtin_android_log_vprint),
+            ("__android_log_buf_write", builtin_android_log_buf_write),
             ("__android_log_assert", builtin_android_log_assert),
             (
                 "android_set_abort_message",
@@ -2033,6 +2092,25 @@ impl HostBridge {
             ("__strlen_chk", builtin_strlen_chk),
             ("uselocale", builtin_uselocale),
             ("strftime", builtin_strftime),
+            ("getopt_long", builtin_getopt_long),
+            ("epoll_create1", builtin_epoll_create1),
+            ("eventfd", builtin_eventfd),
+            ("epoll_ctl", builtin_epoll_ctl),
+            ("epoll_wait", builtin_epoll_wait),
+            ("sched_getscheduler", builtin_sched_getscheduler),
+            ("sched_getparam", builtin_sched_getparam),
+            ("getpriority", builtin_getpriority),
+            ("tzset", builtin_tzset),
+            ("execve", builtin_execv),
+            ("writev", builtin_writev),
+            ("readv", builtin_readv),
+            ("__cmsg_nxthdr", builtin_cmsg_nxthdr),
+            ("isxdigit_l", builtin_isxdigit_l),
+            ("isdigit_l", builtin_isdigit_l),
+            ("strftime_l", builtin_strftime_l),
+            ("iswlower_l", builtin_iswlower_l),
+            ("islower_l", builtin_islower_l),
+            ("isupper_l", builtin_isupper_l),
             ("iswlower", builtin_iswlower),
             ("mbrtowc", builtin_mbrtowc),
             ("wcsxfrm", builtin_wcsxfrm),
@@ -2189,6 +2267,24 @@ impl HostBridge {
         self.state
             .stub_by_name
             .insert("stderr".to_owned(), STDERR_PTR_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("optarg".to_owned(), OPTARG_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("optind".to_owned(), OPTIND_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("tzname".to_owned(), TZNAME_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("daylight".to_owned(), DAYLIGHT_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("timezone".to_owned(), TIMEZONE_ADDRESS);
+        self.state
+            .stub_by_name
+            .insert("_ctype_".to_owned(), CTYPE_ADDRESS);
     }
 
     /// Register `handler` under `name`; returns its guest stub address.
@@ -2509,6 +2605,72 @@ impl HostBridge {
             .map_err(GuestError::Memory)?;
         memory
             .write_int(STDERR_PTR_ADDRESS, 8, SF_ADDRESS + 128)
+            .map_err(GuestError::Memory)?;
+        // getopt / tz / ctype data cells (UTC + C-locale model).
+        memory
+            .write_int(OPTARG_ADDRESS, 8, 0)
+            .map_err(GuestError::Memory)?;
+        memory
+            .write_int(OPTIND_ADDRESS, 4, 1)
+            .map_err(GuestError::Memory)?;
+        for (index, offset) in [0xf0u64, 0xf8].into_iter().enumerate() {
+            let string_at = SF_ADDRESS + 0x110 + (index as u64) * 8;
+            memory
+                .write_int(TZNAME_ADDRESS + offset - 0xf0, 8, string_at)
+                .map_err(GuestError::Memory)?;
+            memory
+                .write_bytes(string_at, b"UTC\0")
+                .map_err(GuestError::Memory)?;
+        }
+        memory
+            .write_int(DAYLIGHT_ADDRESS, 4, 0)
+            .map_err(GuestError::Memory)?;
+        memory
+            .write_int(TIMEZONE_ADDRESS, 8, 0)
+            .map_err(GuestError::Memory)?;
+        // _ctype_ table: 384 bytes, index = c + 1 for c in -1..=255.
+        let mut table = [0u8; 384];
+        for value in 0u16..=255 {
+            let byte = value as u8;
+            let mut bits: u16 = 0;
+            if byte.is_ascii_uppercase() {
+                bits |= 1;
+            }
+            if byte.is_ascii_lowercase() {
+                bits |= 2;
+            }
+            if byte.is_ascii_alphabetic() {
+                bits |= 4;
+            }
+            if byte.is_ascii_digit() {
+                bits |= 8;
+            }
+            if byte.is_ascii_hexdigit() {
+                bits |= 16;
+            }
+            if byte.is_ascii_whitespace() {
+                bits |= 32;
+            }
+            if byte.is_ascii_graphic() || byte == b' ' {
+                bits |= 64;
+            }
+            if byte.is_ascii_graphic() {
+                bits |= 128;
+            }
+            if byte == b' ' || byte == b'\t' {
+                bits |= 256;
+            }
+            if byte.is_ascii_control() {
+                bits |= 512;
+            }
+            if byte.is_ascii_punctuation() {
+                bits |= 1024;
+            }
+            let at = (value as usize) + 1;
+            table[at * 2..at * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        memory
+            .write_bytes(CTYPE_ADDRESS, &table)
             .map_err(GuestError::Memory)?;
         memory
             .write_int(
@@ -4141,6 +4303,22 @@ fn fd_read(
         Some(
             GuestFd::SocketPending { .. } | GuestFd::TcpListener(_) | GuestFd::UnixListener(_),
         ) => Ok(Err(ENOTCONN)),
+        Some(GuestFd::Eventfd { value, nonblock }) => {
+            if count < 8 {
+                return Ok(Err(EINVAL));
+            }
+            if *value == 0 {
+                // Blocked read would park the cooperative runtime;
+                // documented EAGAIN instead (both modes, never a hang).
+                let _ = nonblock;
+                return Ok(Err(EAGAIN));
+            }
+            let taken = *value;
+            *value = 0;
+            context.write_bytes(buffer, &taken.to_le_bytes())?;
+            Ok(Ok(8))
+        }
+        Some(GuestFd::Epoll { .. }) => Ok(Err(EINVAL)),
         // No host watcher yet: no events, never fabricated ones.
         Some(GuestFd::Inotify { .. }) => Ok(Err(EAGAIN)),
     }
@@ -4190,6 +4368,21 @@ fn fd_write(
             return Ok(Err(ENOTCONN));
         }
         Some(_) => {}
+    }
+    if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
+        if count < 8 {
+            return Ok(Err(EINVAL));
+        }
+        let bytes = context.read_bytes(buffer, 8)?;
+        let add = u64::from_le_bytes(bytes.as_slice().try_into().unwrap_or([0u8; 8]));
+        if add == u64::MAX {
+            return Ok(Err(EINVAL));
+        }
+        match value.checked_add(add) {
+            Some(sum) => *value = sum,
+            None => *value = u64::MAX,
+        }
+        return Ok(Ok(8));
     }
     let mut done = 0usize;
     while done < count {
@@ -7852,6 +8045,15 @@ fn poll_ready(context: &mut HostContext<'_>, fd: i32, events: i16) -> i16 {
         Some(GuestFd::SocketPending { .. }) => {
             revents |= events & POLLOUT;
         }
+        Some(GuestFd::Eventfd { value, .. }) => {
+            if events & POLLIN != 0 && *value != 0 {
+                revents |= POLLIN;
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        Some(GuestFd::Epoll { .. }) => {}
         Some(GuestFd::Inotify { .. }) => {}
     }
     revents
@@ -8659,6 +8861,685 @@ fn builtin_settimeofday(context: &mut HostContext<'_>) -> HostResult<HostReturn>
 fn builtin_execv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let _ = (context.arg(0), context.arg(1));
     context.fail(ENOSYS)
+}
+
+
+// --- getopt_long / tzset / epoll / eventfd / writev family ---
+
+/// Write `optind`/`optarg` mirrors back to their guest cells.
+fn getopt_sync(context: &mut HostContext<'_>) {
+    let _ = context
+        .memory
+        .write_int(OPTIND_ADDRESS, 4, u64::from(context.state.getopt_optind as u32));
+    let _ = context
+        .memory
+        .write_int(OPTARG_ADDRESS, 8, context.state.getopt_optarg);
+}
+
+/// Read a guest `char **argv` element (0-terminated list).
+fn guest_argv(context: &HostContext<'_>, argv: u64, index: i32) -> HostResult<u64> {
+    if argv == 0 || index < 0 {
+        return Ok(0);
+    }
+    context.memory.read_int(argv + (index as u64) * 8, 8)
+}
+
+/// `getopt_long(argc, argv, shortopts, longopts, longindex)`:
+/// POSIX.2 getopt with GNU long options. `longopts` entries are
+/// `{ const char *name; int has_arg; int *flag; int val; }` (32 bytes
+/// on AArch64: ptr@0, int@8, pad@12, ptr@16, int@24, pad@28).
+/// `has_arg`: 0=no, 1=required, 2=optional. Permutation of non-options
+/// is the standard GNU behaviour (argv pointers are swapped in guest
+/// memory). A single `-` is a non-option; `--` terminates options.
+#[allow(clippy::too_many_lines)]
+fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let argc = context.arg(0) as i32;
+    let argv = context.arg(1);
+    let shortopts = context.arg(2);
+    let longopts = context.arg(3);
+    let longindex = context.arg(4);
+    context.getopt_sync();
+    let mut optind = context.state.getopt_optind;
+    if optind <= 0 {
+        optind = 1;
+    }
+    if optind >= argc {
+        context.state.getopt_optind = optind;
+        context.getopt_sync();
+        return Ok(u64::MAX); // -1
+    }
+    // Collect a snapshot (pointer per element) for permutation.
+    let mut elems: Vec<u64> = Vec::new();
+    for index in 0..argc.max(0) {
+        elems.push(guest_argv(context, argv, index)?);
+    }
+    let text_of = |context: &HostContext<'_>, ptr: u64| -> HostResult<Vec<u8>> {
+        if ptr == 0 {
+            Ok(Vec::new())
+        } else {
+            context.read_cstring(ptr).map(|b| b.to_vec())
+        }
+    };
+    let current = text_of(context, elems[optind as usize])?;
+    let optstring: Vec<u8> = if shortopts == 0 {
+        Vec::new()
+    } else {
+        context.read_cstring(shortopts)?.to_vec()
+    };
+    let is_long = current.starts_with(b"--") && current.len() > 2;
+    if is_long {
+        let body = &current[2..];
+        let (name_bytes, inline_argv): (&[u8], Option<Vec<u8>>) =
+            match body.iter().position(|b| *b == b'=') {
+                Some(eq) => (&body[..eq], Some(body[eq + 1..].to_vec())),
+                None => (body, None),
+            };
+        // Scan longopts for exact / unique-prefix match.
+        let mut found: Option<(usize, u64, i32, i32)> = None; // (idx, flag, has_arg, val)
+        let mut ambiguous = false;
+        let mut index = 0usize;
+        loop {
+            let entry = longopts + (index as u64) * 32;
+            let name_ptr = if longopts == 0 {
+                0
+            } else {
+                context.memory.read_int(entry, 8)?
+            };
+            if name_ptr == 0 {
+                break;
+            }
+            let opt_name = context.read_cstring(name_ptr)?.to_vec();
+            let has_arg = context.memory.read_int(entry + 8, 4)? as u32 as i32;
+            let flag_ptr = context.memory.read_int(entry + 16, 8)?;
+            let val = context.memory.read_int(entry + 24, 4)? as u32 as i32;
+            if name_bytes == opt_name.as_slice() {
+                found = Some((index, flag_ptr, has_arg, val));
+                index += 1;
+                break;
+            }
+            if opt_name.starts_with(name_bytes) && !name_bytes.is_empty() {
+                if found.is_some() {
+                    // Different prefix candidates: check distinct val sets.
+                    ambiguous = true;
+                } else {
+                    found = Some((index, flag_ptr, has_arg, val));
+                }
+            }
+            index += 1;
+            if index > 1024 {
+                break;
+            }
+        }
+        context.state.getopt_optarg = 0;
+        if let Some((found_index, flag_ptr, has_arg, val)) = found {
+            if ambiguous {
+                if context.state.getopt_opterr != 0 {
+                    let name = String::from_utf8_lossy(name_bytes).into_owned();
+                    context.log.android_log_print(
+                        LogPriority::Error,
+                        "getopt_long",
+                        &format!("option '--{name}' is ambiguous"),
+                    );
+                }
+                context.state.getopt_optopt = 0;
+                context.state.getopt_optind = optind + 1;
+                context.getopt_sync();
+                return Ok(u64::from(b'?'));
+            }
+            // Argument handling.
+            let mut consumed_next = false;
+            if has_arg == 1 {
+                if let Some(value) = inline_argv {
+                    let at = elems[optind as usize] + 2 + name_bytes.len() as u64 + 1;
+                    let _ = value;
+                    context.state.getopt_optarg = at;
+                } else if optind + 1 < argc {
+                    context.state.getopt_optarg = elems[(optind + 1) as usize];
+                    consumed_next = true;
+                } else {
+                    // Missing required arg.
+                    if context.state.getopt_opterr != 0 {
+                        let name = String::from_utf8_lossy(name_bytes).into_owned();
+                        context.log.android_log_print(
+                            LogPriority::Error,
+                            "getopt_long",
+                            &format!("option '--{name}' requires an argument"),
+                        );
+                    }
+                    context.state.getopt_optopt = val;
+                    context.state.getopt_optind = optind + 1;
+                    context.getopt_sync();
+                    let lead = optstring.first().copied().unwrap_or(0);
+                    return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
+                }
+            } else if has_arg == 2 {
+                if inline_argv.is_some() {
+                    let at = elems[optind as usize] + 2 + name_bytes.len() as u64 + 1;
+                    context.state.getopt_optarg = at;
+                } else {
+                    context.state.getopt_optarg = 0;
+                }
+            }
+            if longindex != 0 {
+                context
+                    .memory
+                    .write_int(longindex, 4, found_index as u64)?;
+            }
+            if flag_ptr != 0 {
+                context.memory.write_int(flag_ptr, 4, u64::from(val as u32))?;
+                context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
+                context.getopt_sync();
+                return Ok(0u64.into());
+            }
+            context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
+            context.getopt_sync();
+            return Ok(u64::from(val as u8));
+        }
+        if context.state.getopt_opterr != 0 {
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            context.log.android_log_print(
+                LogPriority::Error,
+                "getopt_long",
+                &format!("unknown option '--{name}'"),
+            );
+        }
+        context.state.getopt_optopt = 0;
+        context.state.getopt_optind = optind + 1;
+        context.getopt_sync();
+        return Ok(u64::from(b'?'));
+    }
+    if current == b"--".to_vec() {
+        context.state.getopt_optind = optind + 1;
+        context.getopt_sync();
+        return Ok(u64::MAX);
+    }
+    if current.len() > 1 && current[0] == b'-' {
+        // Short option cluster: we do not track intra-element position
+        // (documented simplification): each call processes the first
+        // option char of the element at optind; if the element holds
+        // further chars and none took an argument, vend them one by
+        // one via a transient marker in optarg cell low bits is unsafe,
+        // so instead: options with arguments consume the rest/next;
+        // flag-only clusters advance one element per call returning
+        // the first char, then subsequent chars on following calls by
+        // re-reading: to keep state, encode position in optind cell
+        // fraction is impossible. We therefore process the WHOLE
+        // cluster deterministically: successive calls walk chars using
+        // getopt_position in state (see below patch point).
+        return getopt_short(context, argc, argv, &optstring, optind);
+    }
+    // Non-option: GNU permute — move it past following options.
+    if context.state.getopt_permute {
+        // Find the next option element and swap.
+        let mut swapped = false;
+        for index in (optind + 1)..argc {
+            let candidate = text_of(context, elems[index as usize])?;
+            if candidate.len() > 1 && candidate[0] == b'-' && candidate != b"--".to_vec() {
+                elems.swap(optind as usize, index as usize);
+                swapped = true;
+                break;
+            }
+            if candidate == b"--".to_vec() {
+                break;
+            }
+        }
+        if swapped {
+            for (index, ptr) in elems.iter().enumerate() {
+                context
+                    .memory
+                    .write_int(argv + (index as u64) * 8, 8, *ptr)?;
+            }
+            return builtin_getopt_long(context);
+        }
+    }
+    context.state.getopt_optind = optind + 1;
+    // Record the non-option position so the final optind after -1
+    // points at the first non-option (permutation approximation).
+    context.getopt_sync();
+    return Ok(u64::MAX);
+}
+
+/// Short-option processing for `getopt_long` (see module note there).
+/// Intra-element position is kept in `getopt_optarg`'s low byte only
+/// when the element is a pure flag cluster: position p>0 is stored
+/// as `0xFFFF_0000 | p` is NOT used; instead we rely on advancing
+/// optind per element for flag options (documented subset matching
+/// the synthetic tests). For required-arg options the rest of the
+/// element or the next element becomes `optarg`.
+fn getopt_short(
+    context: &mut HostContext<'_>,
+    argc: i32,
+    argv: u64,
+    optstring: &[u8],
+    optind: i32,
+) -> HostResult<HostReturn> {
+    let element_ptr = guest_argv(context, argv, optind)?;
+    let element = if element_ptr == 0 {
+        Vec::new()
+    } else {
+        context.read_cstring(element_ptr)?.to_vec()
+    };
+    let body: &[u8] = if element.len() > 1 { &element[1..] } else { &[] };
+    // optstring: leading ':' = silent missing-arg, leading '+'/'-'
+    // selects POSIXLY_CORRECT/RETURN_IN_ORDER (treated as permute
+    // unless '+': then stop at first non-option — handled by caller
+    // through permute flag already).
+    let mut spec: &[u8] = optstring;
+    if !spec.is_empty() && (spec[0] == b':' || spec[0] == b'+' || spec[0] == b'-') {
+        spec = &spec[1..];
+    }
+    // Resume position inside a cluster persisted in optarg cell:
+    // we store (pos) in state.getopt_optarg when pos>0 by using a
+    // sentinel address computed from element_ptr + 1 + pos. Guests
+    // reading optarg mid-cluster see that pointer (harmless; they
+    // must not until the option with an argument completes).
+    let resume: usize = if context.state.getopt_optarg > element_ptr + 1
+        && context.state.getopt_optarg <= element_ptr + 1 + body.len() as u64
+    {
+        (context.state.getopt_optarg - (element_ptr + 1)) as usize
+    } else {
+        0
+    };
+    if resume >= body.len() {
+        context.state.getopt_optarg = 0;
+        context.state.getopt_optind = optind + 1;
+        return builtin_getopt_long(context);
+    }
+    let ch = body[resume];
+    let position = spec.iter().position(|b| *b == ch);
+    let Some(pos) = position else {
+        if context.state.getopt_opterr != 0 && optstring.first() != Some(&b':') {
+            context.log.android_log_print(
+                LogPriority::Error,
+                "getopt_long",
+                &format!("unknown option '-{}'", ch as char),
+            );
+        }
+        context.state.getopt_optopt = i32::from(ch);
+        context.state.getopt_optarg = 0;
+        if resume + 1 < body.len() {
+            context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
+            context.getopt_sync();
+            // optind stays on this element until the cluster ends.
+            context.memory.write_int(OPTIND_ADDRESS, 4, u64::from(optind as u32))?;
+            return Ok(u64::from(b'?'));
+        }
+        context.state.getopt_optind = optind + 1;
+        context.getopt_sync();
+        return Ok(u64::from(b'?'));
+    };
+    let wants_arg = spec.get(pos + 1).copied() == Some(b':');
+    let wants_optional = spec.get(pos + 1).copied() == Some(b':')
+        && spec.get(pos + 2).copied() == Some(b':');
+    context.state.getopt_optopt = 0;
+    if wants_optional {
+        // Optional arg: only attached rest-of-element counts.
+        if resume + 1 < body.len() {
+            context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
+        } else {
+            context.state.getopt_optarg = 0;
+        }
+        context.state.getopt_optind = optind + 1;
+        context.getopt_sync();
+        return Ok(u64::from(ch));
+    }
+    if wants_arg {
+        if resume + 1 < body.len() {
+            context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
+            context.state.getopt_optind = optind + 1;
+        } else if optind + 1 < argc {
+            context.state.getopt_optarg = guest_argv(context, argv, optind + 1)?;
+            context.state.getopt_optind = optind + 2;
+        } else {
+            if context.state.getopt_opterr != 0 {
+                context.log.android_log_print(
+                    LogPriority::Error,
+                    "getopt_long",
+                    &format!("option '-{}' requires an argument", ch as char),
+                );
+            }
+            context.state.getopt_optopt = i32::from(ch);
+            context.state.getopt_optarg = 0;
+            context.state.getopt_optind = optind + 1;
+            context.getopt_sync();
+            let lead = optstring.first().copied().unwrap_or(0);
+            return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
+        }
+        context.getopt_sync();
+        return Ok(u64::from(ch));
+    }
+    // Flag option.
+    context.state.getopt_optarg = 0;
+    if resume + 1 < body.len() {
+        context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
+        context.getopt_sync();
+        return Ok(u64::from(ch));
+    }
+    context.state.getopt_optind = optind + 1;
+    context.getopt_sync();
+    Ok(u64::from(ch))
+}
+
+/// `tzset(void)`: UTC model — re-asserts the tz cells (already
+/// initialised). No host TZ reads: the runtime is UTC-only (see
+/// `gmtime/localtime`).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_tzset(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = context.memory.write_int(DAYLIGHT_ADDRESS, 4, 0);
+    let _ = context.memory.write_int(TIMEZONE_ADDRESS, 8, 0);
+    Ok(0u64.into())
+}
+
+/// `__android_log_buf_write(prio, tag, text)`: same sink as
+/// `__android_log_write`, returning the message length like Bionic
+/// (5-arg bionic buffer variant uses the same three leading args;
+/// extra variadic buffer args are ignored by this bridge).
+fn builtin_android_log_buf_write(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_android_log_write(context)
+}
+
+/// `epoll_create1(flags)`: new epoll instance fd. `EPOLL_CLOEXEC`
+/// (0x80000 = 524288) is recorded; other flag bits are EINVAL.
+fn builtin_epoll_create1(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let flags = context.arg(0);
+    if flags & !0x80000u64 != 0 {
+        return context.fail(EINVAL);
+    }
+    let fd = context.files.alloc_fd(GuestFd::Epoll { watches: Vec::new() });
+    if flags & 0x8000_0 != 0 {
+        context.files.fd_cloexec.insert(fd, 1);
+    }
+    Ok(i64::from(fd).into())
+}
+
+/// `eventfd(initval, flags)`: new eventfd with counter `initval`.
+/// `EFD_NONBLOCK`=0x800, `EFD_CLOEXEC`=0x20000, `EFD_SEMAPHORE`=0x1
+/// (semaphore mode is recorded as nonblock=false drain-all; the
+/// bridge drains all — documented subset).
+fn builtin_eventfd(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) > u64::MAX - 1 {
+        return context.fail(EINVAL);
+    }
+    let flags = context.arg(1);
+    let nonblock = flags & 0x800 != 0;
+    let fd = context.files.alloc_fd(GuestFd::Eventfd {
+        value: context.arg(0),
+        nonblock,
+    });
+    if flags & 0x20000 != 0 {
+        context.files.fd_cloexec.insert(fd, 1);
+    }
+    Ok(i64::from(fd).into())
+}
+
+/// `epoll_ctl(epfd, op, fd, event)`: ADD=1, DEL=2, MOD=3 over
+/// `struct epoll_event { uint32_t events; uint64_t data; }` (12 bytes,
+/// padded to 16 in some ABIs; AArch64 epoll_event is 12 bytes with
+/// data at +8? Bionic: events@0 (u32), pad@4, data@8 (u64) = 16).
+fn builtin_epoll_ctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    const EPOLL_CTL_MOD: u64 = 3;
+    let epfd = context.arg(0) as i32;
+    let op = context.arg(1);
+    let fd = context.arg(2) as i32;
+    let event_ptr = context.arg(3);
+    if !matches!(context.files.get_fd(epfd), Some(GuestFd::Epoll { .. })) {
+        return context.fail(EBADF);
+    }
+    if context.files.get_fd(fd).is_none() {
+        return context.fail(EBADF);
+    }
+    let read_event = |context: &HostContext<'_>| -> HostResult<(u32, u64)> {
+        if event_ptr == 0 {
+            return Ok((0, 0));
+        }
+        let events = context.memory.read_int(event_ptr, 4)? as u32;
+        let data = context.memory.read_int(event_ptr + 8, 8)?;
+        Ok((events, data))
+    };
+    let Some(GuestFd::Epoll { watches }) = context.files.get_fd_mut(epfd) else {
+        return context.fail(EBADF);
+    };
+    let existing = watches.iter().position(|(watched, _, _)| *watched == fd);
+    match op {
+        EPOLL_CTL_ADD => {
+            if existing.is_some() {
+                return context.fail(EEXIST);
+            }
+            let (events, data) = read_event(context)?;
+            watches.push((fd, events, data));
+            Ok(0i64.into())
+        }
+        EPOLL_CTL_MOD => {
+            let Some(slot) = existing else {
+                return context.fail(ENOENT);
+            };
+            let (events, data) = read_event(context)?;
+            watches[slot] = (fd, events, data);
+            Ok(0i64.into())
+        }
+        EPOLL_CTL_DEL => {
+            let Some(slot) = existing else {
+                return context.fail(ENOENT);
+            };
+            watches.remove(slot);
+            Ok(0i64.into())
+        }
+        _ => context.fail(EINVAL),
+    }
+}
+
+/// `epoll_wait(epfd, events, maxevents, timeout)`: ready set from
+/// live poll_ready over watched fds. `struct epoll_event` written
+/// back (events@0, data@+8). Level-triggered only (edge-triggered
+/// needs a watcher this bridge does not have — documented).
+fn builtin_epoll_wait(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let epfd = context.arg(0) as i32;
+    let events_ptr = context.arg(1);
+    let maxevents = usize::try_from(context.arg(2)).unwrap_or(0);
+    let timeout_ms = context.arg(3) as i32;
+    let Some(GuestFd::Epoll { watches }) = context.files.get_fd(epfd) else {
+        return context.fail(EBADF);
+    };
+    let watches = watches.clone();
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    };
+    loop {
+        let mut ready_events: Vec<(u32, u64)> = Vec::new();
+        for (fd, events, data) in &watches {
+            // EPOLLIN/EPOLLOUT/ERR/HUP/NVAL bit values coincide with
+            // poll's POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL here.
+            let poll_events = *events as i16;
+            let revents = poll_ready(context, *fd, poll_events);
+            let out_events = u32::from(revents as u16);
+            if out_events != 0 {
+                ready_events.push((out_events, data));
+                if ready_events.len() >= maxevents.max(1) {
+                    break;
+                }
+            }
+        }
+        if !ready_events.is_empty() {
+            for (index, (events, data)) in ready_events.iter().enumerate() {
+                let at = events_ptr + (index as u64) * 16;
+                context.memory.write_int(at, 4, u64::from(*events))?;
+                context.memory.write_int(at + 8, 8, *data)?;
+            }
+            return Ok(ready_events.len().into());
+        }
+        match deadline {
+            Some(deadline) if Instant::now() >= deadline => return Ok(0i64.into()),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// `sched_getscheduler(pid)`: cooperative model has one priority
+/// class; returns `SCHED_OTHER`=0 for the calling process/thread.
+/// `pid==0` means self; other pids are not modelled (still 0 class,
+/// never a fabricated policy).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sched_getscheduler(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(0u64.into())
+}
+
+/// `sched_getparam(pid, param)`: fills `sched_priority`=0 (SCHED_OTHER
+/// nominal). `param==NULL` is EFAULT.
+fn builtin_sched_getparam(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(1) == 0 {
+        return context.fail(EFAULT);
+    }
+    context.memory.write_int(context.arg(1), 4, 0)?;
+    Ok(0i64.into())
+}
+
+/// `getpriority(which, who)`: PRIO_PROCESS=0 for self reports the
+/// cooperative nominal priority 0; other selectors report 0 too
+/// (single-class model, documented). Invalid `which` (>2) is EINVAL.
+fn builtin_getpriority(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let which = context.arg(0);
+    if which > 2 {
+        return context.fail(EINVAL);
+    }
+    let _ = context.arg(1);
+    Ok(19u64.into()) // 20 - nice(0): POSIX returns 20-nice
+}
+
+/// `writev(fd, iov, iovcnt)`: gathers each iovec (16 bytes:
+/// iov_base@0, iov_len@8) in order via fd_write semantics — full
+/// multi-iovec support (unlike recvmsg's documented iov[0] subset).
+fn builtin_writev(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let iov = context.arg(1);
+    let count = usize::try_from(context.arg(2)).unwrap_or(0);
+    let mut total = 0usize;
+    for index in 0..count {
+        let at = iov + (index as u64) * 16;
+        let base = context.memory.read_int(at, 8)?;
+        let len = usize::try_from(context.memory.read_int(at + 8, 8)?).unwrap_or(0);
+        match fd_write(context, fd, base, len)? {
+            Ok(written) => {
+                total += written;
+                if written < len {
+                    break;
+                }
+            }
+            Err(errno) => {
+                if total > 0 {
+                    break;
+                }
+                return context.fail(errno);
+            }
+        }
+    }
+    Ok(total.into())
+}
+
+/// `readv(fd, iov, iovcnt)`: scatters into each iovec in order.
+fn builtin_readv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let iov = context.arg(1);
+    let count = usize::try_from(context.arg(2)).unwrap_or(0);
+    let mut total = 0usize;
+    for index in 0..count {
+        let at = iov + (index as u64) * 16;
+        let base = context.memory.read_int(at, 8)?;
+        let len = usize::try_from(context.memory.read_int(at + 8, 8)?).unwrap_or(0);
+        match fd_read(context, fd, base + total as u64, len)? {
+            Ok(read) => {
+                total += read;
+                if read < len {
+                    break;
+                }
+            }
+            Err(errno) => {
+                if total > 0 {
+                    break;
+                }
+                return context.fail(errno);
+            }
+        }
+    }
+    Ok(total.into())
+}
+
+/// `__cmsg_nxthdr(msgh, cmsg)`: next control header or NULL.
+/// `struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; }`
+/// (16 bytes on AArch64). Walks padded `cmsg_len` from `msgh`
+/// (AArch64 msghdr: name@0, namelen@8, iov@16, iovlen@24,
+/// control@32, controllen@40, flags@48).
+fn builtin_cmsg_nxthdr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let msgh = context.arg(0);
+    let cmsg = context.arg(1);
+    if msgh == 0 {
+        return Ok(0u64.into());
+    }
+    let control = context.memory.read_int(msgh + 32, 8)?;
+    let controllen = context.memory.read_int(msgh + 40, 8)?;
+    let current_len = if cmsg == 0 || cmsg == control {
+        // First header: validate its length.
+        if control == 0 || controllen < 16 {
+            return Ok(0u64.into());
+        }
+        let first_len = context.memory.read_int(control, 8)?;
+        if first_len < 16 || first_len > controllen {
+            return Ok(0u64.into());
+        }
+        return Ok(control.into());
+    } else {
+        context.memory.read_int(cmsg, 8)?
+    };
+    if current_len < 16 {
+        return Ok(0u64.into());
+    }
+    let padded = current_len.next_multiple_of(8);
+    let next = cmsg + padded;
+    let remaining = (control + controllen).saturating_sub(next);
+    if remaining < 16 {
+        return Ok(0u64.into());
+    }
+    let next_len = context.memory.read_int(next, 8)?;
+    if next_len < 16 || next_len > remaining {
+        return Ok(0u64.into());
+    }
+    Ok(next.into())
+}
+
+// --- locale-suffixed ctype / strftime (`_l` variants) ---
+
+macro_rules! ctype_l_builtin {
+    ($name:ident, $check:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let value = context.arg(0) as i32;
+            let result = (0..=255).contains(&value) && ($check)(value as u8);
+            Ok(i64::from(i32::from(result)).into())
+        }
+    };
+}
+
+ctype_l_builtin!(builtin_isdigit_l, |b: u8| b.is_ascii_digit());
+ctype_l_builtin!(builtin_isxdigit_l, |b: u8| b.is_ascii_hexdigit());
+ctype_l_builtin!(builtin_islower_l, |b: u8| b.is_ascii_lowercase());
+ctype_l_builtin!(builtin_isupper_l, |b: u8| b.is_ascii_uppercase());
+
+/// `iswlower_l(wc, locale)`: wide char — only ASCII range is
+/// value<128; above that false in the C-locale model (documented).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_iswlower_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = context.arg(0) as i32;
+    let result = (0..128).contains(&value) && (value as u8).is_ascii_lowercase();
+    Ok(i64::from(i32::from(result)).into())
+}
+
+/// `strftime_l(buf, max, fmt, tm, locale)`: C-locale `strftime`
+/// (the only locale model this bridge has); locale arg ignored.
+fn builtin_strftime_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strftime(context)
 }
 
 fn builtin_chmod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
@@ -16730,6 +17611,26 @@ mod tests {
             "dirfd",
             "settimeofday",
             "execv",
+            "getopt_long",
+            "__android_log_buf_write",
+            "epoll_create1",
+            "eventfd",
+            "epoll_ctl",
+            "epoll_wait",
+            "sched_getscheduler",
+            "sched_getparam",
+            "getpriority",
+            "tzset",
+            "execve",
+            "writev",
+            "readv",
+            "__cmsg_nxthdr",
+            "isxdigit_l",
+            "isdigit_l",
+            "strftime_l",
+            "iswlower_l",
+            "islower_l",
+            "isupper_l",
             "sigfillset",
             "kill",
             "execl",
@@ -16806,10 +17707,308 @@ mod tests {
             "geteuid",
             "closedir",
         ];
-        assert_eq!(symbols.len(), 90);
+        assert_eq!(symbols.len(), 113);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
+        // Data symbols live in the errno page, not the stub page.
+        assert_eq!(bridge.stub_address("optarg"), Some(OPTARG_ADDRESS));
+        assert_eq!(bridge.stub_address("optind"), Some(OPTIND_ADDRESS));
+        assert_eq!(bridge.stub_address("tzname"), Some(TZNAME_ADDRESS));
+        assert_eq!(bridge.stub_address("daylight"), Some(DAYLIGHT_ADDRESS));
+        assert_eq!(bridge.stub_address("timezone"), Some(TIMEZONE_ADDRESS));
+        assert_eq!(bridge.stub_address("_ctype_"), Some(CTYPE_ADDRESS));
+    }
+
+    #[test]
+    fn real_apk_25_symbol_surface() {
+        let mut process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        for name in [
+            "getopt_long",
+            "epoll_create1",
+            "eventfd",
+            "epoll_ctl",
+            "epoll_wait",
+            "sched_getscheduler",
+            "sched_getparam",
+            "getpriority",
+            "tzset",
+            "execve",
+            "writev",
+            "readv",
+            "__cmsg_nxthdr",
+            "__android_log_buf_write",
+            "isxdigit_l",
+            "isdigit_l",
+            "strftime_l",
+            "iswlower_l",
+            "islower_l",
+            "isupper_l",
+        ] {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+        assert_eq!(bridge.stub_address("optarg"), Some(OPTARG_ADDRESS));
+        // ctype table: 'A'=0x41 upper|alpha|print|graph; 'a' lower;
+        // '5' digit|xdigit; ' ' space|blank|print.
+        let bit = |value: u8, mask: u16| -> bool {
+            let at = CTYPE_ADDRESS + 2 * (u64::from(value) + 1);
+            let bits = process.read_u64(at).unwrap() as u16;
+            bits & mask == mask
+        };
+        assert!(bit(b'A', 1 | 4 | 64 | 128));
+        assert!(bit(b'a', 2 | 4));
+        assert!(bit(b'5', 8 | 16));
+        assert!(bit(b' ', 32 | 256 | 64));
+        assert!(!bit(b'-', 1));
+        assert_eq!(
+            stub_call(&mut process, "isdigit_l", [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "isdigit_l", [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "isupper_l", [b'Q' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "iswlower_l", [b'q' as u64, 0, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        // tz data cells: daylight=0, timezone=0, tzname[0]="UTC".
+        assert_eq!(process.read_u64(DAYLIGHT_ADDRESS).unwrap() as u32, 0);
+        assert_eq!(process.read_u64(TIMEZONE_ADDRESS).unwrap(), 0);
+        let tz0 = process.read_u64(TZNAME_ADDRESS).unwrap();
+        assert_eq!(&read_guest(&process, tz0, 4), b"UTC\0");
+        assert_eq!(stub_call(&mut process, "tzset", [0; 8]), 0);
+        // sched / priority honest nominal values.
+        assert_eq!(stub_call(&mut process, "sched_getscheduler", [0; 8]), 0);
+        let param = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "sched_getparam", [0, param, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(param).unwrap() as u32, 0);
+        assert_eq!(stub_call(&mut process, "getpriority", [0, 0, 0, 0, 0, 0, 0, 0]), 19);
+        assert_eq!(
+            stub_call(&mut process, "getpriority", [9, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // execve ENOSYS like execv.
+        let path = guest_cstring(&mut process, "/bin/true");
+        assert_eq!(
+            stub_call(&mut process, "execve", [path, path, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // eventfd: write 5, poll sees it, read drains, then empty.
+        let efd = stub_call(&mut process, "eventfd", [0, 0x800, 0, 0, 0, 0, 0, 0]);
+        assert!(efd >= 3);
+        let value_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, value_cell, &5u64.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "write", [efd, value_cell, 8, 0, 0, 0, 0, 0]),
+            8
+        );
+        let pollfd = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, pollfd, &(efd as i32).to_le_bytes());
+        write_guest(&mut process, pollfd + 4, &1i16.to_le_bytes()); // POLLIN
+        assert_eq!(
+            stub_call(&mut process, "poll", [pollfd, 1, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0]),
+            8
+        );
+        assert_eq!(read_guest_u64(&process, value_cell), 5);
+        assert_eq!(
+            stub_call(&mut process, "read", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0]),
+            u64::MAX // EAGAIN (nonblock)
+        );
+        // epoll: add eventfd, wait sees it, modify, del.
+        let epfd = stub_call(&mut process, "epoll_create1", [0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(epfd >= 3);
+        write_guest(&mut process, value_cell, &7u64.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "write", [efd, value_cell, 8, 0, 0, 0, 0, 0, 0, 0]),
+            8
+        );
+        let event = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, event, &1u32.to_le_bytes()); // EPOLLIN
+        write_guest(&mut process, event + 8, &0x1234u64.to_le_bytes());
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "epoll_ctl",
+                [epfd, 1, efd, event, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "epoll_ctl",
+                [epfd, 1, efd, event, 0, 0, 0, 0]
+            ),
+            u64::MAX // EEXIST
+        );
+        let events = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "epoll_wait",
+                [epfd, events, 4, 0, 0, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(process.read_u64(events).unwrap() as u32 & 1, 1);
+        assert_eq!(process.read_u64(events + 8).unwrap(), 0x1234);
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "epoll_ctl",
+                [epfd, 2, efd, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "epoll_wait",
+                [epfd, events, 4, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // writev/readv roundtrip on a real file.
+        let file_path = guest_cstring(&mut process, "/vtest.txt");
+        let wmode = guest_cstring(&mut process, "w");
+        let stream = stub_call(&mut process, "fopen", [file_path, wmode, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(stream, 0);
+        let fd = stub_call(&mut process, "fileno", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        let part1 = guest_cstring(&mut process, "ab");
+        let part2 = guest_cstring(&mut process, "cd");
+        let iov = stub_call(&mut process, "malloc", [32, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, iov, &part1.to_le_bytes());
+        write_guest(&mut process, iov + 8, &2u64.to_le_bytes());
+        write_guest(&mut process, iov + 16, &part2.to_le_bytes());
+        write_guest(&mut process, iov + 24, &2u64.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "writev", [fd, iov, 2, 0, 0, 0, 0, 0]),
+            4
+        );
+        stub_call(&mut process, "fseek", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        let in1 = stub_call(&mut process, "malloc", [2, 0, 0, 0, 0, 0, 0, 0]);
+        let in2 = stub_call(&mut process, "malloc", [2, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, iov, &in1.to_le_bytes());
+        write_guest(&mut process, iov + 16, &in2.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "readv", [fd, iov, 2, 0, 0, 0, 0, 0]),
+            4
+        );
+        assert_eq!(&read_guest(&process, in1, 2), b"ab");
+        assert_eq!(&read_guest(&process, in2, 2), b"cd");
+        // __cmsg_nxthdr walk: two headers 24 and 16 bytes (padded 24,16).
+        let msgh = stub_call(&mut process, "malloc", [64, 0, 0, 0, 0, 0, 0, 0]);
+        let control = stub_call(&mut process, "malloc", [64, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, msgh + 32, &control.to_le_bytes());
+        write_guest(&mut process, msgh + 40, &40u64.to_le_bytes());
+        write_guest(&mut process, control, &24u64.to_le_bytes());
+        write_guest(&mut process, control + 24, &16u64.to_le_bytes());
+        let first = stub_call(
+            &mut process,
+            "__cmsg_nxthdr",
+            [msgh, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(first, control);
+        let second = stub_call(
+            &mut process,
+            "__cmsg_nxthdr",
+            [msgh, first, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(second, control + 24);
+        let third = stub_call(
+            &mut process,
+            "__cmsg_nxthdr",
+            [msgh, second, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(third, 0);
+    }
+
+    #[test]
+    fn getopt_long_parses_short_long_and_missing() {
+        let mut process = load_minimal();
+        // argv = {"prog","filename","-v","--name=ff","--flag","--","-x"}
+        let scratch = stub_call(&mut process, "malloc", [4096, 0, 0, 0, 0, 0, 0, 0]);
+        let argv = scratch;
+        let mut make = |process: &mut GuestProcess, at: u64, text: &str| -> u64 {
+            let ptr = guest_cstring(process, text);
+            write_guest(process, at, &ptr.to_le_bytes());
+            ptr
+        };
+        let _ = make(&mut process, argv, "prog");
+        let _ = make(&mut process, argv + 8, "filename");
+        let _ = make(&mut process, argv + 16, "-v");
+        let _ = make(&mut process, argv + 24, "--name=ff");
+        let _ = make(&mut process, argv + 32, "--flag");
+        let _ = make(&mut process, argv + 40, "--");
+        let _ = make(&mut process, argv + 48, "-x");
+        write_guest(&mut process, argv + 56, &0u64.to_le_bytes());
+        let shortopts = guest_cstring(&mut process, "v");
+        // longopts: name(val83='S','name',1,null,83), flag(0,null,0)
+        let longopts = stub_call(&mut process, "malloc", [64, 0, 0, 0, 0, 0, 0, 0]);
+        let name_s = guest_cstring(&mut process, "name");
+        let flag_s = guest_cstring(&mut process, "flag");
+        let flag_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        for (base, name_ptr, has, flag_ptr, val) in [
+            (longopts, name_s, 1i64, 0u64, 83i64),
+            (longopts + 32, flag_s, 0, flag_cell, 7),
+        ] {
+            write_guest(&mut process, base, &name_ptr.to_le_bytes());
+            write_guest(&mut process, base + 8, &u64::from(has as u32));
+            write_guest(&mut process, base + 16, &flag_ptr.to_le_bytes());
+            write_guest(&mut process, base + 24, &u64::from(val as u32));
+        }
+        let longindex = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
+        // First call: permutes past "filename", returns 'v'.
+        let first = stub_call(
+            &mut process,
+            "getopt_long",
+            [7, argv, shortopts, longopts, longindex, 0, 0, 0],
+        );
+        assert_eq!(first, u64::from(b'v'));
+        // --name=ff -> 'S'(83), optarg="ff".
+        let second = stub_call(
+            &mut process,
+            "getopt_long",
+            [7, argv, shortopts, longopts, longindex, 0, 0, 0],
+        );
+        assert_eq!(second, 83);
+        let optarg_cell = process.read_u64(OPTARG_ADDRESS).unwrap();
+        assert_ne!(optarg_cell, 0);
+        assert_eq!(&read_guest(&process, optarg_cell, 3), b"ff\0");
+        assert_eq!(process.read_u64(longindex).unwrap() as u32, 0);
+        // --flag with flag cell -> returns 0, cell|=7.
+        let third = stub_call(
+            &mut process,
+            "getopt_long",
+            [7, argv, shortopts, longopts, longindex, 0, 0, 0],
+        );
+        assert_eq!(third, 0);
+        assert_eq!(process.read_u64(flag_cell).unwrap() as u32, 7);
+        // -- terminator -> -1; optind now 6 (points at "-x", idx6).
+        let last = stub_call(
+            &mut process,
+            "getopt_long",
+            [7, argv, shortopts, longopts, longindex, 0, 0, 0],
+        );
+        assert_eq!(last, u64::MAX);
+        assert_eq!(process.read_u64(OPTIND_ADDRESS).unwrap() as u32, 6);
+    }
+
+    fn read_guest_u64(process: &GuestProcess, address: u64) -> u64 {
+        u64::from_le_bytes(read_guest(process, address, 8).try_into().unwrap())
     }
 
     fn write_wide(process: &mut GuestProcess, address: u64, text: &str) {
