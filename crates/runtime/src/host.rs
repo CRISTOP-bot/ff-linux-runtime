@@ -4545,7 +4545,7 @@ fn fd_write(
         if add == u64::MAX {
             return Ok(Err(EINVAL));
         }
-    if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
+        if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
             match value.checked_add(add) {
                 Some(sum) => *value = sum,
                 None => *value = u64::MAX,
@@ -9809,7 +9809,6 @@ fn builtin_iswlower_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 fn builtin_strftime_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     builtin_strftime(context)
 }
-
 
 // --- capa 21 simbolos: pipe/mremap/fchmod/fchown + odds y ends ---
 
