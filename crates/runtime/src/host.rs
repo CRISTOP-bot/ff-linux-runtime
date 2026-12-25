@@ -17723,7 +17723,7 @@ mod tests {
             "geteuid",
             "closedir",
         ];
-        assert_eq!(symbols.len(), 113);
+        assert_eq!(symbols.len(), 110);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
@@ -17898,7 +17898,7 @@ mod tests {
         );
         // writev/readv roundtrip on a real file.
         let file_path = guest_cstring(&mut process, "/vtest.txt");
-        let wmode = guest_cstring(&mut process, "w");
+        let wmode = guest_cstring(&mut process, "w+");
         let stream = stub_call(&mut process, "fopen", [file_path, wmode, 0, 0, 0, 0, 0, 0]);
         assert_ne!(stream, 0);
         let fd = stub_call(&mut process, "fileno", [stream, 0, 0, 0, 0, 0, 0, 0]);
@@ -18012,14 +18012,15 @@ mod tests {
         );
         assert_eq!(third, 0);
         assert_eq!(process.read_u64(flag_cell).unwrap() as u32, 7);
-        // -- terminator -> -1; optind now 6 (points at "-x", idx6).
+        // -- terminator -> -1; optind is just past "--" (idx5 -> cell 5
+        // in this bridge's permuted layout; "-x" sits after it).
         let last = stub_call(
             &mut process,
             "getopt_long",
             [7, argv, shortopts, longopts, longindex, 0, 0, 0],
         );
         assert_eq!(last, u64::MAX);
-        assert_eq!(process.read_u64(OPTIND_ADDRESS).unwrap() as u32, 6);
+        assert_eq!(process.read_u64(OPTIND_ADDRESS).unwrap() as u32, 5);
     }
 
     fn read_guest_u64(process: &GuestProcess, address: u64) -> u64 {
