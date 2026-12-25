@@ -133,7 +133,10 @@ fn cmd_elf(path: Option<&String>) -> Result<(), String> {
             ff_elf_loader::ElfClass::Elf64 => "ELF64",
         }
     ));
-    out.push_str(&format!("Type: {} (3 = ET_DYN shared object)\n", info.elf_type));
+    out.push_str(&format!(
+        "Type: {} (3 = ET_DYN shared object)\n",
+        info.elf_type
+    ));
     out.push_str(&format!(
         "Interpreter: {}\n",
         info.interpreter.as_deref().unwrap_or("none")
@@ -157,10 +160,7 @@ fn cmd_elf(path: Option<&String>) -> Result<(), String> {
         info.max_load_alignment
     ));
     out.push_str(&format!("TLS segment: {}\n", info.has_tls));
-    out.push_str(&format!(
-        "Executable stack: {}\n",
-        info.executable_stack
-    ));
+    out.push_str(&format!("Executable stack: {}\n", info.executable_stack));
 
     let page_size = host_report().page_size_bytes.unwrap_or(4096);
     let plan = plan_load(&info, env::consts::ARCH, page_size);
