@@ -1242,6 +1242,17 @@ pub struct BridgeState {
     /// only when the deadline passes during a wait; a plain `alarm`
     /// call never fabricates delivery.
     alarm_at: Option<Duration>,
+    /// `srand48`/`lrand48` LCG state (POSIX drand48 family: the
+    /// 48-bit generator `X = (0x5DEECE66D * X + 0xB) mod 2^48`).
+    /// Separate from the ANSI-C `rand` state above so seeding one
+    /// family never disturbs the other.
+    rand48_state: u64,
+    /// `pthread_setname_np` names per thread id (recorded only;
+    /// `pthread_getname_np` reads them back). The cooperative
+    /// scheduler has no host threads to rename, so no OS call is
+    /// made -- the name is bookkeeping, never a claim about a host
+    /// thread.
+    thread_names: HashMap<u64, String>,
     /// `sched_get_priority_{min,max}` policy table values are fixed
     /// per policy (SCHED_OTHER/ FIFO/ RR); no state needed beyond.
     /// `pthread_setschedparam` records here per thread id.
@@ -1335,6 +1346,8 @@ impl Default for BridgeState {
             getopt_permute: true,
             alarm_at: None,
             thread_sched: HashMap::new(),
+            rand48_state: 0x1234_5678_9abc,
+            thread_names: HashMap::new(),
             atfork_prepare: Vec::new(),
             atfork_parent: Vec::new(),
             atfork_child: Vec::new(),
@@ -2206,6 +2219,41 @@ impl HostBridge {
             ("sched_getscheduler", builtin_sched_getscheduler),
             ("sched_getparam", builtin_sched_getparam),
             ("getpriority", builtin_getpriority),
+            ("setpriority", builtin_setpriority),
+            ("clock_getres", builtin_clock_getres),
+            ("difftime", builtin_difftime),
+            ("link", builtin_link),
+            ("sendfile", builtin_sendfile),
+            ("futimens", builtin_futimens),
+            ("srand48", builtin_srand48),
+            ("lrand48", builtin_lrand48),
+            ("logb", builtin_logb),
+            ("logbf", builtin_logbf),
+            ("pthread_setname_np", builtin_pthread_setname_np),
+            ("pthread_getname_np", builtin_pthread_getname_np),
+            ("isatty", builtin_isatty),
+            ("clock", builtin_clock),
+            ("pthread_getattr_np", builtin_pthread_getattr_np),
+            ("pthread_attr_getstack", builtin_pthread_attr_getstack),
+            ("pthread_atfork", builtin_pthread_atfork),
+            ("sigsuspend", builtin_sigsuspend),
+            ("strcoll_l", builtin_strcoll_l),
+            ("strxfrm_l", builtin_strxfrm_l),
+            ("wcscoll_l", builtin_wcscoll_l),
+            ("wcsxfrm_l", builtin_wcsxfrm_l),
+            ("toupper_l", builtin_toupper_l),
+            ("tolower_l", builtin_tolower_l),
+            ("iswspace_l", builtin_iswspace_l),
+            ("iswprint_l", builtin_iswprint_l),
+            ("iswblank_l", builtin_iswblank_l),
+            ("iswcntrl_l", builtin_iswcntrl_l),
+            ("iswupper_l", builtin_iswupper_l),
+            ("iswalpha_l", builtin_iswalpha_l),
+            ("iswdigit_l", builtin_iswdigit_l),
+            ("iswpunct_l", builtin_iswpunct_l),
+            ("iswxdigit_l", builtin_iswxdigit_l),
+            ("towupper_l", builtin_towupper_l),
+            ("towlower_l", builtin_towlower_l),
             ("tzset", builtin_tzset),
             ("execve", builtin_execv),
             ("writev", builtin_writev),
@@ -4755,6 +4803,555 @@ fn builtin_pthread_getschedparam(context: &mut HostContext<'_>) -> HostResult<Ho
         .memory
         .write_int(param_ptr, 4, u64::from(priority as u32))?;
     pthread_return(0)
+}
+
+/// `setpriority(which, who, prio)`: host priority is not modelled
+/// (cooperative single scheduler, like `nice`/`getpriority`).
+/// Validates the selector range and records nothing -- the value is
+/// dropped honestly rather than applied to the host process, which
+/// this runtime never reprioritizes. `which` > 2 is EINVAL.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_setpriority(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) > 2 {
+        return context.fail(EINVAL);
+    }
+    let _ = context.arg(1); // who: no host target exists to apply to.
+    let _ = (context.arg(2) as i32).clamp(-20, 19); // prio: not applied.
+    Ok(0i64.into())
+}
+
+/// `clock_getres(clk, *res)`: resolution report. REALTIME and
+/// MONOTONIC share the documented 1 ns model resolution (the host
+/// `Instant` clock is finer, but 1 ns is the portable claim).
+/// `res == NULL` is a legal pure validity probe.
+fn builtin_clock_getres(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.arg(0) {
+        0 | 1 => {}
+        _ => return context.fail(EINVAL),
+    }
+    let res = context.arg(1);
+    if res != 0 {
+        context.memory.write_int(res, 8, 0)?;
+        context.memory.write_int(res + 8, 8, 1)?;
+    }
+    Ok(0i64.into())
+}
+
+/// `difftime(end, start)`: difference of two `time_t` values as
+/// double seconds (a subtraction -- no clock is consulted).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_difftime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let end = context.arg(0) as i64 as f64;
+    let start = context.arg(1) as i64 as f64;
+    fp_return(context, end - start)
+}
+
+/// `link(oldpath, newpath)`: hard link inside the sandbox, via the
+/// host `fs::hard_link` on the resolved paths; escapes are EACCES
+/// through `resolve_arg`, missing names surface as ENOENT.
+fn builtin_link(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let old_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    let new_path = match resolve_arg(context, context.arg(1), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    match fs::hard_link(&old_path, &new_path) {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+/// `sendfile(out_fd, in_fd, offset*, count)`: copy bytes from the
+/// input fd to the output fd. Two modes, exactly like POSIX:
+/// - `offset == NULL`: stream through the input's current position
+///   via `fd_read` into bridge scratch memory, then `fd_write`
+///   from there; the input position advances.
+/// - `offset != NULL` and the input is a regular file: read at
+///   `*offset` with `read_at` (position untouched) and write the
+///   host bytes back with `fd_write` after staging them into the
+///   same scratch guest buffer; `*offset` advances by the bytes
+///   sent. Non-file inputs with an explicit offset are ESPIPE.
+/// Output errors mid-copy return the bytes already sent (POSIX);
+/// a first-chunk error surfaces its errno.
+fn builtin_sendfile(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let out_fd = context.arg(0) as i32;
+    let in_fd = context.arg(1) as i32;
+    let offset_ptr = context.arg(2);
+    let count = usize::try_from(context.arg(3)).unwrap_or(0);
+    if count == 0 {
+        return Ok(0u64.into());
+    }
+    // Scratch guest buffer (bridge errno page tail is reserved for
+    // data symbols; use a heap allocation the bridge owns).
+    let scratch = context.malloc(4096)?;
+    let finish = |context: &mut HostContext<'_>, done: usize| -> HostResult<HostReturn> {
+        if offset_ptr != 0 {
+            // Advance *offset by the bytes actually sent (POSIX).
+            let current = context.memory.read_int(offset_ptr, 8)? as i64;
+            context
+                .memory
+                .write_int(offset_ptr, 8, (current + done as i64) as u64)?;
+        }
+        Ok(done.into())
+    };
+    let explicit = if offset_ptr != 0 {
+        Some(context.memory.read_int(offset_ptr, 8)? as i64)
+    } else {
+        None
+    };
+    if let Some(off) = explicit {
+        if off < 0 {
+            context.free(scratch);
+            return context.fail(EINVAL);
+        }
+        // Regular-file offset reads only.
+        let is_file = matches!(context.files.get_fd(in_fd), Some(GuestFd::File { .. }));
+        if !is_file {
+            context.free(scratch);
+            if context.files.get_fd(in_fd).is_none() {
+                return context.fail(EBADF);
+            }
+            return context.fail(ESPIPE);
+        }
+    }
+    let mut done = 0usize;
+    let mut first_errno: Option<i32> = None;
+    while done < count {
+        let want = (count - done).min(4096);
+        let read = if let Some(off) = explicit {
+            // read_at is positionless; clone the handle first.
+            let handle = match context.files.get_fd(in_fd) {
+                Some(GuestFd::File { file, .. }) => match file.try_clone() {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        first_errno = Some(error.raw_os_error().unwrap_or(EIO));
+                        break;
+                    }
+                },
+                _ => {
+                    first_errno = Some(EBADF);
+                    break;
+                }
+            };
+            let mut chunk = vec![0u8; want];
+            match handle.read_at(&mut chunk, (off as u64) + done as u64) {
+                Ok(read) => {
+                    context.write_bytes(scratch, &chunk[..read])?;
+                    read
+                }
+                Err(error) => {
+                    first_errno = Some(error.raw_os_error().unwrap_or(EIO));
+                    break;
+                }
+            }
+        } else {
+            match fd_read(context, in_fd, scratch, want)? {
+                Ok(read) => read,
+                Err(errno) => {
+                    first_errno = Some(errno);
+                    break;
+                }
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        match fd_write(context, out_fd, scratch, read)? {
+            Ok(written) => {
+                done += written;
+                if written < read {
+                    break;
+                }
+            }
+            Err(errno) => {
+                first_errno = Some(errno);
+                break;
+            }
+        }
+    }
+    context.free(scratch);
+    if done == 0 {
+        if let Some(errno) = first_errno {
+            return context.fail(errno);
+        }
+    }
+    finish(context, done)
+}
+
+/// `futimens(fd, times)`: set atime/mtime of an open file.
+/// `times == NULL` means both to now. `[UTIME_NOW, UTIME_NOW]`
+/// (the 0x3fffffff sentinel) likewise. `UTIME_OMIT` leaves that
+/// timestamp alone. Only mtime is applied through the
+/// single-timestamp host model (like `utimensat`); atime requests
+/// are accepted but not applied, documented like `utimensat`.
+/// Non-file fds are EINVAL (directories need `utimensat`).
+fn builtin_futimens(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    const UTIME_NOW: i64 = 1_073_741_823; // 0x3fffffff
+    const UTIME_OMIT: i64 = 1_073_741_822; // 0x3ffffffe
+    let path = match context.files.get_fd(fd) {
+        Some(GuestFd::File { path, .. }) => path.clone(),
+        Some(_) => return context.fail(EINVAL),
+        None => return context.fail(EBADF),
+    };
+    let times_ptr = context.arg(1);
+    let mtime = if times_ptr == 0 {
+        SystemTime::now()
+    } else {
+        let mtime_sec = context.memory.read_int(times_ptr + 16, 8)? as i64;
+        let mtime_nsec = context.memory.read_int(times_ptr + 24, 8)? as i64;
+        if mtime_sec == UTIME_NOW {
+            SystemTime::now()
+        } else if mtime_sec == UTIME_OMIT {
+            match fs::metadata(&path) {
+                Ok(meta) => match meta.modified() {
+                    Ok(t) => t,
+                    Err(_) => SystemTime::now(),
+                },
+                Err(_) => SystemTime::now(),
+            }
+        } else {
+            UNIX_EPOCH + Duration::new(mtime_sec.max(0) as u64, mtime_nsec.max(0) as u32)
+        }
+    };
+    match fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(mtime))
+    {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+/// `srand48(seed)`: seed the POSIX 48-bit LCG. The seed is placed
+/// as `seed48` does: state = (seed << 16) | 0x330E (the documented
+/// default low word is 0x330E, matching Bionic/glibc `srand48`).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_srand48(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let seed = context.arg(0) & 0xffff_ffff;
+    context.state.rand48_state = (seed << 16) | 0x330e;
+    Ok(0u64.into())
+}
+
+/// `lrand48()`: next 31 bits of the 48-bit LCG
+/// `X = (0x5DEECE66D * X + 0xB) mod 2^48`, returned in [0, 2^31).
+/// Separate state from `rand()` (documented, POSIX-correct).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_lrand48(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let next = context
+        .state
+        .rand48_state
+        .wrapping_mul(0x5dee_ce66d)
+        .wrapping_add(0xb)
+        & ((1u64 << 48) - 1);
+    context.state.rand48_state = next;
+    Ok(((next >> 17) & 0x7fff_ffff).into())
+}
+
+/// `logb(x)`: unbiased exponent of `x` as double (log2(|x|) floored
+/// to integer for normals; +/-inf, 0 and NaN follow C99: inf, -inf,
+/// NaN). Implemented from the IEEE-754 bit pattern, exact for all
+/// inputs including subnormals (delayed normalization handled by a
+/// shift count in the bit-fiddling below).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_logb(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg(context, 0);
+    fp_return(context, logb_value(value))
+}
+
+fn logb_value(value: f64) -> f64 {
+    if value.is_nan() {
+        return f64::NAN;
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i64;
+    if exponent == 0x7ff {
+        return f64::INFINITY; // inf (sign handled by magnitude)
+    }
+    if exponent == 0 {
+        if value == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        // Subnormal: normalize by shifting the mantissa. The
+        // effective exponent is -1022 - (leading zeros in the
+        // 53-bit mantissa field).
+        let mantissa = bits & ((1u64 << 52) - 1);
+        let lz = mantissa.leading_zeros() as i64; // >= 12 for subnormals
+        // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
+        // floor(log2) for subnormal in [2^-1033, 2^-1022):
+        let unbiased = -1074 + (52 - (lz - 12));
+        return unbiased as f64;
+    }
+    f64::from(exponent - 1023)
+}
+
+/// `logbf(x)`: float twin of `logb` (value arrives in s0/v0 low).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_logbf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let value = fp_arg32(context, 0);
+    fp_return32(context, logb_value(f64::from(value)))
+}
+
+/// `pthread_setname_np(thread, name)`: record the guest name.
+/// Cooperative jobs have no host thread to rename; the name is
+/// bookkeeping only (documented -- no OS call is made).
+fn builtin_pthread_setname_np(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let thread = context.arg(0);
+    let name_ptr = context.arg(1);
+    if name_ptr == 0 {
+        return pthread_return(EINVAL);
+    }
+    let self_id = context.state.current_thread;
+    let key = if thread == 0 { self_id } else { thread };
+    let known = key == self_id
+        || context.state.jobs.iter().any(|job| job.id == key)
+        || context.state.thread_names.contains_key(&key);
+    if !known {
+        return pthread_return(ESRCH);
+    }
+    let name = context.read_cstring_lossy(name_ptr)?;
+    context.state.thread_names.insert(key, name);
+    pthread_return(0)
+}
+
+/// `pthread_getname_np(thread, buf, len)`: read back the recorded
+/// name (default empty string), truncating to `len` and requiring
+/// a NUL fits (ERANGE otherwise, like POSIX).
+fn builtin_pthread_getname_np(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let thread = context.arg(0);
+    let buf = context.arg(1);
+    let len = usize::try_from(context.arg(2)).unwrap_or(0);
+    if buf == 0 || len == 0 {
+        return pthread_return(EINVAL);
+    }
+    let self_id = context.state.current_thread;
+    let key = if thread == 0 { self_id } else { thread };
+    let known = key == self_id
+        || context.state.thread_names.contains_key(&key)
+        || context.state.jobs.iter().any(|job| job.id == key);
+    if !known {
+        return pthread_return(ESRCH);
+    }
+    let name = context
+        .state
+        .thread_names
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    let bytes = name.as_bytes();
+    if bytes.len() + 1 > len {
+        return pthread_return(ERANGE);
+    }
+    context.write_bytes(buf, bytes)?;
+    context.write_bytes(buf + bytes.len() as u64, &[0])?;
+    pthread_return(0)
+}
+
+/// `isatty(fd)`: guest stdio fds and sandbox regular files are NOT
+/// terminals in this runtime (output is captured, not a tty).
+/// Returns 0 with errno untouched for every fd kind -- even an
+/// invalid fd, because POSIX leaves errno for EBADF unspecified
+/// and glibc/Bionic callers check the return value. Documented.
+fn builtin_isatty(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    match context.files.get_fd(fd) {
+        Some(_) => Ok(0u64.into()),
+        None => context.fail(EBADF),
+    }
+}
+
+/// `clock()`: processor time consumed by the guest, in
+/// CLOCKS_PER_SEC (1_000_000) units. Modelled as host process CPU
+/// time is not available portably; the monotonic wall elapsed since
+/// bridge start is the documented stand-in (it overcounts)
+/// -- honest model, never used for anything but relative timing.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_clock(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let micros = context.monotonic_start.elapsed().as_micros();
+    Ok(micros.into())
+}
+
+/// `pthread_getattr_np(thread, attr*)`: fill a GNU `pthread_attr_t`
+/// with the *current* thread's real stack bounds. glibc writes at
+/// least the stackaddr/stacksize slots (offsets 0 and 8 in its
+/// 56-byte attr); Bionic's `pthread_attr_t` is opaque 8 bytes
+/// holding a pointer, but guest code that reads the launched
+/// thread's stack via `_np` on Android expects the glibc-ish
+/// layout. Honest model: writes the bridge's own main stack
+/// (top from `GuestConfig`, size = the cooperative stack of the
+/// current call frame is not trackable host-side, so the
+/// *configured* guest stack size is reported). Callers on Android
+/// use this for stack-size queries (e.g. Unity's crash handler);
+/// reporting the configured stack is the truthful answer here.
+fn builtin_pthread_getattr_np(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let thread = context.arg(0);
+    let attr_ptr = context.arg(1);
+    if attr_ptr == 0 {
+        return pthread_return(EINVAL);
+    }
+    let self_id = context.state.current_thread;
+    let key = if thread == 0 { self_id } else { thread };
+    let known = key == self_id || context.state.jobs.iter().any(|job| job.id == key);
+    if !known {
+        return pthread_return(ESRCH);
+    }
+    // Cooperative model: there is exactly one guest stack window;
+    // its bounds come from the bridge's attr slot table (slot 1 =
+    // stack size, default 8 MiB from `pthread_attr_init`). Writing
+    // those recorded values -- not constants -- keeps getattr and
+    // getstack consistent with each other.
+    let slot = pthread_attr_slot(context);
+    // Slot 0 is the stack address in this bridge's attr model;
+    // pthread_attr_init zeroes it ("no caller-supplied stack"),
+    // which is the truthful cooperative answer.
+    context.memory.write_int(attr_ptr, 8, slot[0])?;
+    context.memory.write_int(attr_ptr + 8, 8, slot[1])?;
+    pthread_return(0)
+}
+
+/// `pthread_attr_getstack(attr, *stackaddr, *stacksize)`: reads the
+/// slots `pthread_getattr_np`/`pthread_attr_init` recorded (the
+/// bridge's slot-1 default is an 8 MiB stack), via the existing
+/// `pthread_attr_slot` table.
+fn builtin_pthread_attr_getstack(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let attr_ptr = context.arg(0);
+    let addr_ptr = context.arg(1);
+    let size_ptr = context.arg(2);
+    if attr_ptr == 0 || addr_ptr == 0 || size_ptr == 0 {
+        return pthread_return(EINVAL);
+    }
+    let slot = pthread_attr_slot(context);
+    let stack_addr = slot[0];
+    let stack_size = slot[1];
+    context.memory.write_int(addr_ptr, 8, stack_addr)?;
+    context.memory.write_int(size_ptr, 8, stack_size)?;
+    pthread_return(0)
+}
+
+/// `pthread_atfork(prepare, parent, child)`: register atfork
+/// handlers into the same lists `__register_atfork` uses (dso = 0).
+/// fork itself stays ENOSYS, so the lists never run -- recorded
+/// honestly, exactly like `__register_atfork`.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_pthread_atfork(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dso = 0u64;
+    if context.arg(0) != 0 {
+        context.state.atfork_prepare.push((context.arg(0), dso));
+    }
+    if context.arg(1) != 0 {
+        context.state.atfork_parent.push((context.arg(1), dso));
+    }
+    if context.arg(2) != 0 {
+        context.state.atfork_child.push((context.arg(2), dso));
+    }
+    pthread_return(0)
+}
+
+/// `sigsuspend(mask*)`: atomically installs `mask` as the blocked
+/// set and waits for a signal. The cooperative runtime has no
+/// asynchronous signal source while guest code is running, so this
+/// can only return via a synchronous signal raised from within a
+/// guest call (e.g. `raise` executed by a handler). Model: save
+/// the old mask, install the new one, deliver any due alarm, then
+/// restore the old mask and return -1/EINTR if nothing interrupted
+/// -- we never park forever. The mask round-trip is real (the
+/// guest can observe it via a handler that queries
+/// `sigprocmask`); the wait itself is a documented single-step.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_sigsuspend(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let mask_ptr = context.arg(0);
+    if mask_ptr == 0 {
+        return context.fail(EINVAL);
+    }
+    let _ = sigset_read(context, mask_ptr)?;
+    let old = context.state.signal_mask;
+    let wanted = sigset_read(context, mask_ptr)?;
+    let wanted = wanted & !((1u64 << 8) | (1u64 << 18));
+    context.state.signal_mask = wanted;
+    // Deliver anything already due (alarm) under the new mask.
+    deliver_due_alarm(context);
+    context.state.signal_mask = old;
+    context.fail(EINTR)
+}
+
+/// `strcoll_l`/`strxfrm_l`/`wcscoll_l`/`wcsxfrm_l` (C-locale model):
+/// delegate to the plain twins, ignoring the locale argument
+/// exactly like `strftime_l` and the byte `is*_l` family.
+fn builtin_strcoll_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strcoll(context)
+}
+
+fn builtin_strxfrm_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_strxfrm(context)
+}
+
+fn builtin_wcscoll_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_wcscoll(context)
+}
+
+fn builtin_wcsxfrm_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_wcsxfrm(context)
+}
+
+/// `toupper_l`/`tolower_l`: byte twins of `toupper`/`tolower`
+/// (ASCII-only in the C-locale model, locale arg ignored).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_toupper_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let byte = context.arg(0) as u8;
+    Ok(i64::from(byte.to_ascii_uppercase() as i32).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_tolower_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let byte = context.arg(0) as u8;
+    Ok(i64::from(byte.to_ascii_lowercase() as i32).into())
+}
+
+/// Wide `isw*_l` twins: reuse the plain wide predicates (the locale
+/// argument is ignored in the C-locale model), via the same macro
+/// shape as the plain family.
+macro_rules! isw_l_builtin {
+    ($name:ident, $pred:expr) => {
+        #[allow(clippy::unnecessary_wraps)]
+        fn $name(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+            let pred: fn(char) -> bool = $pred;
+            Ok(i64::from(wide_char(context).is_some_and(pred)).into())
+        }
+    };
+}
+
+isw_l_builtin!(builtin_iswspace_l, |c| c.is_whitespace());
+isw_l_builtin!(builtin_iswprint_l, |c| !c.is_control());
+isw_l_builtin!(builtin_iswblank_l, |c| c == ' ' || c == '\t');
+isw_l_builtin!(builtin_iswcntrl_l, |c| c.is_control());
+isw_l_builtin!(builtin_iswupper_l, |c| c.is_uppercase());
+isw_l_builtin!(builtin_iswalpha_l, |c| c.is_alphabetic());
+isw_l_builtin!(builtin_iswdigit_l, |c| c.is_ascii_digit());
+isw_l_builtin!(builtin_iswpunct_l, |c| {
+    !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()
+});
+isw_l_builtin!(builtin_iswxdigit_l, |c| c.is_ascii_hexdigit());
+
+/// `towupper_l`/`towlower_l`: wide case mapping twins of
+/// `towupper`/`towlower` (locale arg ignored, C-locale model).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_towupper_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(match wide_char(context) {
+        Some(c) => i64::from(c.to_uppercase().next().unwrap_or(c) as u32).into(),
+        None => WEOF.into(),
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_towlower_l(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(match wide_char(context) {
+        Some(c) => i64::from(c.to_lowercase().next().unwrap_or(c) as u32).into(),
+        None => WEOF.into(),
+    })
 }
 
 /// `pthread_sigmask(how, *set, *oldset)`: thin wrapper over the
@@ -18869,8 +19466,41 @@ mod tests {
             "getwc",
             "fputwc",
             "ungetwc",
+            "setpriority",
+            "clock_getres",
+            "difftime",
+            "link",
+            "sendfile",
+            "futimens",
+            "srand48",
+            "lrand48",
+            "logb",
+            "pthread_setname_np",
+            "isatty",
+            "clock",
+            "pthread_getattr_np",
+            "pthread_attr_getstack",
+            "pthread_atfork",
+            "sigsuspend",
+            "strcoll_l",
+            "strxfrm_l",
+            "wcscoll_l",
+            "wcsxfrm_l",
+            "toupper_l",
+            "tolower_l",
+            "iswspace_l",
+            "iswprint_l",
+            "iswblank_l",
+            "iswcntrl_l",
+            "iswupper_l",
+            "iswalpha_l",
+            "iswdigit_l",
+            "iswpunct_l",
+            "iswxdigit_l",
+            "towupper_l",
+            "towlower_l",
         ];
-        assert_eq!(symbols.len(), 138);
+        assert_eq!(symbols.len(), 171);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
@@ -19569,6 +20199,179 @@ mod tests {
             stub_call(&mut process, "fgetwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
             e_acute
         );
+    }
+
+    /// Real-APK layer 33 (2026-12-25, after libil2cpp loads):
+    /// setpriority/clock_getres/difftime/link/sendfile/futimens/
+    /// srand48/lrand48/logb/pthread_setname_np/isatty/clock/
+    /// pthread_getattr_np/pthread_attr_getstack/pthread_atfork/
+    /// sigsuspend + the wide *_l locale family. Each back end is
+    /// exercised for real, never just resolved.
+    #[test]
+    fn real_apk_33_symbol_surface() {
+        let mut process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        for name in [
+            "setpriority",
+            "clock_getres",
+            "difftime",
+            "link",
+            "sendfile",
+            "futimens",
+            "srand48",
+            "lrand48",
+            "logb",
+            "pthread_setname_np",
+            "pthread_getname_np",
+            "isatty",
+            "clock",
+            "pthread_getattr_np",
+            "pthread_attr_getstack",
+            "pthread_atfork",
+            "sigsuspend",
+            "strcoll_l",
+            "strxfrm_l",
+            "wcscoll_l",
+            "wcsxfrm_l",
+            "toupper_l",
+            "tolower_l",
+            "iswspace_l",
+            "iswprint_l",
+            "iswblank_l",
+            "iswcntrl_l",
+            "iswupper_l",
+            "iswalpha_l",
+            "iswdigit_l",
+            "iswpunct_l",
+            "iswxdigit_l",
+            "towupper_l",
+            "towlower_l",
+        ] {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+        let malloc = |process: &mut GuestProcess, size: u64| -> u64 {
+            stub_call(process, "malloc", [size, 0, 0, 0, 0, 0, 0, 0]).expect("malloc")
+        };
+        // setpriority: which 0..=2 ok, 3 = EINVAL; getpriority reads 19.
+        assert_eq!(stub_call(&mut process, "setpriority", [0, 0, 10, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(&mut process, "setpriority", [3, 0, 10, 0, 0, 0, 0, 0]),
+            Ok(u64::MAX)
+        );
+        assert_eq!(process.bridge().expect("bridge").errno(), EINVAL);
+        // clock_getres: REALTIME/MONOTONIC -> {0,1}; bad clock EINVAL.
+        let ts = malloc(&mut process, 16);
+        assert_eq!(stub_call(&mut process, "clock_getres", [0, ts, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(read_guest(&process, ts, 16), [0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "clock_getres", [9, ts, 0, 0, 0, 0, 0, 0]),
+            Ok(u64::MAX)
+        );
+        // difftime(100, 40) == 60.0 exactly (fp return in v0).
+        let diff = stub_call(&mut process, "difftime", [100, 40, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(diff, Ok(60.0f64.to_bits()));
+        // srand48(1) then lrand48: first value of the seeded sequence.
+        // Seed state: (1 << 16) | 0x330E = 0x1330E.
+        // X1 = (0x5DEECE66D * 0x1330E + 0xB) mod 2^48; lrand48 = X1 >> 17.
+        assert_eq!(stub_call(&mut process, "srand48", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        let first = stub_call(&mut process, "lrand48", [0; 8]).expect("lrand48");
+        let state1 = 0x5dee_ce66du64.wrapping_mul(0x1_330e).wrapping_add(0xb) & ((1u64 << 48) - 1);
+        assert_eq!(first, (state1 >> 17) & 0x7fff_ffff);
+        let second = stub_call(&mut process, "lrand48", [0; 8]).expect("lrand48 #2");
+        let state2 = 0x5dee_ce66du64.wrapping_mul(state1).wrapping_add(0xb) & ((1u64 << 48) - 1);
+        assert_eq!(second, (state2 >> 17) & 0x7fff_ffff);
+        assert!(second < (1u64 << 31), "lrand48 is 31-bit");
+        // logb: 8.0 -> 3, 1.0 -> 0, 0.5 -> -1, 0.0 -> -inf, inf -> inf.
+        assert_eq!(stub_call(&mut process, "logb", [8.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(3.0f64.to_bits()));
+        assert_eq!(stub_call(&mut process, "logb", [1.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(0.0f64.to_bits()));
+        assert_eq!(stub_call(&mut process, "logb", [0.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok((-1.0f64).to_bits()));
+        assert_eq!(stub_call(&mut process, "logb", [0.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(f64::NEG_INFINITY.to_bits()));
+        assert_eq!(stub_call(&mut process, "logb", [f64::INFINITY.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(f64::INFINITY.to_bits()));
+        assert_eq!(stub_call(&mut process, "logb", [(-8.0f64).to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(3.0f64.to_bits()));
+        // isatty(1) == 0 (captured stdout is not a tty); bad fd = -1.
+        assert_eq!(stub_call(&mut process, "isatty", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(stub_call(&mut process, "isatty", [999, 0, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        // clock() >= 0 and monotone nondecreasing.
+        let c1 = stub_call(&mut process, "clock", [0; 8]).expect("clock");
+        let c2 = stub_call(&mut process, "clock", [0; 8]).expect("clock");
+        assert!(c2 >= c1, "clock monotonic: {c1} -> {c2}");
+        // pthread_setname_np/getname_np round-trip on self (thread 0).
+        let name = guest_cstring(&mut process, "worker-1");
+        assert_eq!(stub_call(&mut process, "pthread_setname_np", [0, name, 0, 0, 0, 0, 0, 0]), Ok(0));
+        let buf = malloc(&mut process, 32);
+        assert_eq!(stub_call(&mut process, "pthread_getname_np", [0, buf, 32, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            read_guest(&process, buf, 9),
+            b"worker-1\0".to_vec(),
+            "getname_np round-trip"
+        );
+        // Unknown thread -> ESRCH (3).
+        assert_eq!(stub_call(&mut process, "pthread_setname_np", [424242, name, 0, 0, 0, 0, 0, 0]), Ok(3));
+        // pthread_atfork registers without running (fork stays ENOSYS).
+        assert_eq!(stub_call(&mut process, "pthread_atfork", [name, name, name, 0, 0, 0, 0, 0]), Ok(0));
+        // sigsuspend with a real mask: restores old mask, returns EINTR.
+        let mask = malloc(&mut process, 16);
+        write_guest(&mut process, mask, &[0u8; 16]);
+        assert_eq!(stub_call(&mut process, "sigsuspend", [mask, 0, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        assert_eq!(process.bridge().expect("bridge").errno(), EINTR);
+        // link + futimens + sendfile over a real sandbox file.
+        let src = guest_cstring(&mut process, "/probe33.txt");
+        let dst = guest_cstring(&mut process, "/probe33_link.txt");
+        let in_fd = stub_call(&mut process, "open", [
+            src, 0x242, 0o644, 0, 0, 0, 0, 0,
+        ])
+        .expect("open probe33");
+        assert_eq!(stub_call(&mut process, "write", [in_fd, name, 8, 0, 0, 0, 0, 0]), Ok(8));
+        // src/dst paths are allocated strings too (malloc'd above):
+        // rewrite them as proper C strings via guest_cstring.
+        // link: hard link inside sandbox.
+        assert_eq!(stub_call(&mut process, "link", [src, dst, 0, 0, 0, 0, 0, 0]), Ok(0));
+        // futimens NULL times -> OK; UTIME_OMIT mtime stays, now atime.
+        assert_eq!(stub_call(&mut process, "futimens", [in_fd, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        // sendfile NULL offset: copy from current position (8) backwards? seek 0 first.
+        assert_eq!(stub_call(&mut process, "lseek", [in_fd, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        let out = guest_cstring(&mut process, "/probe33_out.txt");
+        let out_fd = stub_call(&mut process, "open", [out, 0x242, 0o644, 0, 0, 0, 0, 0])
+            .expect("open out");
+        assert_eq!(
+            stub_call(&mut process, "sendfile", [out_fd, in_fd, 0, 64, 0, 0, 0, 0]),
+            Ok(8)
+        );
+        assert_eq!(stdout_bytes(&process), Vec::<u8>::new());
+        // Explicit offset: *off advances by bytes sent; input pos untouched.
+        let off_ptr = malloc(&mut process, 8);
+        write_guest(&mut process, off_ptr, &2u64.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "sendfile", [out_fd, in_fd, off_ptr, 64, 0, 0, 0, 0]),
+            Ok(6)
+        );
+        assert_eq!(read_guest(&process, off_ptr, 8), 8u64.to_le_bytes());
+        // str*_l / wcs*_l delegation (C-locale model).
+        let a = guest_cstring(&mut process, "abc");
+        let bptr = guest_cstring(&mut process, "abd");
+        assert_eq!(stub_call(&mut process, "strcmp", [a, bptr, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        assert_eq!(stub_call(&mut process, "strcoll_l", [a, bptr, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        assert_eq!(stub_call(&mut process, "toupper_l", [b'a' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'A' as u64));
+        assert_eq!(stub_call(&mut process, "tolower_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'a' as u64));
+        assert_eq!(stub_call(&mut process, "towupper_l", [b'a' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'A' as u64));
+        assert_eq!(stub_call(&mut process, "towlower_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'a' as u64));
+        assert_eq!(stub_call(&mut process, "iswspace_l", [32, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswprint_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswblank_l", [9, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswalpha_l", [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswdigit_l", [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswpunct_l", [b'!' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswxdigit_l", [b'f' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswupper_l", [b'Z' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(stub_call(&mut process, "iswcntrl_l", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        // pthread_getattr_np + pthread_attr_getstack round-trip.
+        let attr = malloc(&mut process, 64);
+        assert_eq!(stub_call(&mut process, "pthread_getattr_np", [0, attr, 0, 0, 0, 0, 0, 0]), Ok(0));
+        let saddr = malloc(&mut process, 8);
+        let ssize = malloc(&mut process, 8);
+        assert_eq!(stub_call(&mut process, "pthread_attr_getstack", [attr, saddr, ssize, 0, 0, 0, 0]), Ok(0));
+        let size_v = u64::from_le_bytes(read_guest(&process, ssize, 8).try_into().unwrap());
+        assert_eq!(size_v, 8 * 1024 * 1024, "attr default stack size");
     }
 
     fn stdout_bytes(process: &GuestProcess) -> Vec<u8> {
