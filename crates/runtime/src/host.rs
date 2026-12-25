@@ -4638,9 +4638,11 @@ fn builtin_close(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             }) = slot.as_ref()
             {
                 if *write_end {
-                    *writers.borrow_mut() = writers.borrow().saturating_sub(1);
+                    let next = writers.borrow().saturating_sub(1);
+                    *writers.borrow_mut() = next;
                 } else {
-                    *readers.borrow_mut() = readers.borrow().saturating_sub(1);
+                    let next = readers.borrow().saturating_sub(1);
+                    *readers.borrow_mut() = next;
                 }
             }
             *slot = None;
