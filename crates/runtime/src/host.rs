@@ -1167,7 +1167,6 @@ struct RwLockState {
 /// Bridge state for cooperative threading, `dlopen`, `rand`, signal
 /// handler registry and other libc globals. Fields are private;
 /// handlers reach it through [`HostContext::state`].
-#[derive(Debug)]
 /// One typed entry of an `AMediaFormat` (NDK media format model).
 #[derive(Debug, Clone)]
 enum MediaValue {
@@ -2369,10 +2368,6 @@ impl HostBridge {
                 "ASensorEventQueue_setEventRate",
                 builtin_asensor_event_queue_set_event_rate,
             ),
-            (
-                "eglCreatePbufferSurface",
-                builtin_egl_create_pbuffer_surface,
-            ),
             ("AMediaExtractor_seekTo", builtin_amedia_extractor_seek_to),
             ("AMediaFormat_getInt64", builtin_amedia_format_get_int64),
             ("AMediaFormat_getInt32", builtin_amedia_format_get_int32),
@@ -3116,7 +3111,7 @@ impl HostBridge {
         // (AOSP constants from NdkMediaFormat.cpp -- not invented.)
         {
             let mut cursor = SF_ADDRESS + 0x610;
-            for (cell, text) in [
+            for (text, cell) in [
                 ("channel-count", AMEDIAFORMAT_KEY_CHANNEL_COUNT_ADDRESS),
                 ("color-format", AMEDIAFORMAT_KEY_COLOR_FORMAT_ADDRESS),
                 ("durationUs", AMEDIAFORMAT_KEY_DURATION_ADDRESS),
@@ -3145,7 +3140,7 @@ impl HostBridge {
         // libOpenSLES): NULL is all-zero (page is zero-initialised,
         // written explicitly for clarity of the contract).
         // Sensor name/vendor strings (static model data).
-        for (address, text) in [
+        for (text, address) in [
             ("bridge-accelerometer", SENSOR_ACCEL_NAME_ADDRESS),
             ("bridge-gyroscope", SENSOR_GYRO_NAME_ADDRESS),
             ("ff-linux-runtime bridge", SENSOR_VENDOR_ADDRESS),
@@ -5871,7 +5866,7 @@ fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     };
     let parent = resolved
         .parent()
-        .map_or_else(|| PathBuf::from("/"), PathBuf::to_path_buf);
+        .map_or_else(|| PathBuf::from("/"), std::path::Path::to_path_buf);
     let prefix = template.rsplit('/').next().unwrap_or(&template);
     let stem = &prefix[..prefix.len().saturating_sub(6)];
     const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -6087,7 +6082,7 @@ fn builtin_lldiv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         return Ok(0u64.into());
     }
     context.cpu.x[1] = (num % den) as u64;
-    Ok((num / den) as u64)
+    Ok(((num / den) as u64).into())
 }
 
 /// `gethostbyaddr(addr, len, type)`: reverse lookup. For an IPv4
@@ -6159,7 +6154,8 @@ fn builtin_gethostbyaddr(context: &mut HostContext<'_>) -> HostResult<HostReturn
 /// Allocate a zeroed guest-heap cell used as an opaque handle.
 fn media_handle_alloc(context: &mut HostContext<'_>, size: usize) -> HostResult<u64> {
     let Some(address) = context.heap.alloc(size) else {
-        return context.fail(ENOMEM);
+        context.set_errno(ENOMEM);
+        return Err(HostError::new("media handle allocation failed"));
     };
     context.write_bytes(address, &vec![0u8; size])?;
     Ok(address)
@@ -6191,7 +6187,11 @@ macro_rules! media_format_getter {
                         let bits = <$wide>::from(*value);
                         context
                             .memory
-                            .write_int(out, std::mem::size_of::<$wide>(), bits as u64)?;
+                            .write_int(
+                                out,
+                                std::mem::size_of::<$wide>() as u32,
+                                bits as u64,
+                            )?;
                     }
                     Ok(1u64.into())
                 }
@@ -6423,7 +6423,7 @@ fn builtin_amedia_extractor_get_sample_track_index(
 /// With no selected track this is also -1 (AMEDIA_ERROR).
 #[allow(clippy::unnecessary_wraps)]
 fn builtin_amedia_extractor_get_sample_time(
-    context: &mut HostContext<'_>,
+    _context: &mut HostContext<'_>,
 ) -> HostResult<HostReturn> {
     Ok((-1i64).into())
 }
