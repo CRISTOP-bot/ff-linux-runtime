@@ -4973,7 +4973,7 @@ fn builtin_fputws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let result = stream_write(context, stream, scratch, bytes.len())?;
     context.heap.free(scratch);
     match result {
-        Ok(done) if done == bytes.len() => Ok(HostReturn::from(-1i64)),
+        Ok(done) if done == bytes.len() => Ok(0i64.into()),
         Ok(_) => Ok(HostReturn::from(-1i64)),
         Err(errno) => {
             context.set_errno(errno);
