@@ -4736,14 +4736,24 @@ fn builtin_pthread_getschedparam(context: &mut HostContext<'_>) -> HostResult<Ho
     }
     let self_id = context.state.current_thread;
     let key = if thread == 0 { self_id } else { thread };
-    let known =
-        key == self_id || context.state.thread_sched.contains_key(&key) || context.state.jobs.iter().any(|job| job.id == key);
+    let known = key == self_id
+        || context.state.thread_sched.contains_key(&key)
+        || context.state.jobs.iter().any(|job| job.id == key);
     if !known {
         return pthread_return(ESRCH);
     }
-    let (policy, priority) = context.state.thread_sched.get(&key).copied().unwrap_or((0, 0));
-    context.memory.write_int(policy_ptr, 4, u64::from(policy as u32))?;
-    context.memory.write_int(param_ptr, 4, u64::from(priority as u32))?;
+    let (policy, priority) = context
+        .state
+        .thread_sched
+        .get(&key)
+        .copied()
+        .unwrap_or((0, 0));
+    context
+        .memory
+        .write_int(policy_ptr, 4, u64::from(policy as u32))?;
+    context
+        .memory
+        .write_int(param_ptr, 4, u64::from(priority as u32))?;
     pthread_return(0)
 }
 
@@ -4854,13 +4864,19 @@ fn stream_get_wide(context: &mut HostContext<'_>, stream: u64) -> HostResult<Opt
         }
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok(text.chars().next().map(|ch| ch as u32).or(Some(u32::from(first))))
+    Ok(text
+        .chars()
+        .next()
+        .map(|ch| ch as u32)
+        .or(Some(u32::from(first))))
 }
 
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
 fn builtin_fgetwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let stream = stream_ptr(context.arg(0));
-    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+    if stream_state(context, stream).is_none()
+        || stream_orientation(context, stream, true).is_none()
+    {
         context.set_errno(EINVAL);
         return Ok(HostReturn::from(-1i64));
     }
@@ -4880,7 +4896,10 @@ fn builtin_getwchar(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 fn builtin_ungetwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let unit = context.arg(0) as u32;
     let stream = stream_ptr(context.arg(1));
-    if unit == u32::MAX || stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+    if unit == u32::MAX
+        || stream_state(context, stream).is_none()
+        || stream_orientation(context, stream, true).is_none()
+    {
         return Ok(HostReturn::from(-1i64));
     }
     context.state.wide_pushback.insert(stream, Some(unit));
@@ -4891,7 +4910,9 @@ fn builtin_ungetwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 fn builtin_fputwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let unit = context.arg(0) as u32;
     let stream = stream_ptr(context.arg(1));
-    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+    if stream_state(context, stream).is_none()
+        || stream_orientation(context, stream, true).is_none()
+    {
         context.set_errno(EINVAL);
         return Ok(HostReturn::from(-1i64));
     }
@@ -4927,7 +4948,11 @@ fn builtin_fgetws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let buffer = context.arg(0);
     let size = context.arg(1) as i32;
     let stream = stream_ptr(context.arg(2));
-    if buffer == 0 || size <= 0 || stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+    if buffer == 0
+        || size <= 0
+        || stream_state(context, stream).is_none()
+        || stream_orientation(context, stream, true).is_none()
+    {
         context.set_errno(EINVAL);
         return Ok(0u64.into());
     }
@@ -4948,13 +4973,17 @@ fn builtin_fgetws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         return Ok(0u64.into());
     }
     write_wide_units(context, buffer, &units)?;
-    context.memory.write_int(buffer + (units.len() as u64) * 4, 4, 0)?;
+    context
+        .memory
+        .write_int(buffer + (units.len() as u64) * 4, 4, 0)?;
     Ok(buffer.into())
 }
 
 fn builtin_fputws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let stream = stream_ptr(context.arg(1));
-    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+    if stream_state(context, stream).is_none()
+        || stream_orientation(context, stream, true).is_none()
+    {
         context.set_errno(EINVAL);
         return Ok(HostReturn::from(-1i64));
     }
@@ -19388,7 +19417,11 @@ mod tests {
         // __gnu_strerror_r writes into the caller buffer like strerror_r.
         let errbuf = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            stub_call(&mut process, "__gnu_strerror_r", [2, errbuf, 128, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "__gnu_strerror_r",
+                [2, errbuf, 128, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(
@@ -19397,36 +19430,53 @@ mod tests {
         );
         // Unknown errno -> glibc fallback text.
         assert_eq!(
-            stub_call(&mut process, "__gnu_strerror_r", [9999, errbuf, 128, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "__gnu_strerror_r",
+                [9999, errbuf, 128, 0, 0, 0, 0, 0]
+            ),
             0
         );
-        assert_eq!(
-            &read_guest(&process, errbuf, 11),
-            b"Unknown err"
-        );
+        assert_eq!(&read_guest(&process, errbuf, 11), b"Unknown err");
         // pthread_getschedparam: default (0,0); after setschedparam
         // on self reads back (2, 55); unknown thread -> ESRCH (3).
         let policy = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         let param = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            stub_call(&mut process, "pthread_getschedparam", [0, policy, param, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_getschedparam",
+                [0, policy, param, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(process.read_u64(policy).unwrap() as u32, 0);
         assert_eq!(process.read_u64(param).unwrap() as u32, 0);
         write_guest(&mut process, param, &55u32.to_le_bytes());
         assert_eq!(
-            stub_call(&mut process, "pthread_setschedparam", [0, 2, param, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_setschedparam",
+                [0, 2, param, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(
-            stub_call(&mut process, "pthread_getschedparam", [0, policy, param, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_getschedparam",
+                [0, policy, param, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(process.read_u64(policy).unwrap() as u32, 2);
         assert_eq!(process.read_u64(param).unwrap() as u32, 55);
         assert_eq!(
-            stub_call(&mut process, "pthread_getschedparam", [424242, policy, param, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_getschedparam",
+                [424242, policy, param, 0, 0, 0, 0, 0]
+            ),
             ESRCH as u64
         );
         // pthread_sigmask: SETMASK with bit 9, then query oldset.
@@ -19434,20 +19484,36 @@ mod tests {
         let oldset = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, set, &512u64.to_le_bytes());
         assert_eq!(
-            stub_call(&mut process, "pthread_sigmask", [2, set, oldset, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_sigmask",
+                [2, set, oldset, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(process.read_u64(oldset).unwrap(), 0);
         assert_eq!(
-            stub_call(&mut process, "pthread_sigmask", [0, set, oldset, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "pthread_sigmask",
+                [0, set, oldset, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(process.read_u64(oldset).unwrap(), 512);
         // __register_atfork records (never runs): prepare fn given a
         // real stub address so a future fork would have somewhere to go.
-        let prepare = process.bridge().expect("bridge").stub_address("malloc").unwrap();
+        let prepare = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("malloc")
+            .unwrap();
         assert_eq!(
-            stub_call(&mut process, "__register_atfork", [prepare, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "__register_atfork",
+                [prepare, 0, 0, 0, 0, 0, 0, 0]
+            ),
             0
         );
         // Wide stdio on a real file: fputwc writes UTF-8 bytes,
@@ -19462,7 +19528,11 @@ mod tests {
             e_acute
         );
         assert_eq!(
-            stub_call(&mut process, "fputwc", [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "fputwc",
+                [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'A')
         );
         // file bytes are UTF-8: é = C3 A9
@@ -19476,7 +19546,11 @@ mod tests {
             u64::from(b'A')
         );
         assert_eq!(
-            stub_call(&mut process, "ungetwc", [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "ungetwc",
+                [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'A')
         );
         assert_eq!(
