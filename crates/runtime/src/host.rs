@@ -1042,12 +1042,18 @@ struct StreamState {
     pushback: Option<u8>,
 }
 
-/// One open directory stream: entries snapshot at `opendir` time.
+/// One open directory stream: entries snapshot at `opendir` time,
+/// plus the guest fd number of a real host directory handle
+/// (opened read-only on the sandbox directory and registered in the
+/// files table) so `dirfd()` returns it and `fstatat(dirfd(...))`
+/// resolves against the actual directory.
 #[derive(Debug)]
 struct DirState {
     entries: Vec<(Vec<u8>, u64, u8)>,
     index: usize,
     dirent_buffer: u64,
+    /// Guest fd registered for this stream, if the host open worked.
+    fd: Option<i32>,
 }
 
 /// One live `mmap` region backed by a guest-heap allocation.
@@ -1667,6 +1673,7 @@ impl HostBridge {
             ("mlock", builtin_mlock),
             ("madvise", builtin_madvise),
             ("opendir", builtin_opendir),
+            ("dirfd", builtin_dirfd),
             ("readdir", builtin_readdir),
             ("closedir", builtin_closedir),
             ("chmod", builtin_chmod),
@@ -1708,7 +1715,9 @@ impl HostBridge {
             ("pthread_rwlock_wrlock", builtin_rwlock_wrlock),
             ("pthread_rwlock_unlock", builtin_rwlock_unlock),
             ("pthread_rwlock_destroy", builtin_rwlock_destroy),
+            ("settimeofday", builtin_settimeofday),
             ("fork", builtin_fork),
+            ("execv", builtin_execv),
             ("execl", builtin_execl),
             ("waitpid", builtin_waitpid),
             ("tcgetattr", builtin_tcgetattr),
@@ -8532,12 +8541,26 @@ fn builtin_opendir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         context.set_errno(ENOMEM);
         return Ok(0u64.into());
     };
+    // Real host fd for this directory: opened read-only on the
+    // sandbox path and registered in the files table so dirfd()
+    // returns a usable number (fstatat/openat against it work).
+    let fd = fs::OpenOptions::new()
+        .read(true)
+        .open(&host_path)
+        .ok()
+        .map(|file| {
+            context.files.alloc_fd(GuestFd::File {
+                file,
+                path: host_path.clone(),
+            })
+        });
     context.state.dirs.insert(
         dir,
         DirState {
             entries,
             index: 0,
             dirent_buffer,
+            fd,
         },
     );
     Ok(dir.into())
@@ -8573,12 +8596,50 @@ fn builtin_readdir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 fn builtin_closedir(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     match context.state.dirs.remove(&context.arg(0)) {
         Some(state) => {
+            if let Some(fd) = state.fd {
+                if let Some(slot) = context
+                    .files
+                    .fds
+                    .get_mut(usize::try_from(fd).unwrap_or(usize::MAX))
+                {
+                    *slot = None;
+                }
+            }
             context.heap.free(state.dirent_buffer);
             context.heap.free(context.arg(0));
             Ok(0i64.into())
         }
         None => context.fail(EBADF),
     }
+}
+
+/// `dirfd(DIR *)`: the guest fd registered by `opendir` for this
+/// stream, or -1 + EBADF for an unknown/closed stream.
+fn builtin_dirfd(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    match context.state.dirs.get(&context.arg(0)) {
+        Some(state) => match state.fd {
+            Some(fd) => Ok(i64::from(fd).into()),
+            None => context.fail(EBADF),
+        },
+        None => context.fail(EBADF),
+    }
+}
+
+/// `settimeofday(tv, tz)`: the guest has no clock authority and the
+/// host clock must never be mutated by sandboxed code. Honest
+/// `EPERM` (like `clock_settime` for unprivileged callers) instead
+/// of pretending the setting took effect.
+fn builtin_settimeofday(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = (context.arg(0), context.arg(1));
+    context.fail(EPERM)
+}
+
+/// `execv(path, argv)`: same model as `execl` — the cooperative
+/// runtime cannot replace its own image. Honest `ENOSYS`.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_execv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = (context.arg(0), context.arg(1));
+    context.fail(ENOSYS)
 }
 
 fn builtin_chmod(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
@@ -16374,9 +16435,43 @@ mod tests {
         }
         assert!(names.iter().any(|n| n == "alpha.txt"), "{names:?}");
         assert!(names.iter().any(|n| n == "beta.txt"), "{names:?}");
+        // dirfd(valid DIR*) -> a registered guest fd (>=3); fstatat
+        // against it (the real-world use) stats the directory.
+        let dirfd = stub_call(&mut process, "dirfd", [dir, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(dirfd >= 3, "dirfd returned {dirfd}");
+        let statbuf = stub_call(&mut process, "malloc", [256, 0, 0, 0, 0, 0, 0, 0]);
+        let empty = guest_cstring(&mut process, "");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "fstatat",
+                [dirfd, empty, statbuf, 0x1000, 0, 0, 0, 0]
+            ),
+            0
+        );
+        // dirfd(unknown pointer) -> -1 (EBADF).
+        assert_eq!(
+            stub_call(&mut process, "dirfd", [0xdead_0000, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
         assert_eq!(
             stub_call(&mut process, "closedir", [dir, 0, 0, 0, 0, 0, 0, 0]),
             0
+        );
+        // After closedir the stream is gone: dirfd -> -1.
+        assert_eq!(
+            stub_call(&mut process, "dirfd", [dir, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // settimeofday -> -1/EPERM (never mutates host clock);
+        // execv -> -1/ENOSYS (same model as execl).
+        assert_eq!(
+            stub_call(&mut process, "settimeofday", [0, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        assert_eq!(
+            stub_call(&mut process, "execv", [root, root, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
         );
     }
 
@@ -16613,6 +16708,9 @@ mod tests {
             "inet_ntop",
             "memrchr",
             "opendir",
+            "dirfd",
+            "settimeofday",
+            "execv",
             "sigfillset",
             "kill",
             "execl",
