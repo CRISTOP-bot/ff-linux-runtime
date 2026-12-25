@@ -9022,12 +9022,12 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                 }
             }
             if longindex != 0 {
-                context
-                    .memory
-                    .write_int(longindex, 4, found_index as u64)?;
+                context.memory.write_int(longindex, 4, found_index as u64)?;
             }
             if flag_ptr != 0 {
-                context.memory.write_int(flag_ptr, 4, u64::from(val as u32))?;
+                context
+                    .memory
+                    .write_int(flag_ptr, 4, u64::from(val as u32))?;
                 context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
                 context.getopt_sync();
                 return Ok(0u64.into());
