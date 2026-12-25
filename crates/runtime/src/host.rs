@@ -18065,13 +18065,16 @@ mod tests {
         // Guest main lives in the RX segment of the synthetic ELF
         // (base + 0x400, like WORKER_ADD1), not on the RW heap.
         let main_addr = process.config().load_base + WORKER_ADD1;
-        let _ = main_addr; // WORKER_ADD1 code already in the ELF
-        let result = stub_call(
-            &mut process,
-            "__libc_init",
-            [main_addr, 6, 0, 0, 0, 0, 0, 0],
-        );
-        assert_eq!(result, 7);
+        // __libc_init records process exit(7) after main returns, so
+        // the outer call ends as Exited(7) -- that IS the success proof
+        // (main ran with argc=6 -> 7, exit recorded), not a failure.
+        let address = process
+            .bridge()
+            .expect("bridge")
+            .stub_address("__libc_init")
+            .expect("registered");
+        let outcome = process.call(address, [main_addr, 6, 0, 0, 0, 0, 0, 0], 1_000_000);
+        assert_eq!(format!("{outcome:?}"), "Exited(7)");
         // NULL main is EINVAL (-1), never a crash.
         assert_eq!(
             stub_call(&mut process, "__libc_init", [0, 0, 0, 0, 0, 0, 0, 0]),
