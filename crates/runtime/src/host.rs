@@ -4538,6 +4538,29 @@ fn builtin_stat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     stat_common(context, true)
 }
 
+fn builtin_lstat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    stat_common(context, false)
+}
+
+fn builtin_fstat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let address = context.arg(1);
+    match context.files.get_fd(fd) {
+        None => context.fail(EBADF),
+        Some(GuestFd::File { file, .. }) => match file.metadata() {
+            Ok(metadata) => {
+                write_stat(context, address, Some(&metadata))?;
+                Ok(0i64.into())
+            }
+            Err(error) => context.fail_io(&error),
+        },
+        Some(_) => {
+            write_stat(context, address, None)?;
+            Ok(0i64.into())
+        }
+    }
+}
+
 /// `fstatat(dirfd, path, buf, flags)`: `AT_EMPTY_PATH` (0x1000) stats
 /// the fd itself; otherwise path resolves under dirfd like `openat`.
 /// `AT_SYMLINK_NOFOLLOW` (0x100) mirrors to `lstat`.
