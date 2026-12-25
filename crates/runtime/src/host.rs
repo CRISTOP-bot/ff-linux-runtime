@@ -18906,7 +18906,7 @@ mod tests {
         write_guest(&mut process, cell, &0u64.to_le_bytes());
         let text_ptr = stub_call(&mut process, "ctime", [cell, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            &read_guest(&process, text_ptr, 25),
+            &read_guest(&process, text_ptr, 26),
             b"Thu Jan  1 00:00:00 1970\n\0"
         );
         assert_eq!(
