@@ -18819,7 +18819,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn real_apk_21_symbol_surface() {
         let mut process = load_minimal();
