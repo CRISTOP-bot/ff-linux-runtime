@@ -9,6 +9,7 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -50,18 +51,26 @@ fn usage() -> &'static str {
      both engines on the same counting loop and prints the speedup.\n"
 }
 
+/// Write all of `text` to stdout; on BrokenPipe (e.g. `| grep -q`,
+/// `| head`) stop quietly with FAILURE instead of panicking in
+/// `print!` (release uses panic=abort, which turned a closed pipe
+/// into SIGABRT 134 in CI). Other I/O errors also fail quietly.
+fn print_stdout(text: &str) -> ExitCode {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
-        print!("{}", usage());
-        return ExitCode::SUCCESS;
+        return print_stdout(usage());
     };
 
     let result: Result<ExitCode, String> = match command {
-        "diagnose" => {
-            cmd_diagnose();
-            Ok(ExitCode::SUCCESS)
-        }
+        "diagnose" => Ok(print_stdout(&cmd_diagnose())),
         "inspect" => cmd_inspect(args.get(1)).map(|()| ExitCode::SUCCESS),
         "elf" => cmd_elf(args.get(1)).map(|()| ExitCode::SUCCESS),
         "profile-default" => cmd_profile_default(args.get(1)).map(|()| ExitCode::SUCCESS),
@@ -75,10 +84,7 @@ fn main() -> ExitCode {
              The game itself does not run yet."
                 .to_owned(),
         ),
-        "help" | "--help" | "-h" => {
-            print!("{}", usage());
-            Ok(ExitCode::SUCCESS)
-        }
+        "help" | "--help" | "-h" => Ok(print_stdout(usage())),
         other => Err(format!("unknown command: {other}\n\n{}", usage())),
     };
 
@@ -91,23 +97,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_diagnose() {
-    print!("{}", host_report().render());
+fn cmd_diagnose() -> String {
     let snapshot = process_snapshot();
-    println!(
-        "Launcher RSS: {}",
-        snapshot.resident_kib.map_or_else(
-            || "not detected".into(),
-            |kib| format!("{} MiB", kib / 1024)
+    format!(
+        "{}{}\n",
+        host_report().render(),
+        format!(
+            "Launcher RSS: {}",
+            snapshot.resident_kib.map_or_else(
+                || "not detected".into(),
+                |kib| format!("{} MiB", kib / 1024)
+            )
         )
-    );
+    )
 }
 
 fn cmd_inspect(path: Option<&String>) -> Result<(), String> {
     let path = path.ok_or("usage: ff-runtime inspect <game.apk>")?;
     let apk = ApkArchive::open(path).map_err(|e| e.to_string())?;
     let assessment = assess(&apk, env::consts::ARCH);
-    print!("{}", assessment.render());
+    let _ = print_stdout(&assessment.render());
     Ok(())
 }
 
@@ -115,54 +124,62 @@ fn cmd_elf(path: Option<&String>) -> Result<(), String> {
     let path = path.ok_or("usage: ff-runtime elf <library.so>")?;
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let info = parse_elf(&bytes).map_err(|e| e.to_string())?;
-    println!("Machine: {}", info.machine);
-    println!(
-        "Class: {}",
+    let mut out = String::new();
+    out.push_str(&format!("Machine: {}\n", info.machine));
+    out.push_str(&format!(
+        "Class: {}\n",
         match info.class {
             ff_elf_loader::ElfClass::Elf32 => "ELF32",
             ff_elf_loader::ElfClass::Elf64 => "ELF64",
         }
-    );
-    println!("Type: {} (3 = ET_DYN shared object)", info.elf_type);
-    println!(
-        "Interpreter: {}",
+    ));
+    out.push_str(&format!("Type: {} (3 = ET_DYN shared object)\n", info.elf_type));
+    out.push_str(&format!(
+        "Interpreter: {}\n",
         info.interpreter.as_deref().unwrap_or("none")
-    );
-    println!(
-        "SONAME: {}",
+    ));
+    out.push_str(&format!(
+        "SONAME: {}\n",
         info.dynamic.soname.as_deref().unwrap_or("none")
-    );
-    println!("DT_NEEDED: {}", info.dynamic.needed.join(", "));
-    println!(
-        "Android system dependencies: {}",
+    ));
+    out.push_str(&format!("DT_NEEDED: {}\n", info.dynamic.needed.join(", ")));
+    out.push_str(&format!(
+        "Android system dependencies: {}\n",
         info.android_system_dependencies().join(", ")
-    );
-    println!(
-        "Bundled dependencies: {}",
+    ));
+    out.push_str(&format!(
+        "Bundled dependencies: {}\n",
         info.bundled_dependencies().join(", ")
-    );
-    println!("Load span: {} bytes", info.load_span);
-    println!("Max PT_LOAD alignment: {}", info.max_load_alignment);
-    println!("TLS segment: {}", info.has_tls);
-    println!("Executable stack: {}", info.executable_stack);
+    ));
+    out.push_str(&format!("Load span: {} bytes\n", info.load_span));
+    out.push_str(&format!(
+        "Max PT_LOAD alignment: {}\n",
+        info.max_load_alignment
+    ));
+    out.push_str(&format!("TLS segment: {}\n", info.has_tls));
+    out.push_str(&format!(
+        "Executable stack: {}\n",
+        info.executable_stack
+    ));
 
     let page_size = host_report().page_size_bytes.unwrap_or(4096);
     let plan = plan_load(&info, env::consts::ARCH, page_size);
-    println!(
-        "Load plan: {} PT_LOAD segment(s), reserve {} bytes",
+    out.push_str(&format!(
+        "Load plan: {} PT_LOAD segment(s), reserve {} bytes\n",
         plan.load_segments, plan.reserve_bytes
-    );
+    ));
     if plan.blockers.is_empty() {
-        println!(
+        out.push_str(
             "Load blockers: none known (note: this command only plans; \
-             guest mapping/execution lives in `run-apk`)"
+             guest mapping/execution lives in `run-apk`)\n",
         );
     } else {
-        println!("Load blockers:");
+        out.push_str("Load blockers:\n");
         for blocker in &plan.blockers {
-            println!("  - {blocker}");
+            out.push_str(&format!("  - {blocker}\n"));
         }
     }
+    let _ = print_stdout(&out);
     Ok(())
 }
 
@@ -171,10 +188,11 @@ fn cmd_profile_default(output: Option<&String>) -> Result<(), String> {
     match output {
         Some(path) => {
             save_profile(&profile, Path::new(path)).map_err(|e| e.to_string())?;
-            println!("wrote default profile to {path}");
+            let _ = print_stdout(&format!("wrote default profile to {path}\n"));
         }
         None => {
-            print!("{}", profile_to_toml(&profile).map_err(|e| e.to_string())?);
+            let text = profile_to_toml(&profile).map_err(|e| e.to_string())?;
+            let _ = print_stdout(&text);
         }
     }
     Ok(())
@@ -183,20 +201,22 @@ fn cmd_profile_default(output: Option<&String>) -> Result<(), String> {
 fn cmd_profile_check(path: Option<&String>) -> Result<(), String> {
     let path = path.ok_or("usage: ff-runtime profile-check <profile.toml>")?;
     let profile = load_profile(Path::new(path)).map_err(|e| e.to_string())?;
-    println!(
-        "Profile '{}': {} bindings",
+    let mut out = format!(
+        "Profile '{}': {} bindings\n",
         profile.name,
         profile.bindings.len()
     );
     let conflicts = profile.conflicts();
     if conflicts.is_empty() {
-        println!("Conflicts: none");
+        out.push_str("Conflicts: none\n");
+        let _ = print_stdout(&out);
         Ok(())
     } else {
-        println!("Conflicts:");
+        out.push_str("Conflicts:\n");
         for conflict in &conflicts {
-            println!("  - {conflict}");
+            out.push_str(&format!("  - {conflict}\n"));
         }
+        let _ = print_stdout(&out);
         Err(format!("{} conflict(s) found", conflicts.len()))
     }
 }
@@ -215,15 +235,19 @@ fn cmd_telemetry(path: Option<&String>) -> Result<(), String> {
         stats.record(Duration::from_secs_f64(ms / 1000.0));
     }
     let summary = stats.summary().ok_or("no frame times in file")?;
-    println!("Frames: {}", summary.frames);
-    println!("Average FPS: {:.2}", summary.average_fps);
-    println!("Mean frame time: {:.3} ms", summary.mean_frame_ms);
-    println!("p50 frame time: {:.3} ms", summary.p50_frame_ms);
-    println!("p99 frame time: {:.3} ms", summary.p99_frame_ms);
-    println!("p99.9 frame time: {:.3} ms", summary.p999_frame_ms);
-    println!("1% low FPS: {:.2}", summary.one_percent_low_fps);
-    println!("0.1% low FPS: {:.2}", summary.point_one_percent_low_fps);
-    println!("Worst frame: {:.3} ms", summary.worst_frame_ms);
+    let out = format!(
+        "Frames: {}\nAverage FPS: {:.2}\nMean frame time: {:.3} ms\np50 frame time: {:.3} ms\np99 frame time: {:.3} ms\np99.9 frame time: {:.3} ms\n1% low FPS: {:.2}\n0.1% low FPS: {:.2}\nWorst frame: {:.3} ms\n",
+        summary.frames,
+        summary.average_fps,
+        summary.mean_frame_ms,
+        summary.p50_frame_ms,
+        summary.p99_frame_ms,
+        summary.p999_frame_ms,
+        summary.one_percent_low_fps,
+        summary.point_one_percent_low_fps,
+        summary.worst_frame_ms
+    );
+    let _ = print_stdout(&out);
     Ok(())
 }
 
@@ -262,7 +286,10 @@ fn cmd_run_apk(args: &[String]) -> Result<ExitCode, String> {
         apk_bytes.push(fs::read(path).map_err(|e| format!("reading {path}: {e}"))?);
     }
     let report = run_apk(apk_bytes, &options);
-    print!("{}", report.render());
+    let written = print_stdout(&report.render());
+    if written != ExitCode::SUCCESS {
+        return Ok(written);
+    }
     Ok(ExitCode::from(report.exit_code()))
 }
 
@@ -286,18 +313,19 @@ fn cmd_bench_cpu(args: &[String]) -> Result<ExitCode, String> {
         return Err("instruction count must be positive".to_owned());
     }
     let interpreter = bench_cpu(instructions);
-    print!("{}", interpreter.render());
+    let mut out = interpreter.render();
     if compare_jit {
         let jit = bench_cpu_jit(instructions);
-        print!("{}", jit.render());
+        out.push_str(&jit.render());
         if jit.mips > 0.0 && interpreter.mips > 0.0 {
-            println!(
-                "JIT speedup on this loop: {:.1}x",
+            out.push_str(&format!(
+                "JIT speedup on this loop: {:.1}x\n",
                 jit.mips / interpreter.mips
-            );
+            ));
         } else {
-            println!("JIT benchmark unavailable on this platform (0 MIPS reported).");
+            out.push_str("JIT benchmark unavailable on this platform (0 MIPS reported).\n");
         }
     }
+    let _ = print_stdout(&out);
     Ok(ExitCode::SUCCESS)
 }
