@@ -18854,13 +18854,24 @@ mod tests {
             Some(SL_IID_ANDROIDCONFIGURATION_ADDRESS)
         );
         assert_eq!(process.read_u64(SL_IID_NULL_ADDRESS).unwrap(), 0);
-        assert_eq!(process.read_u64(SL_IID_EFFECTSEND_ADDRESS).unwrap() as u8, 0x57);
         assert_eq!(
-            stub_call(&mut process, "sched_get_priority_max", [2, 0, 0, 0, 0, 0, 0, 0]),
+            process.read_u64(SL_IID_EFFECTSEND_ADDRESS).unwrap() as u8,
+            0x57
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "sched_get_priority_max",
+                [2, 0, 0, 0, 0, 0, 0, 0]
+            ),
             99
         );
         assert_eq!(
-            stub_call(&mut process, "sched_get_priority_min", [9, 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "sched_get_priority_min",
+                [9, 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::MAX
         );
         let text = guest_cstring(&mut process, "127.0.0.1");
@@ -18878,9 +18889,16 @@ mod tests {
         assert_eq!(process.read_u64(table).unwrap() as u32, 0);
         assert_eq!(process.read_u64(table + 4).unwrap() as u32, 0x7707_3096);
         let word = guest_cstring(&mut process, "hola");
-        assert_eq!(stub_call(&mut process, "puts", [word, 0, 0, 0, 0, 0, 0, 0]), 5);
         assert_eq!(
-            stub_call(&mut process, "putchar", [u64::from(b'!'), 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(&mut process, "puts", [word, 0, 0, 0, 0, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "putchar",
+                [u64::from(b'!'), 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'!')
         );
         let out = stdout_bytes(&process);
@@ -18888,19 +18906,34 @@ mod tests {
         let cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, cell, &0u64.to_le_bytes());
         let text_ptr = stub_call(&mut process, "ctime", [cell, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&read_guest(&process, text_ptr, 25), b"Thu Jan  1 00:00:00 1970\n\0");
-        assert_eq!(stub_call(&mut process, "ctime", [0, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "alarm", [3600, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            &read_guest(&process, text_ptr, 25),
+            b"Thu Jan  1 00:00:00 1970\n\0"
+        );
+        assert_eq!(
+            stub_call(&mut process, "ctime", [0, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "alarm", [3600, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         let prev = stub_call(&mut process, "alarm", [0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(prev >= 3599 && prev <= 3600, "prev={prev}");
         let uid = stub_call(&mut process, "getuid", [0; 8]);
-        assert_ne!(stub_call(&mut process, "getpwuid", [uid, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_ne!(
+            stub_call(&mut process, "getpwuid", [uid, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         assert_eq!(
             stub_call(&mut process, "getpwuid", [uid + 7777, 0, 0, 0, 0, 0, 0, 0]),
             0
         );
         let fds = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "pipe", [fds, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "pipe", [fds, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         let rfd = process.read_u64(fds).unwrap() as u32 as i32;
         let wfd = process.read_u64(fds + 4).unwrap() as u32 as i32;
         assert!(rfd >= 3 && wfd == rfd + 1);
@@ -18916,7 +18949,10 @@ mod tests {
         let pfd = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         write_guest(&mut process, pfd, &rfd.to_le_bytes());
         write_guest(&mut process, pfd + 4, &1i16.to_le_bytes());
-        assert_eq!(stub_call(&mut process, "poll", [pfd, 1, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            stub_call(&mut process, "poll", [pfd, 1, 0, 0, 0, 0, 0, 0]),
+            1
+        );
         let buf = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             stub_call(
@@ -18936,16 +18972,29 @@ mod tests {
             0
         );
         assert_eq!(
-            stub_call(&mut process, "read", [u64::from(rfd as u32), buf, 4, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "read",
+                [u64::from(rfd as u32), buf, 4, 0, 0, 0, 0, 0]
+            ),
             0
         );
         let path = guest_cstring(&mut process, "/mode.txt");
         let wmode = guest_cstring(&mut process, "w+");
         let stream = stub_call(&mut process, "fopen", [path, wmode, 0, 0, 0, 0, 0, 0]);
         let fd = stub_call(&mut process, "fileno", [stream, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(stub_call(&mut process, "fchmod", [fd, 0o600, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "fchown", [fd, 0, 0, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(stub_call(&mut process, "utimes", [path, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            stub_call(&mut process, "fchmod", [fd, 0o600, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "fchown", [fd, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "utimes", [path, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
         assert_eq!(
             stub_call(&mut process, "fchmod", [999, 0o600, 0, 0, 0, 0, 0, 0]),
             u64::MAX
