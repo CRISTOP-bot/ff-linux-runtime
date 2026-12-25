@@ -9496,8 +9496,11 @@ fn builtin_cmsg_nxthdr(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
     }
     let control = context.memory.read_int(msgh + 32, 8)?;
     let controllen = context.memory.read_int(msgh + 40, 8)?;
-    let current_len = if cmsg == 0 || cmsg == control {
-        // First header: validate its length.
+    // Bionic/glibc semantics: cmsg==NULL (or == control start when
+    // the caller passes the first header itself as base) yields the
+    // first header after validating it; otherwise walk from cmsg.
+    let is_first = cmsg == 0;
+    if is_first {
         if control == 0 || controllen < 16 {
             return Ok(0u64.into());
         }
@@ -9506,9 +9509,8 @@ fn builtin_cmsg_nxthdr(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
             return Ok(0u64.into());
         }
         return Ok(control.into());
-    } else {
-        context.memory.read_int(cmsg, 8)?
-    };
+    }
+    let current_len = context.memory.read_int(cmsg, 8)?;
     if current_len < 16 {
         return Ok(0u64.into());
     }
