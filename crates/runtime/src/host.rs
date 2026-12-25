@@ -9014,7 +9014,11 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                     context.state.getopt_optind = optind + 1;
                     getopt_sync(context);
                     let lead = optstring.first().copied().unwrap_or(0);
-                    return Ok(HostReturn::from(u64::from(if lead == b':' { b':' } else { b'?' })));
+                    return Ok(HostReturn::from(u64::from(if lead == b':' {
+                        b':'
+                    } else {
+                        b'?'
+                    })));
                 }
             } else if has_arg == 2 {
                 if inline_argv.is_some() {
@@ -9213,7 +9217,11 @@ fn getopt_short(
             context.state.getopt_optind = optind + 1;
             getopt_sync(context);
             let lead = optstring.first().copied().unwrap_or(0);
-            return Ok(HostReturn::from(u64::from(if lead == b':' { b':' } else { b'?' })));
+            return Ok(HostReturn::from(u64::from(if lead == b':' {
+                b':'
+            } else {
+                b'?'
+            })));
         }
         getopt_sync(context);
         return Ok(u64::from(ch).into());
