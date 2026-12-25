@@ -5903,7 +5903,7 @@ fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
                 });
                 return Ok(fd.into());
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return context.fail_io(&error),
         }
     }
