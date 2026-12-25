@@ -6179,24 +6179,20 @@ macro_rules! media_format_getter {
             if out == 0 {
                 return Ok(0u64.into());
             }
+            // The pattern match on the entry variant *is* the type
+            // check (NDK: getInt32 on a string entry fails): the
+            // wrong-typed entry returns false without writing.
             match media_format_get(&context.state, format, &key) {
-                Some(MediaValue::$variant(value)) => {
-                    // Typed out-param: integers store their value,
-                    // floats store their IEEE bits -- dispatched on
-                    // the *entry* type, not the getter width (the
-                    // getter macro is instantiated per variant).
-                    match value {
-                        MediaValue::Float(f) => {
-                            context.write_bytes(out, &f.to_bits().to_le_bytes())?;
-                        }
-                        MediaValue::Int32(n) => {
-                            context.memory.write_int(out, 4, u64::from(*n as u32))?;
-                        }
-                        MediaValue::Int64(n) => {
-                            context.memory.write_int(out, 8, *n as u64)?;
-                        }
-                        MediaValue::Str(_) => return Ok(0u64.into()),
-                    }
+                Some(MediaValue::Float(f)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<f32>() => {
+                    context.write_bytes(out, &f.to_bits().to_le_bytes())?;
+                    Ok(1u64.into())
+                }
+                Some(MediaValue::Int32(n)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i32>() => {
+                    context.memory.write_int(out, 4, u64::from(*n as u32))?;
+                    Ok(1u64.into())
+                }
+                Some(MediaValue::Int64(n)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i64>() => {
+                    context.memory.write_int(out, 8, *n as u64)?;
                     Ok(1u64.into())
                 }
                 _ => Ok(0u64.into()),
