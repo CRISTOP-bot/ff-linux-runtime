@@ -868,7 +868,7 @@ mod builder {
         out
     }
 
-    fn apk(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn apk(entries: &[(&str, &[u8])]) -> Vec<u8> {
         stored_zip(
             &entries
                 .iter()
@@ -1040,7 +1040,7 @@ mod builder {
 mod tests {
     use super::*;
 
-    use builder::{binary_manifest, build_test_elf};
+    use builder::{apk, binary_manifest};
 
     fn synthetic_split_set(unresolved: bool) -> Vec<Vec<u8>> {
         builder::synthetic_split_set(unresolved)
