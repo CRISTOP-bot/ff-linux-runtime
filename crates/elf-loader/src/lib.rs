@@ -716,8 +716,7 @@ fn symbol_count(
                         if index > symoffset + 4_000_000 {
                             break;
                         }
-                        let Ok(hash) = reader.u32(chain_at + (index - symoffset) * 4)
-                        else {
+                        let Ok(hash) = reader.u32(chain_at + (index - symoffset) * 4) else {
                             // Chain ran past readable bytes: stop the
                             // walk with what we have; the segment
                             // fallback in parse_symbols bounds the
@@ -800,12 +799,12 @@ fn parse_symbols(
         .find(|s| {
             let start = s.virtual_address;
             let end = start.saturating_add(s.file_size);
-            info.symbol_table_address.is_some_and(|a| a >= start && a < end)
+            info.symbol_table_address
+                .is_some_and(|a| a >= start && a < end)
         })
         .map(|s| {
             let symtab_vaddr = info.symbol_table_address.unwrap_or(0);
-            ((s.file_size - (symtab_vaddr - s.virtual_address)) / entry_size_early.max(1))
-                as usize
+            ((s.file_size - (symtab_vaddr - s.virtual_address)) / entry_size_early.max(1)) as usize
         })
         .unwrap_or(4_000_000);
     // A hash that yields 0 (or a count far below the segment bound
