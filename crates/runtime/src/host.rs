@@ -22355,7 +22355,9 @@ mod tests {
             "/tmp73".len() + 6,
             "suffix replaced: {created}"
         );
-        assert!(!created[7..].contains('X') || created[7..].chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(
+            !created[7..].contains('X') || created[7..].chars().all(|c| c.is_ascii_alphanumeric())
+        );
         // statvfs writes a real 112-byte struct (bsize at 0).
         let sbuf = stub_call(&mut process, "malloc", [112, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
