@@ -4580,8 +4580,27 @@ fn builtin_fstatat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let dirfd = context.arg(0) as i32;
     let path_address = context.arg(1);
     let flags = context.arg(3);
-    if flags & AT_EMPTY_PATH != 0 && path_address == 0 {
-        return builtin_fstat(context);
+    // AT_EMPTY_PATH: pathname is ignored (may be NULL or ""), the
+    // dirfd itself is statted. Route through fstat with the buffer
+    // moved into arg(1) position is wrong (fstat reads arg(1) as the
+    // buffer), so set the fd/buffer registers explicitly.
+    if flags & AT_EMPTY_PATH != 0 {
+        let fd = dirfd;
+        let buffer = context.arg(2);
+        return match context.files.get_fd(fd) {
+            None => context.fail(EBADF),
+            Some(GuestFd::File { file, .. }) => match file.metadata() {
+                Ok(metadata) => {
+                    write_stat(context, buffer, Some(&metadata))?;
+                    Ok(0i64.into())
+                }
+                Err(error) => context.fail_io(&error),
+            },
+            Some(_) => {
+                write_stat(context, buffer, None)?;
+                Ok(0i64.into())
+            }
+        };
     }
     let base = match dirfd_base(context, dirfd) {
         Ok(base) => base,
@@ -16787,7 +16806,7 @@ mod tests {
             "geteuid",
             "closedir",
         ];
-        assert_eq!(symbols.len(), 87);
+        assert_eq!(symbols.len(), 90);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
