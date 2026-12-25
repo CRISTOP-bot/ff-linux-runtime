@@ -22363,16 +22363,7 @@ mod tests {
         let num_stream = stub_call(
             &mut process,
             "fopen",
-            [
-                fopen_path,
-                fopen_mode,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            [fopen_path, fopen_mode, 0, 0, 0, 0, 0, 0],
         );
         assert_ne!(num_stream, 0);
         let fmt = guest_cstring(&mut process, "%d");
@@ -22400,31 +22391,13 @@ mod tests {
         stub_call(
             &mut process,
             "AMediaFormat_setInt64",
-            [
-                fmt_handle,
-                duration_key,
-                5_000_000,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            [fmt_handle, duration_key, 5_000_000, 0, 0, 0, 0, 0],
         );
         let avc_value = guest_cstring(&mut process, "video/avc");
         stub_call(
             &mut process,
             "AMediaFormat_setString",
-            [
-                fmt_handle,
-                mime_key,
-                avc_value,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            [fmt_handle, mime_key, avc_value, 0, 0, 0, 0, 0],
         );
         let out32 = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
@@ -22441,16 +22414,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "AMediaFormat_getInt64",
-                [
-                    fmt_handle,
-                    duration_key,
-                    out64,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                ]
+                [fmt_handle, duration_key, out64, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -22463,16 +22427,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "AMediaFormat_getInt32",
-                [
-                    fmt_handle,
-                    missing_key,
-                    missing,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                ]
+                [fmt_handle, missing_key, missing, 0, 0, 0, 0, 0]
             ),
             0
         );
@@ -22483,32 +22438,14 @@ mod tests {
         stub_call(
             &mut process,
             "AMediaFormat_setFloat",
-            [
-                fmt_handle,
-                framerate_key,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            [fmt_handle, framerate_key, 0, 0, 0, 0, 0, 0],
         );
         let fout = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             stub_call(
                 &mut process,
                 "AMediaFormat_getFloat",
-                [
-                    fmt_handle,
-                    framerate_key,
-                    fout,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                ]
+                [fmt_handle, framerate_key, fout, 0, 0, 0, 0, 0]
             ),
             1
         );
@@ -22608,16 +22545,7 @@ mod tests {
         let codec = stub_call(
             &mut process,
             "AMediaCodec_createDecoderByType",
-            [
-                avc_mime,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
+            [avc_mime, 0, 0, 0, 0, 0, 0, 0],
         );
         assert_ne!(codec, 0);
         assert_eq!(
