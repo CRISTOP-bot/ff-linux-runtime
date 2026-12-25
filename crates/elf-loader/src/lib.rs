@@ -664,8 +664,7 @@ fn parse_dynamic(
     // relocations themselves reference it). parse_relocations only
     // borrows names from the symbol slice, so an empty slice is fine
     // for counting; names are filled in on the second pass below.
-    let mut relocations =
-        parse_relocations(bytes, reader, class, machine, segments, &info, &[]);
+    let mut relocations = parse_relocations(bytes, reader, class, machine, segments, &info, &[]);
     let min_symbols = relocations
         .iter()
         .map(|r| r.symbol_index)
@@ -684,7 +683,10 @@ fn parse_dynamic(
     // Second pass: backfill relocation symbol names now that the
     // real table exists.
     for relocation in &mut relocations {
-        if symbols.get(relocation.symbol_index).is_some_and(|s| !s.name.is_empty()) {
+        if symbols
+            .get(relocation.symbol_index)
+            .is_some_and(|s| !s.name.is_empty())
+        {
             relocation.symbol_name = symbols
                 .get(relocation.symbol_index)
                 .filter(|s| !s.name.is_empty())
@@ -1463,7 +1465,10 @@ mod tests {
         assert_eq!(info.symbols[2716].value, 0x9000);
         assert_eq!(info.relocations.len(), 1);
         assert_eq!(info.relocations[0].symbol_index, 2716);
-        assert_eq!(info.relocations[0].symbol_name.as_deref(), Some("deep_symbol"));
+        assert_eq!(
+            info.relocations[0].symbol_name.as_deref(),
+            Some("deep_symbol")
+        );
     }
 
     #[test]
