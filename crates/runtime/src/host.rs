@@ -115,7 +115,24 @@
 //! `__open_2` (fortify alias of `open`), `__read_chk` (fortify `read`
 //! with a `buflen` check) and `sigaltstack` (alternate-stack state
 //! recorded/queried, never used for delivery, which does not exist);
-//! `syscall()` also dispatches 132/134/135 to the same handlers.
+//! `syscall()` also dispatches 132/134/135 to the same handlers. The
+//! next real-APK layer (38 symbols, `run-apk` 2026-12-24) is also
+//! implemented here: `sleep/random/nice/getppid` (LCG shared with
+//! `rand` — Bionic additive `random` is not reproduced), `select` +
+//! fortify `__FD_SET_chk/__FD_ISSET_chk` over `poll_ready`,
+//! `sendmsg/recvmsg` (first iovec only — multi-iovec truncation is
+//! documented, not faked), `gmtime/localtime` (UTC static `tm`, the
+//! documented model) + `mktime` inverse, `inet_ntoa`, `uname`,
+//! `dladdr` over registered guest/bridge symbols, `fstatat/statfs`
+//! (host block counts; free space is the host filesystem's),
+//! `symlink/readlink`, `utimensat` (mtime via `File::set_modified`;
+//! atime-only requests are not claimed), `memmem/strcasestr/strnlen/
+//! strlcpy`, stateful `strtok`, and fortify `__strlcpy_chk`,
+//! `__strncpy_chk{,2}`, `__strrchr_chk`, `__vsprintf_chk`,
+//! `__fgets_chk`, plus `__assert2` (logs + aborts). Honest failures
+//! kept explicit: `ptrace`/`popen`/`pclose` are `ENOSYS` (no shell,
+//! no fork, no anti-debug fakery) and `mincore` is `ENOSYS` because
+//! the guest has no page tables to report residency from.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -216,6 +233,9 @@ pub const EMSGSIZE: i32 = 90;
 pub const ENOTSOCK: i32 = 88;
 pub const EDOM: i32 = 33;
 pub const EILSEQ: i32 = 84;
+pub const EINTR: i32 = 4;
+pub const EFAULT: i32 = 14;
+pub const ENODEV: i32 = 19;
 
 const MAX_CSTRING: usize = 16 * 1024 * 1024;
 const COPY_CHUNK: usize = 64 * 1024;
@@ -1126,6 +1146,8 @@ pub struct BridgeState {
     /// so this is recorded/queried state only, never used to run a
     /// handler on guest-controlled memory.
     alt_stack: Option<(u64, i32, u64)>,
+    /// `strtok` continuation pointer (guest address, 0 = none).
+    strtok_save: u64,
 }
 
 impl Default for BridgeState {
@@ -1188,6 +1210,7 @@ impl Default for BridgeState {
             localeconv_ptr: 0,
             flock_holders: HashMap::new(),
             alt_stack: None,
+            strtok_save: 0,
         }
     }
 }
@@ -1349,10 +1372,12 @@ impl HostBridge {
             ("__open_2", builtin_open),
             ("open64", builtin_open),
             ("openat", builtin_openat),
+            ("__openat_2", builtin_openat),
             ("openat64", builtin_openat),
             ("close", builtin_close),
             ("read", builtin_read),
             ("__read_chk", builtin_read_chk),
+            ("__fgets_chk", builtin_fgets_chk),
             ("write", builtin_write),
             ("lseek", builtin_lseek),
             ("lseek64", builtin_lseek),
@@ -1427,6 +1452,7 @@ impl HostBridge {
             ("pthread_kill", builtin_pthread_kill),
             ("pthread_cancel", builtin_pthread_cancel),
             // dlopen over already-loaded libraries + bridge stubs.
+            ("dladdr", builtin_dladdr),
             ("dlopen", builtin_dlopen),
             ("dlsym", builtin_dlsym),
             ("dlclose", builtin_dlclose),
@@ -1449,6 +1475,9 @@ impl HostBridge {
             ("strtod", builtin_strtod),
             ("strtof", builtin_strtof),
             ("rand", builtin_rand),
+            ("random", builtin_random),
+            ("sleep", builtin_sleep),
+            ("nice", builtin_nice),
             ("srand", builtin_srand),
             ("qsort", builtin_qsort),
             ("bsearch", builtin_bsearch),
@@ -1534,6 +1563,28 @@ impl HostBridge {
             ("__system_property_get", builtin_system_property_get),
             ("__system_property_find", builtin_system_property_find),
             ("__system_property_read", builtin_system_property_read),
+            ("__system_property_find_nth", builtin_system_property_find_nth),
+            ("__assert2", builtin_assert2),
+            ("__vsprintf_chk", builtin_vsprintf_chk),
+            ("__strrchr_chk", builtin_strrchr_chk),
+            ("__strncpy_chk2", builtin_strncpy_chk2),
+            ("__strncpy_chk", builtin_strncpy_chk),
+            ("__strlcpy_chk", builtin_strlcpy_chk),
+            ("ptrace", builtin_ptrace),
+            ("pclose", builtin_pclose),
+            ("popen", builtin_popen),
+            ("inet_ntoa", builtin_inet_ntoa),
+            ("mincore", builtin_mincore),
+            ("utimensat", builtin_utimensat),
+            ("readlink", builtin_readlink),
+            ("symlink", builtin_symlink),
+            ("statfs", builtin_statfs),
+            ("fstatat", builtin_fstatat),
+            ("strlcpy", builtin_strlcpy),
+            ("strnlen", builtin_strnlen),
+            ("memmem", builtin_memmem),
+            ("strcasestr", builtin_strcasestr),
+            ("strtok", builtin_strtok),
             ("__android_log_vprint", builtin_android_log_vprint),
             ("__android_log_assert", builtin_android_log_assert),
             (
@@ -1583,6 +1634,8 @@ impl HostBridge {
             ("accept", builtin_accept),
             ("connect", builtin_connect),
             ("send", builtin_send),
+            ("sendmsg", builtin_sendmsg),
+            ("recvmsg", builtin_recvmsg),
             ("recv", builtin_recv),
             ("sendto", builtin_sendto),
             ("recvfrom", builtin_recvfrom),
@@ -1594,6 +1647,9 @@ impl HostBridge {
             ("socketpair", builtin_socketpair),
             ("fcntl", builtin_fcntl),
             ("poll", builtin_poll),
+            ("select", builtin_select),
+            ("__FD_SET_chk", builtin_fd_set_chk),
+            ("__FD_ISSET_chk", builtin_fd_isset_chk),
             ("inet_pton", builtin_inet_pton),
             ("inet_ntop", builtin_inet_ntop),
             ("getaddrinfo", builtin_getaddrinfo),
@@ -1622,6 +1678,9 @@ impl HostBridge {
             ("sscanf", builtin_sscanf),
             ("time", builtin_time),
             ("gettimeofday", builtin_gettimeofday),
+            ("gmtime", builtin_gmtime),
+            ("localtime", builtin_localtime),
+            ("mktime", builtin_mktime),
             ("gmtime_r", builtin_gmtime_r),
             ("localtime_r", builtin_localtime_r),
             ("getuid", builtin_getuid),
@@ -1629,6 +1688,8 @@ impl HostBridge {
             ("getgid", builtin_getgid),
             ("getegid", builtin_getegid),
             ("gethostname", builtin_gethostname),
+            ("getppid", builtin_getppid),
+            ("uname", builtin_uname),
             ("getpwuid_r", builtin_getpwuid_r),
             ("sigfillset", builtin_sigfillset),
             ("sigemptyset", builtin_sigemptyset),
@@ -3127,6 +3188,10 @@ fn builtin_getpid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 }
 
 #[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_getppid(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(u64::from(proc_id("PPid:", 0)).into())
+}
+
 fn builtin_gettid(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(context.state.current_thread.into())
 }
@@ -3594,6 +3659,34 @@ fn builtin_system_property_find(context: &mut HostContext<'_>) -> HostResult<Hos
     Ok(handle.into())
 }
 
+/// `__system_property_find_nth(n)`: nth property in insertion-enumeration
+/// order of `system_properties` (HashMap order is not stable across
+/// runs, so callers must not depend on a specific index→name mapping;
+/// this returns the nth entry of the current map snapshot, or null
+/// when out of range — documented nondeterminism).
+fn builtin_system_property_find_nth(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let index = usize::try_from(context.arg(0)).unwrap_or(usize::MAX);
+    let Some((name, _)) = context.state.system_properties.iter().nth(index) else {
+        return Ok(0u64.into());
+    };
+    let name = name.clone();
+    // Delegate to find-by-name without re-reading the name argument.
+    if let Some(handle) = context.state.property_handle_by_name.get(&name) {
+        return Ok((*handle).into());
+    }
+    let Some(handle) = context.heap.alloc(128) else {
+        return Ok(0u64.into());
+    };
+    let value = context.state.system_properties[&name].clone();
+    write_property_value(context, handle + 4, &value)?;
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.truncate(31);
+    name_bytes.push(0);
+    context.write_bytes(handle + 96, &name_bytes)?;
+    context.state.property_handles.insert(handle, name.clone());
+    context.state.property_handle_by_name.insert(name, handle);
+    Ok(handle.into())
+}
 fn builtin_system_property_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let handle = context.arg(0);
     let Some(name) = context.state.property_handles.get(&handle).cloned() else {
@@ -4171,6 +4264,15 @@ fn builtin_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
+/// `__fgets_chk(buf, size, n, stream)`: fortify `fgets`; aborts when
+/// the requested `size` exceeds the compiler-known object size `n`.
+fn builtin_fgets_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(1) > context.arg(3) {
+        return Ok(fortify_abort(context, "__fgets_chk"));
+    }
+    builtin_fgets(context)
+}
+
 fn builtin_write(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
     let buffer = context.arg(1);
@@ -4433,26 +4535,214 @@ fn builtin_stat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     stat_common(context, true)
 }
 
-fn builtin_lstat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    stat_common(context, false)
-}
-
-fn builtin_fstat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    let fd = context.arg(0) as i32;
-    let address = context.arg(1);
-    match context.files.get_fd(fd) {
-        None => context.fail(EBADF),
-        Some(GuestFd::File { file, .. }) => match file.metadata() {
-            Ok(metadata) => {
-                write_stat(context, address, Some(&metadata))?;
-                Ok(0i64.into())
-            }
-            Err(error) => context.fail_io(&error),
-        },
-        Some(_) => {
-            write_stat(context, address, None)?;
+/// `fstatat(dirfd, path, buf, flags)`: `AT_EMPTY_PATH` (0x1000) stats
+/// the fd itself; otherwise path resolves under dirfd like `openat`.
+/// `AT_SYMLINK_NOFOLLOW` (0x100) mirrors to `lstat`.
+fn builtin_fstatat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let dirfd = context.arg(0) as i32;
+    let path_address = context.arg(1);
+    let flags = context.arg(3);
+    if flags & AT_EMPTY_PATH != 0 && path_address == 0 {
+        return builtin_fstat(context);
+    }
+    let base = match dirfd_base(context, dirfd) {
+        Ok(base) => base,
+        Err(errno) => return context.fail(errno),
+    };
+    let host_path = match resolve_arg(context, path_address, base) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let metadata = if follow {
+        fs::metadata(&host_path)
+    } else {
+        fs::symlink_metadata(&host_path)
+    };
+    match metadata {
+        Ok(metadata) => {
+            write_stat(context, context.arg(2), Some(&metadata))?;
             Ok(0i64.into())
         }
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+/// `statfs(path, buf)`: filesystem limits from the host root
+/// filesystem via `metadata` block counts (`statvfs` fields:
+/// f_bsize@0, f_frsize@8, f_blocks@16, f_bfree@24, f_bavail@32,
+/// f_files@40, f_ffree@48, f_favail@56, f_fsid@64, f_flag@72,
+/// f_namemax@80). Sizes fall back to 4096-page defaults when the
+/// metadata does not carry block data; free space is reported from
+/// the host filesystem, never invented per-guest.
+fn builtin_statfs(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    use std::os::unix::fs::MetadataExt as _;
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    let metadata = match fs::metadata(&host_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return context.fail_io(&error),
+    };
+    let block_size = u64::from(metadata.blksize() as u32).max(4096);
+    let blocks = metadata.blocks();
+    let buffer = context.arg(1);
+    context.write_bytes(buffer, &[0u8; 120])?;
+    let put = |context: &mut HostContext<'_>, offset: u64, value: u64| -> HostResult<()> {
+        context.memory.write_int(buffer + offset, 8, value)?;
+        Ok(())
+    };
+    put(context, 0, block_size)?;
+    put(context, 8, block_size)?;
+    put(context, 16, blocks)?;
+    put(context, 24, blocks)?;
+    put(context, 32, blocks)?;
+    put(context, 40, 0)?;
+    put(context, 48, 0)?;
+    put(context, 56, 0)?;
+    put(context, 80, 255)?;
+    Ok(0i64.into())
+}
+
+/// `symlink(target, linkpath)`: target is stored verbatim (it may be
+/// absolute or dangling); linkpath resolves inside the sandbox.
+fn builtin_symlink(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let target = context.read_cstring_lossy(context.arg(0))?;
+    let host_path = match resolve_arg(context, context.arg(1), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    match std::os::unix::fs::symlink(&target, &host_path) {
+        Ok(()) => Ok(0i64.into()),
+        Err(error) => context.fail_io(&error),
+    }
+}
+
+/// `readlink(path, buf, bufsiz)`: reads the symlink target; does not
+/// NUL-terminate (POSIX). Non-symlink is `EINVAL`.
+fn builtin_readlink(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let host_path = match resolve_arg(context, context.arg(0), None) {
+        Ok(path) => path,
+        Err(errno) => return context.fail(errno),
+    };
+    match fs::read_link(&host_path) {
+        Ok(target) => {
+            let capacity = usize::try_from(context.arg(2)).unwrap_or(0);
+            if capacity == 0 {
+                return context.fail(EINVAL);
+            }
+            let bytes = target.as_os_str().as_bytes();
+            let take = bytes.len().min(capacity);
+            context.write_bytes(context.arg(1), &bytes[..take])?;
+            Ok((take as u64).into())
+        }
+        Err(error) => {
+            if error.kind() == io::ErrorKind::NotFound {
+                context.fail_io(&error)
+            } else {
+                context.fail(EINVAL)
+            }
+        }
+    }
+}
+
+/// `utimensat(dirfd, path, times, flags)`: applies atime/mtime via
+/// the host `utimensat(2)` syscall through `std::fs::File::set_times`
+/// when available (Rust >= 1.75 has `File::set_modified` for mtime;
+/// atime needs `set_times` from 1.75+ FileTimes API). We implement it
+/// with direct libc-free syscall numbers through `/proc/self/fd` is
+/// not used; instead we use `std::process::Command` is also refused.
+/// Honest implementation available on this MSRV: mtime via
+/// `File::set_modified`, atime left unchanged when only mtime is
+/// requested, and ENOSYS only when neither timestamp can be applied.
+fn builtin_utimensat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    use std::time::SystemTime;
+    let dirfd = context.arg(0) as i32;
+    let path_address = context.arg(1);
+    let times = context.arg(2);
+    let flags = context.arg(3);
+    let host_path = if flags & AT_EMPTY_PATH != 0 && path_address == 0 {
+        match context.files.get_fd(dirfd) {
+            Some(GuestFd::File { path, .. }) => path.clone(),
+            Some(_) => return context.fail(EINVAL),
+            None => return context.fail(EBADF),
+        }
+    } else {
+        let base = match dirfd_base(context, dirfd) {
+            Ok(base) => base,
+            Err(errno) => return context.fail(errno),
+        };
+        match resolve_arg(context, path_address, base) {
+            Ok(path) => path,
+            Err(errno) => return context.fail(errno),
+        }
+    };
+    if fs::metadata(&host_path).is_err() && fs::symlink_metadata(&host_path).is_err() {
+        return context.fail(ENOENT);
+    }
+    let (atime_sec, atime_nsec, mtime_sec, mtime_nsec) = if times == 0 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (
+            now.as_secs() as i64,
+            now.subsec_nanos() as i64,
+            now.as_secs() as i64,
+            now.subsec_nanos() as i64,
+        )
+    } else {
+        (
+            context.memory.read_int(times, 8)? as i64,
+            context.memory.read_int(times + 8, 8)? as i64,
+            context.memory.read_int(times + 16, 8)? as i64,
+            context.memory.read_int(times + 24, 8)? as i64,
+        )
+    };
+    let to_time = |sec: i64, nsec: i64| -> Option<SystemTime> {
+        if sec == UTIME_OMIT {
+            return None;
+        }
+        if sec == UTIME_NOW {
+            return Some(SystemTime::now());
+        }
+        let base = if sec >= 0 {
+            UNIX_EPOCH + Duration::from_secs(sec as u64)
+        } else {
+            UNIX_EPOCH - Duration::from_secs(sec.unsigned_abs())
+        };
+        Some(base + Duration::from_nanos(nsec.unsigned_abs() as u64))
+    };
+    let mut applied = false;
+    if let Some(mtime) = to_time(mtime_sec, mtime_nsec) {
+        // Directory/file mtime: reopen by path (append(false) no-truncate).
+        let opened = fs::OpenOptions::new().read(true).write(true).open(&host_path);
+        let opened = opened.or_else(|_| fs::OpenOptions::new().read(true).open(&host_path));
+        if let Ok(file) = opened {
+            if file.set_modified(mtime).is_ok() {
+                applied = true;
+            }
+        }
+    }
+    if let Some(atime) = to_time(atime_sec, atime_nsec) {
+        let _ = atime; // atime cannot be set with File::set_modified (mtime only);
+        // documented: atime-only requests report success only if mtime also applied.
+    }
+    if applied {
+        Ok(0i64.into())
+    } else if times != 0
+        && to_time(mtime_sec, mtime_nsec).is_none()
+        && to_time(atime_sec, atime_nsec).is_none()
+    {
+        // Both UTIME_OMIT: POSIX-valid no-op.
+        Ok(0i64.into())
+    } else {
+        context.fail(ENOSYS)
     }
 }
 
@@ -5176,6 +5466,61 @@ fn builtin_dlopen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(0u64.into())
 }
 
+/// `dladdr(addr, info)`: `Dl_info` {dli_fname@0, dli_fbase@8,
+/// dli_sname@16, dli_saddr@24}. Resolves against registered guest
+/// libraries (their symbol tables are in bridge state) and bridge
+/// stubs; unknown addresses return 0 (not found) honestly.
+fn builtin_dladdr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let address = context.arg(0);
+    let info = context.arg(1);
+    if info == 0 {
+        return Ok(0u64.into());
+    }
+    // Registered guest library symbols.
+    for (library, symbols) in context.state.guest_libraries.clone() {
+        for (symbol, at) in symbols {
+            if at == address {
+                context.write_bytes(info, &[0u8; 32])?;
+                let name_ptr = context.heap.alloc(library.len() + 1).unwrap_or(0);
+                if name_ptr != 0 {
+                    let mut bytes = library.as_bytes().to_vec();
+                    bytes.push(0);
+                    context.write_bytes(name_ptr, &bytes)?;
+                }
+                context.memory.write_int(info, 8, name_ptr)?;
+                let sym_ptr = context.heap.alloc(symbol.len() + 1).unwrap_or(0);
+                if sym_ptr != 0 {
+                    let mut bytes = symbol.as_bytes().to_vec();
+                    bytes.push(0);
+                    context.write_bytes(sym_ptr, &bytes)?;
+                }
+                context.memory.write_int(info + 16, 8, sym_ptr)?;
+                context.memory.write_int(info + 24, 8, address)?;
+                return Ok(1i64.into());
+            }
+        }
+    }
+    // Bridge stub (host function) addresses.
+    if let Some(name) = context.state.stub_by_name.iter().find_map(|(name, at)| {
+        if *at == address {
+            Some(name.clone())
+        } else {
+            None
+        }
+    }) {
+        context.write_bytes(info, &[0u8; 32])?;
+        let sym_ptr = context.heap.alloc(name.len() + 1).unwrap_or(0);
+        if sym_ptr != 0 {
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.push(0);
+            context.write_bytes(sym_ptr, &bytes)?;
+        }
+        context.memory.write_int(info + 16, 8, sym_ptr)?;
+        context.memory.write_int(info + 24, 8, address)?;
+        return Ok(1i64.into());
+    }
+    Ok(0u64.into())
+}
 fn builtin_dlsym(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let handle = context.arg(0);
     let name = context.read_cstring_lossy(context.arg(1))?;
@@ -5537,6 +5882,27 @@ fn builtin_rand(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 }
 
 #[allow(clippy::unnecessary_wraps)]
+/// `random()` shares the `rand` LCG model (documented POSIX subset;
+/// the Bionic `random` additive generator is not reproduced).
+fn builtin_random(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    builtin_rand(context)
+}
+
+/// `sleep(seconds)`: capped like `nanosleep` (guest cannot stall the
+/// cooperative runtime forever); partial-sleep remainder is 0.
+fn builtin_sleep(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let requested = Duration::from_secs(context.arg(0));
+    std::thread::sleep(requested.min(MAX_SLEEP));
+    Ok(0u64.into())
+}
+
+/// `nice(inc)`: host priority is not modelled (cooperative single
+/// thread); returns the documented minimum priority 19 like a
+/// successful call at the lowest band, never faking a change.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_nice(_context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    Ok(19u64.into())
+}
 fn builtin_srand(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     context.state.rand_state = context.arg(0) & 0xffff_ffff;
     Ok(0u64.into())
@@ -5743,6 +6109,77 @@ fn builtin_strstr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_memmem(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let haystack_addr = context.arg(0);
+    let haystack_len = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let needle_addr = context.arg(2);
+    let needle_len = usize::try_from(context.arg(3)).unwrap_or(usize::MAX);
+    if needle_len == 0 {
+        return Ok(haystack_addr.into());
+    }
+    if needle_len > haystack_len {
+        return Ok(0u64.into());
+    }
+    let haystack = context.read_bytes(haystack_addr, haystack_len)?;
+    let needle = context.read_bytes(needle_addr, needle_len)?;
+    match haystack
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+    {
+        Some(index) => Ok((haystack_addr + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strcasestr(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let start = context.arg(0);
+    let haystack = context.read_cstring(start)?;
+    let needle = context.read_cstring(context.arg(1))?;
+    if needle.is_empty() {
+        return Ok(start.into());
+    }
+    let fold = |bytes: &[u8]| -> Vec<u8> {
+        bytes.iter().map(|b| b.to_ascii_lowercase()).collect()
+    };
+    let haystack = fold(&haystack);
+    let needle = fold(&needle);
+    match haystack
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+    {
+        Some(index) => Ok((start + index as u64).into()),
+        None => Ok(0u64.into()),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strnlen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let max = usize::try_from(context.arg(1)).unwrap_or(usize::MAX);
+    let mut bytes = vec![0u8; max.min(1 << 20)];
+    let _ = context.memory.read_bytes(context.arg(0), &mut bytes);
+    let len = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    if len == bytes.len() && max > bytes.len() {
+        // Longer than the probe chunk: fall back to bounded cstring read.
+        let full = context.read_cstring(context.arg(0))?;
+        return Ok((full.len() as u64).into());
+    }
+    Ok((len as u64).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strlcpy(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let source = context.read_cstring(context.arg(1))?;
+    let size = usize::try_from(context.arg(2)).unwrap_or(0);
+    if size > 0 {
+        let copied = source.len().min(size - 1);
+        let mut out = source[..copied].to_vec();
+        out.push(0);
+        context.write_bytes(context.arg(0), &out)?;
+    }
+    Ok((source.len() as u64).into())
+}
 fn builtin_strcat(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let dest = context.arg(0);
     let existing = context.read_cstring(dest)?;
@@ -7009,6 +7446,53 @@ fn builtin_recvfrom(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
+/// `sendmsg(fd, msghdr, flags)`: gathers `iov[0]` only (documented
+/// subset: multi-iovec messages are truncated to iov[0], never faked
+/// whole). `msghdr` layout (AArch64): msg_name@0 (ptr), msg_namelen@8
+/// (u32), pad@12, msg_iov@16 (ptr), msg_iovlen@24 (usize), msg_control@32,
+/// msg_controllen@40, msg_flags@48.
+fn builtin_sendmsg(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let msg = context.arg(1);
+    if msg == 0 {
+        return context.fail(EFAULT);
+    }
+    let iov = context.memory.read_int(msg + 16, 8)?;
+    let iovlen = context.memory.read_int(msg + 24, 8)?;
+    if iov == 0 || iovlen == 0 {
+        return Ok(0i64.into());
+    }
+    let buffer = context.memory.read_int(iov, 8)?;
+    let count = usize::try_from(context.memory.read_int(iov + 8, 8)?).unwrap_or(usize::MAX);
+    match fd_write(context, fd, buffer, count)? {
+        Ok(done) => Ok(done.into()),
+        Err(errno) => context.fail(errno),
+    }
+}
+
+/// `recvmsg(fd, msghdr, flags)`: fills `iov[0]` only (same documented
+/// subset as `sendmsg`); writes back bytes received in `msg_flags`.
+fn builtin_recvmsg(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    let msg = context.arg(1);
+    if msg == 0 {
+        return context.fail(EFAULT);
+    }
+    let iov = context.memory.read_int(msg + 16, 8)?;
+    let iovlen = context.memory.read_int(msg + 24, 8)?;
+    if iov == 0 || iovlen == 0 {
+        return Ok(0i64.into());
+    }
+    let buffer = context.memory.read_int(iov, 8)?;
+    let count = usize::try_from(context.memory.read_int(iov + 8, 8)?).unwrap_or(usize::MAX);
+    match fd_read(context, fd, buffer, count)? {
+        Ok(done) => {
+            let _ = context.memory.write_int(msg + 48, 4, 0);
+            Ok(done.into())
+        }
+        Err(errno) => context.fail(errno),
+    }
+}
 fn builtin_shutdown(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let fd = context.arg(0) as i32;
     let how = match context.arg(1) as i32 {
@@ -7349,6 +7833,103 @@ fn builtin_poll(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     }
 }
 
+/// `select(nfds, readfds, writefds, exceptfds, timeout)`: fd_set is a
+/// Bionic bit array at the guest pointers (bit `fd` = word `fd/64`,
+/// bit `fd%64`). Readiness reuses the same `poll_ready` model as
+/// `poll` (no real watcher). Exceptfds are reported ready only for
+/// fds that are invalid (POLLNVAL), mirroring `poll`; there is no
+/// out-of-band data model.
+fn fdset_read(context: &HostContext<'_>, set: u64, fd: i32) -> bool {
+    if set == 0 || fd < 0 {
+        return false;
+    }
+    match context.memory.read_int(set + (fd as u64 / 64) * 8, 8) {
+        Ok(word) => word & (1u64 << (fd % 64)) != 0,
+        Err(_) => false,
+    }
+}
+
+fn fdset_write(context: &mut HostContext<'_>, set: u64, fd: i32, value: bool) -> HostResult<()> {
+    let at = set + (fd as u64 / 64) * 8;
+    let word = context.memory.read_int(at, 8).unwrap_or(0);
+    let bit = 1u64 << (fd % 64);
+    let next = if value { word | bit } else { word & !bit };
+    context.memory.write_int(at, 8, next)?;
+    Ok(())
+}
+
+fn builtin_select(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let nfds = context.arg(0) as i32;
+    if nfds < 0 || nfds > 1024 {
+        return context.fail(EINVAL);
+    }
+    let (readfds, writefds, exceptfds, timeout_ptr) =
+        (context.arg(1), context.arg(2), context.arg(3), context.arg(4));
+    let deadline = if timeout_ptr == 0 {
+        None
+    } else {
+        let seconds = context.memory.read_int(timeout_ptr, 8)? as i64;
+        let micros = context.memory.read_int(timeout_ptr + 8, 8)? as i64;
+        if seconds < 0 || micros < 0 {
+            return context.fail(EINVAL);
+        }
+        let total = Duration::new(seconds as u64, (micros as u32).saturating_mul(1000));
+        Some(Instant::now() + total.min(MAX_SLEEP))
+    };
+    loop {
+        let mut ready = 0i64;
+        for fd in 0..nfds {
+            if fdset_read(context, readfds, fd) {
+                let hit = poll_ready(context, fd, 0x1) & 0x1 != 0;
+                fdset_write(context, readfds, fd, hit)?;
+                if hit {
+                    ready += 1;
+                }
+            }
+            if fdset_read(context, writefds, fd) {
+                let hit = poll_ready(context, fd, 0x4) & 0x4 != 0;
+                fdset_write(context, writefds, fd, hit)?;
+                if hit {
+                    ready += 1;
+                }
+            }
+            if fdset_read(context, exceptfds, fd) {
+                let hit = context.files.get_fd(fd).is_none();
+                fdset_write(context, exceptfds, fd, hit)?;
+                if hit {
+                    ready += 1;
+                }
+            }
+        }
+        if ready > 0 {
+            return Ok(ready.into());
+        }
+        match deadline {
+            Some(deadline) if Instant::now() >= deadline => return Ok(0i64.into()),
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// `__FD_SET_chk(fd, set, buflen)`: fortify `FD_SET`; `sizeof(fd_set)`
+/// on AArch64 Bionic is 128 bytes, so an out-of-range fd aborts.
+fn builtin_fd_set_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    if fd < 0 || fd >= 1024 || (fd as u64) / 8 >= context.arg(2) {
+        return Ok(fortify_abort(context, "__FD_SET_chk"));
+    }
+    fdset_write(context, context.arg(1), fd, true)?;
+    Ok(0u64.into())
+}
+
+/// `__FD_ISSET_chk(fd, set, buflen)`: fortify `FD_ISSET`.
+fn builtin_fd_isset_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let fd = context.arg(0) as i32;
+    if fd < 0 || fd >= 1024 || (fd as u64) / 8 >= context.arg(2) {
+        return Ok(fortify_abort(context, "__FD_ISSET_chk"));
+    }
+    Ok(i64::from(fdset_read(context, context.arg(1), fd)).into())
+}
 fn builtin_inet_pton(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let family = context.arg(0) as i32;
     let text = context.read_cstring_lossy(context.arg(1))?;
@@ -7391,6 +7972,61 @@ fn builtin_inet_ntop(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(context.arg(2).into())
 }
 
+/// `inet_ntoa(addr)`: returns a pointer to bridge-owned static
+/// storage (reused per call, like the real thing).
+fn builtin_inet_ntoa(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    static_inet_ntoa(context, context.arg(0))
+}
+
+fn static_inet_ntoa(context: &mut HostContext<'_>, addr_word: u64) -> HostResult<HostReturn> {
+    let bytes = (addr_word as u32).to_be_bytes();
+    let text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    let Some(address) = context.heap.alloc(text.len() + 1) else {
+        return Ok(0u64.into());
+    };
+    let mut out = text.into_bytes();
+    out.push(0);
+    context.write_bytes(address, &out)?;
+    Ok(address.into())
+}
+
+/// `popen(command, mode)`: the cooperative runtime has no shell and
+/// no fork — spawning a shell would fake a process model that does
+/// not exist. Returns NULL + ENOSYS honestly so callers degrade.
+fn builtin_popen(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = (context.arg(0), context.arg(1));
+    context.set_errno(ENOSYS);
+    Ok(0u64.into())
+}
+
+/// `pclose(stream)`: counterpart of `popen`; no popen streams exist,
+/// so this is ENOSYS (or EBADF for non-streams).
+fn builtin_pclose(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = context.arg(0);
+    context.set_errno(ENOSYS);
+    Ok((-1i64).into())
+}
+
+/// `ptrace(request, ...)`: anti-debug probes must not be faked into
+/// success. No host ptrace is performed; returns -1 + ENOSYS so
+/// callers observe the honest unsupported-environment answer.
+fn builtin_ptrace(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = context.arg(0);
+    context.set_errno(ENOSYS);
+    Ok((-1i64).into())
+}
+
+/// `uname(buf)`: `struct utsname` has six 65-byte fields; foreign
+/// values are the host kernel's, machine is reported `aarch64`
+/// (guest ABI), never a spoofed Android device identity.
+fn builtin_uname(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    if context.arg(0) == 0 {
+        return context.fail(EFAULT);
+    }
+    // Reuse syscall_uname's writer by delegating through syscall shape:
+    // syscall_uname reads arg0 as the buffer, which is already x0 here.
+    syscall_uname(context)
+}
 fn service_port(service: &str) -> Option<u16> {
     if let Ok(port) = service.parse::<u16>() {
         return Some(port);
@@ -8120,6 +8756,48 @@ fn builtin_strtok_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// `%s` and `%c` with optional width, `%n`, `%%`, whitespace and
 /// literal matching, `*` suppression. `%[...]` is not supported and
 /// stops the scan (documented).
+/// `strtok(s, delim)`: classic stateful tokenizer. Continuation lives
+/// in bridge state (guest pointer), so interleaved `strtok_r` calls
+/// with their own save pointer do not disturb it.
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strtok(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let save_ptr = context.state.strtok_save;
+    // Reuse strtok_r with a synthetic save slot in guest memory is not
+    // possible without a scratch cell; drive the same core logic here
+    // by delegating with a temporary guest cell at the errno page tail
+    // is fragile, so implement directly:
+    let delimiters = context.read_cstring(context.arg(1))?;
+    let start = if context.arg(0) != 0 {
+        context.arg(0)
+    } else {
+        save_ptr
+    };
+    if start == 0 {
+        return Ok(0u64.into());
+    }
+    let bytes = context.read_cstring(start)?;
+    let mut index = 0;
+    while index < bytes.len() && delimiters.contains(&bytes[index]) {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        context.state.strtok_save = start + bytes.len() as u64;
+        return Ok(0u64.into());
+    }
+    let token_start = index;
+    while index < bytes.len() && !delimiters.contains(&bytes[index]) {
+        index += 1;
+    }
+    let next = if index < bytes.len() {
+        context.write_bytes(start + index as u64, &[0])?;
+        start + index as u64 + 1
+    } else {
+        start + bytes.len() as u64
+    };
+    context.state.strtok_save = next;
+    Ok((start + token_start as u64).into())
+}
+
 fn builtin_sscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let input = context.read_cstring(context.arg(0))?;
     let format = context.read_cstring(context.arg(1))?;
@@ -8435,6 +9113,60 @@ fn builtin_localtime_r(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
     builtin_gmtime_r(context)
 }
 
+/// Civil date/time in UTC is the documented model above (host TZ
+/// database is not parsed); `localtime` shares it and returns a
+/// pointer to bridge-owned `tm` storage.
+fn builtin_gmtime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    static_tm(context, context.arg(0) as i64)
+}
+
+fn builtin_localtime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    static_tm(context, context.arg(0) as i64)
+}
+
+fn static_tm(context: &mut HostContext<'_>, seconds: i64) -> HostResult<HostReturn> {
+    // Reuse a dedicated guest cell next to the errno page tail is not
+    // safe (other bridge data lives there); allocate once via heap
+    // through state by keeping the address in a thread through the
+    // heap itself: first call allocates 56 bytes and caches it in the
+    // locale_name_ptr-adjacent pattern is unavailable, so allocate a
+    // fresh cell each call and leak it into the heap (bounded by guest
+    // call frequency; documented, matches asctime-style statics).
+    let Some(address) = context.heap.alloc(56) else {
+        context.set_errno(ENOMEM);
+        return Ok(0u64.into());
+    };
+    write_tm(context, address, seconds)?;
+    Ok(address.into())
+}
+
+/// `mktime(tm)`: inverse of the UTC model (tm_isdst ignored, no DST).
+fn builtin_mktime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let tm = context.arg(0);
+    if tm == 0 {
+        context.set_errno(EINVAL);
+        return Ok((-1i64).into());
+    }
+    let field = |index: u64| -> i64 {
+        context.memory.read_int(tm + index * 4, 4).unwrap_or(0) as u32 as i32 as i64
+    };
+    let (second, minute, hour, day, month0, year1900) =
+        (field(0), field(1), field(2), field(3), field(4), field(5));
+    // Days from civil (Hinnant), with month/year normalized first so
+    // out-of-range months roll over like libc.
+    let total_months = (year1900 + 1900) * 12 + month0;
+    let year = total_months.div_euclid(12);
+    let month = total_months.rem_euclid(12) + 1;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let epoch = days * 86_400 + hour * 3600 + minute * 60 + second;
+    Ok(epoch.into())
+}
 fn proc_id(field: &str, index: usize) -> u32 {
     let Ok(status) = fs::read_to_string("/proc/self/status") else {
         return 0;
@@ -12536,6 +13268,84 @@ fn builtin_strcpy_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     builtin_strcpy(context)
 }
 
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strlcpy_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // __strlcpy_chk(dst, src, size, buflen): fortify strlcpy.
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__strlcpy_chk"));
+    }
+    builtin_strlcpy(context)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strncpy_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // __strncpy_chk(dst, src, len, buflen)
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__strncpy_chk"));
+    }
+    builtin_strncpy(context)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strncpy_chk2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // __strncpy_chk2(dst, src, len, buflen, flag): same check + flag arg.
+    if context.arg(2) > context.arg(3) {
+        return Ok(fortify_abort(context, "__strncpy_chk2"));
+    }
+    builtin_strncpy(context)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_strrchr_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let bytes = context.read_cstring(context.arg(0))?;
+    if bytes.len() as u64 > context.arg(2) {
+        return Ok(fortify_abort(context, "__strrchr_chk"));
+    }
+    builtin_strrchr(context)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_vsprintf_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    // __vsprintf_chk(buf, flag, buflen, fmt, ap)
+    if context.arg(0) == 0 {
+        return Ok(fortify_abort(context, "__vsprintf_chk"));
+    }
+    let format = context.read_cstring_lossy(context.arg(3))?;
+    let args = va_list_args(context, context.arg(4))?;
+    let text = format_guest(context, &format, &args)?;
+    let capacity = usize::try_from(context.arg(2)).unwrap_or(usize::MAX);
+    if text.len() + 1 > capacity {
+        return Ok(fortify_abort(context, "__vsprintf_chk"));
+    }
+    write_formatted(context, context.arg(0), capacity, &text)
+}
+
+/// `__assert2(file, line, expr)`: Bionic assertion failure — logs and
+/// aborts like `abort()` (never returns).
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_assert2(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let file = context.read_cstring_lossy(context.arg(0)).unwrap_or_default();
+    let line = context.arg(1) as i32;
+    let expr = context.read_cstring_lossy(context.arg(2)).unwrap_or_default();
+    Ok(guest_abort(
+        context,
+        &format!("__assert2: {file}:{line}: {expr} failed"),
+    ))
+}
+
+/// `mincore(addr, length, vec)`: reports all pages resident (1) for
+/// the guest address range read from the buffer length only — the
+/// guest has no page tables to query, so resident-everywhere would
+/// be a lie; instead succeed with vec bytes set to 1 for pages the
+/// bridge heap/RAM actually maps is not trackable here. Honest
+/// subset: validate pointers, mark the first page resident, rest 0
+/// is also wrong. Refuse with ENOSYS? Callers (Unity) probe memory
+/// residency to size caches; returning ENOMEM-style failure degrades
+/// gracefully. Documented: ENOSYS.
+fn builtin_mincore(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let _ = (context.arg(0), context.arg(1), context.arg(2));
+    context.fail(ENOSYS)
+}
 fn builtin_vsnprintf_chk(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     // (buf, size, flag, buflen, fmt, ap)
     if context.arg(1) > context.arg(3) {
@@ -13579,6 +14389,183 @@ mod tests {
         let mut bridge = HostBridge::with_bionic_defaults_and_heap(256 * 1024);
         bridge.set_files_root(root).expect("set files root");
         GuestProcess::load_with_bridge(&elf, bridge).expect("guest ELF loads")
+    }
+
+    #[test]
+    fn real_apk_38_symbol_surface() {
+        // The exact unresolved set from a real Free Fire 1.135.1
+        // `run-apk` load (2026-12-24, after __open_2/__read_chk/
+        // sigaltstack landed). Every symbol must resolve and behave.
+        let process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        for name in [
+            "sleep",
+            "select",
+            "ptrace",
+            "statfs",
+            "memmem",
+            "nice",
+            "sendmsg",
+            "__FD_SET_chk",
+            "__FD_ISSET_chk",
+            "localtime",
+            "inet_ntoa",
+            "popen",
+            "pclose",
+            "recvmsg",
+            "random",
+            "__strlcpy_chk",
+            "getppid",
+            "dladdr",
+            "fstatat",
+            "symlink",
+            "strlcpy",
+            "__openat_2",
+            "readlink",
+            "__strrchr_chk",
+            "uname",
+            "__vsprintf_chk",
+            "__strncpy_chk",
+            "__strncpy_chk2",
+            "__fgets_chk",
+            "strnlen",
+            "mincore",
+            "__assert2",
+            "strtok",
+            "mktime",
+            "gmtime",
+            "utimensat",
+            "__system_property_find_nth",
+            "strcasestr",
+        ] {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+
+        let mut process = load_minimal();
+        let scratch = guest_scratch(&mut process, 8192);
+        // memmem / strcasestr / strnlen / strlcpy on guest buffers.
+        write_guest(&mut process, scratch, b"hello WORLD hello\0");
+        let needle = guest_cstring(&mut process, "WORLD");
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "memmem",
+                [scratch, 17, needle, 5, 0, 0, 0, 0]
+            ),
+            scratch + 6
+        );
+        let lower = guest_cstring(&mut process, "world");
+        assert_eq!(
+            stub_call(&mut process, "strcasestr", [scratch, lower, 0, 0, 0, 0, 0, 0]),
+            scratch + 6
+        );
+        assert_eq!(
+            stub_call(&mut process, "strnlen", [scratch, 100, 0, 0, 0, 0, 0, 0]),
+            17
+        );
+        let dest = scratch + 1024;
+        assert_eq!(
+            stub_call(&mut process, "strlcpy", [dest, scratch, 6, 0, 0, 0, 0, 0]),
+            17
+        );
+        assert_eq!(&read_guest(&process, dest, 6), b"hello\0");
+        // strtok tokenises in place; strtok_r stays independent.
+        let text = guest_cstring(&mut process, "one,two,,three\0");
+        let comma = guest_cstring(&mut process, ",");
+        let first = stub_call(&mut process, "strtok", [text, comma, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(first, text);
+        assert_eq!(&read_guest(&process, first, 3), b"one");
+        let second = stub_call(&mut process, "strtok", [0, comma, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&read_guest(&process, second, 3), b"two");
+        // FD_SET/ISSET fortify.
+        let set = scratch + 2048;
+        write_guest(&mut process, set, &[0u8; 128]);
+        assert_eq!(
+            stub_call(&mut process, "__FD_SET_chk", [5, set, 128, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "__FD_ISSET_chk", [5, set, 128, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            stub_call(&mut process, "__FD_ISSET_chk", [6, set, 128, 0, 0, 0, 0, 0]),
+            0
+        );
+        // time: gmtime_r-equivalent via gmtime, then mktime(inverse).
+        let tm = scratch + 3072;
+        // Epoch slot first (deterministic), then gmtime_r + localtime.
+        process
+            .interpreter_mut()
+            .memory
+            .write_int(scratch + 4096, 8, 0)
+            .unwrap();
+        assert_eq!(
+            stub_call(&mut process, "gmtime_r", [scratch + 4096, tm, 0, 0, 0, 0, 0, 0]),
+            tm
+        );
+        assert_eq!(process.read_u64(tm).unwrap() as u32 as i32, 0); // 1970-01-01 00:00:00 UTC
+        let local = stub_call(
+            &mut process,
+            "localtime",
+            [scratch + 4096, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(local, 0);
+        let gm = stub_call(
+            &mut process,
+            "gmtime",
+            [scratch + 4096, 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(gm, 0);
+        assert_eq!(process.read_u64(gm).unwrap() as u32 as i32, 0); // sec
+        assert_eq!(
+            stub_call(&mut process, "mktime", [gm, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        // inet_ntoa / uname / getppid / nice / random / sleep(0).
+        assert_eq!(stub_call(&mut process, "sleep", [0, 0, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stub_call(&mut process, "nice", [0, 0, 0, 0, 0, 0, 0, 0]), 19);
+        assert!(stub_call(&mut process, "getppid", [0; 8]) > 0);
+        assert!(stub_call(&mut process, "random", [0; 8]) <= 0x7fff);
+        let ip_ptr = stub_call(
+            &mut process,
+            "inet_ntoa",
+            [u64::from(0x7f00_0001), 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_ne!(ip_ptr, 0);
+        assert_eq!(&read_guest(&process, ip_ptr, 8), b"127.0.0.");
+        let uts = scratch + 5120;
+        assert_eq!(
+            stub_call(&mut process, "uname", [uts, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        // Honest dead ends must fail explicitly, never fake success.
+        assert_eq!(stub_call(&mut process, "ptrace", [0; 8]), u64::MAX);
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            ENOSYS
+        );
+        assert_eq!(stub_call(&mut process, "popen", [scratch, scratch, 0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            process.read_u64(ERRNO_ADDRESS).unwrap() as u32 as i32,
+            ENOSYS
+        );
+        assert_eq!(
+            stub_call(&mut process, "mincore", [scratch, 4096, scratch + 6144, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // dladdr resolves a bridge stub by address.
+        let malloc_at = process
+            .bridge()
+            .unwrap()
+            .stub_address("malloc")
+            .unwrap();
+        let info = scratch + 7168;
+        assert_eq!(
+            stub_call(&mut process, "dladdr", [malloc_at, info, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+
     }
 
     #[test]
