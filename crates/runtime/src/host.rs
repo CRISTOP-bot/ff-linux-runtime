@@ -5546,9 +5546,6 @@ fn builtin_pthread_getspecific(context: &mut HostContext<'_>) -> HostResult<Host
     Ok(specific_map(context).get(&key).copied().unwrap_or(0).into())
 }
 
-/// `pthread_once`: guest word 0 = not run, 1 = done, 2 = running
-/// (re-entry returns EDEADLK instead of deadlocking cooperatively).
-
 /// `__libc_init(main, argc, argv, envp, ...)` (Bionic entry): the
 /// caller is the guest `main` wrapper (e.g. libmain's `_start` shim
 /// pattern) asking the C library to run `main(argc, argv, envp)` and
@@ -5574,6 +5571,8 @@ fn builtin_libc_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     Ok(result.into())
 }
 
+/// `pthread_once`: guest word 0 = not run, 1 = done, 2 = running
+/// (re-entry returns EDEADLK instead of deadlocking cooperatively).
 fn builtin_pthread_once(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let once_ptr = context.arg(0);
     let routine = context.arg(1);
