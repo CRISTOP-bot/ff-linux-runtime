@@ -4369,7 +4369,8 @@ fn fd_write(
         }
         Some(_) => {}
     }
-    if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
+    let is_eventfd = matches!(context.files.get_fd(fd), Some(GuestFd::Eventfd { .. }));
+    if is_eventfd {
         if count < 8 {
             return Ok(Err(EINVAL));
         }
@@ -4378,9 +4379,11 @@ fn fd_write(
         if add == u64::MAX {
             return Ok(Err(EINVAL));
         }
-        match value.checked_add(add) {
-            Some(sum) => *value = sum,
-            None => *value = u64::MAX,
+        if let Some(GuestFd::Eventfd { value, .. }) = context.files.get_fd_mut(fd) {
+            match value.checked_add(add) {
+                Some(sum) => *value = sum,
+                None => *value = u64::MAX,
+            }
         }
         return Ok(Ok(8));
     }
@@ -8985,7 +8988,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                 context.state.getopt_optopt = 0;
                 context.state.getopt_optind = optind + 1;
                 getopt_sync(context);
-                return Ok(u64::from(b'?'));
+                return Ok(u64::from(b'?').into());
             }
             // Argument handling.
             let mut consumed_next = false;
@@ -9011,7 +9014,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
                     context.state.getopt_optind = optind + 1;
                     getopt_sync(context);
                     let lead = optstring.first().copied().unwrap_or(0);
-                    return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
+                    return Ok(HostReturn::from(u64::from(if lead == b':' { b':' } else { b'?' })));
                 }
             } else if has_arg == 2 {
                 if inline_argv.is_some() {
@@ -9034,7 +9037,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
             }
             context.state.getopt_optind = optind + if consumed_next { 2 } else { 1 };
             getopt_sync(context);
-            return Ok(u64::from(val as u8));
+            return Ok(u64::from(val as u8).into());
         }
         if context.state.getopt_opterr != 0 {
             let name = String::from_utf8_lossy(name_bytes).into_owned();
@@ -9047,7 +9050,7 @@ fn builtin_getopt_long(context: &mut HostContext<'_>) -> HostResult<HostReturn> 
         context.state.getopt_optopt = 0;
         context.state.getopt_optind = optind + 1;
         getopt_sync(context);
-        return Ok(u64::from(b'?'));
+        return Ok(u64::from(b'?').into());
     }
     if current == b"--".to_vec() {
         context.state.getopt_optind = optind + 1;
@@ -9169,11 +9172,11 @@ fn getopt_short(
             context
                 .memory
                 .write_int(OPTIND_ADDRESS, 4, u64::from(optind as u32))?;
-            return Ok(u64::from(b'?'));
+            return Ok(u64::from(b'?').into());
         }
         context.state.getopt_optind = optind + 1;
         getopt_sync(context);
-        return Ok(u64::from(b'?'));
+        return Ok(u64::from(b'?').into());
     };
     let wants_arg = spec.get(pos + 1).copied() == Some(b':');
     let wants_optional =
@@ -9188,7 +9191,7 @@ fn getopt_short(
         }
         context.state.getopt_optind = optind + 1;
         getopt_sync(context);
-        return Ok(u64::from(ch));
+        return Ok(u64::from(ch).into());
     }
     if wants_arg {
         if resume + 1 < body.len() {
@@ -9210,21 +9213,21 @@ fn getopt_short(
             context.state.getopt_optind = optind + 1;
             getopt_sync(context);
             let lead = optstring.first().copied().unwrap_or(0);
-            return Ok(u64::from(if lead == b':' { b':' } else { b'?' }));
+            return Ok(HostReturn::from(u64::from(if lead == b':' { b':' } else { b'?' })));
         }
         getopt_sync(context);
-        return Ok(u64::from(ch));
+        return Ok(u64::from(ch).into());
     }
     // Flag option.
     context.state.getopt_optarg = 0;
     if resume + 1 < body.len() {
         context.state.getopt_optarg = element_ptr + 1 + (resume + 1) as u64;
         getopt_sync(context);
-        return Ok(u64::from(ch));
+        return Ok(u64::from(ch).into());
     }
     context.state.getopt_optind = optind + 1;
     getopt_sync(context);
-    Ok(u64::from(ch))
+    Ok(u64::from(ch).into())
 }
 
 /// `tzset(void)`: UTC model — re-asserts the tz cells (already
@@ -9299,13 +9302,13 @@ fn builtin_epoll_ctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     if context.files.get_fd(fd).is_none() {
         return context.fail(EBADF);
     }
-    let read_event = |context: &HostContext<'_>| -> HostResult<(u32, u64)> {
-        if event_ptr == 0 {
-            return Ok((0, 0));
-        }
+    // Read the event BEFORE the mutable borrow of the watch list.
+    let (events, data) = if event_ptr == 0 {
+        (0u32, 0u64)
+    } else {
         let events = context.memory.read_int(event_ptr, 4)? as u32;
         let data = context.memory.read_int(event_ptr + 8, 8)?;
-        Ok((events, data))
+        (events, data)
     };
     let Some(GuestFd::Epoll { watches }) = context.files.get_fd_mut(epfd) else {
         return context.fail(EBADF);
@@ -9316,7 +9319,6 @@ fn builtin_epoll_ctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             if existing.is_some() {
                 return context.fail(EEXIST);
             }
-            let (events, data) = read_event(context)?;
             watches.push((fd, events, data));
             Ok(0i64.into())
         }
@@ -9324,7 +9326,6 @@ fn builtin_epoll_ctl(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
             let Some(slot) = existing else {
                 return context.fail(ENOENT);
             };
-            let (events, data) = read_event(context)?;
             watches[slot] = (fd, events, data);
             Ok(0i64.into())
         }
