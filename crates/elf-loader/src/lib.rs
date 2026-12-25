@@ -1418,7 +1418,7 @@ mod tests {
         // One RELA: offset 0x3000, symbol 2716, type ABS64 (257).
         let rela = 0x11000usize;
         b[rela..rela + 8].copy_from_slice(&0x3000u64.to_le_bytes());
-        b[rela + 8..rela + 16].copy_from_slice(&((2716u64 << 32) | 257).to_le_bytes());
+        b[rela + 8..rela + 16].copy_from_slice(&((2716u64 << 32) | 0x0101).to_le_bytes());
         b[rela + 16..rela + 24].copy_from_slice(&0i64.to_le_bytes());
         // Lying GNU hash: nbuckets=1, symoffset=1, bloom 1 -> count 1.
         let gh = 0x12000usize;
