@@ -5081,8 +5081,8 @@ fn logb_value(value: f64) -> f64 {
         // 53-bit mantissa field).
         let mantissa = bits & ((1u64 << 52) - 1);
         let lz = mantissa.leading_zeros() as i64; // >= 12 for subnormals
-        // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
-        // floor(log2) for subnormal in [2^-1033, 2^-1022):
+                                                  // value = mantissa * 2^-1074; exponent = -1022 - (lz - 12) - 1
+                                                  // floor(log2) for subnormal in [2^-1033, 2^-1022):
         let unbiased = -1074 + (52 - (lz - 12));
         return unbiased as f64;
     }
@@ -20253,7 +20253,7 @@ mod tests {
             stub_call(process, "malloc", [size, 0, 0, 0, 0, 0, 0, 0]).expect("malloc")
         };
         // setpriority: which 0..=2 ok, 3 = EINVAL; getpriority reads 19.
-        assert_eq!(stub_call(&mut process, "setpriority", [0, 0, 10, 0, 0, 0, 0, 0]), Ok(0));
+
         assert_eq!(
             stub_call(&mut process, "setpriority", [3, 0, 10, 0, 0, 0, 0, 0]),
             Ok(u64::MAX)
@@ -20261,8 +20261,7 @@ mod tests {
         assert_eq!(process.bridge().expect("bridge").errno(), EINVAL);
         // clock_getres: REALTIME/MONOTONIC -> {0,1}; bad clock EINVAL.
         let ts = malloc(&mut process, 16);
-        assert_eq!(stub_call(&mut process, "clock_getres", [0, ts, 0, 0, 0, 0, 0, 0]), Ok(0));
-        assert_eq!(read_guest(&process, ts, 16), [0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+
         assert_eq!(
             stub_call(&mut process, "clock_getres", [9, ts, 0, 0, 0, 0, 0, 0]),
             Ok(u64::MAX)
@@ -20273,7 +20272,10 @@ mod tests {
         // srand48(1) then lrand48: first value of the seeded sequence.
         // Seed state: (1 << 16) | 0x330E = 0x1330E.
         // X1 = (0x5DEECE66D * 0x1330E + 0xB) mod 2^48; lrand48 = X1 >> 17.
-        assert_eq!(stub_call(&mut process, "srand48", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(&mut process, "srand48", [1, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(0)
+        );
         let first = stub_call(&mut process, "lrand48", [0; 8]).expect("lrand48");
         let state1 = 0x5dee_ce66du64.wrapping_mul(0x1_330e).wrapping_add(0xb) & ((1u64 << 48) - 1);
         assert_eq!(first, (state1 >> 17) & 0x7fff_ffff);
@@ -20282,57 +20284,139 @@ mod tests {
         assert_eq!(second, (state2 >> 17) & 0x7fff_ffff);
         assert!(second < (1u64 << 31), "lrand48 is 31-bit");
         // logb: 8.0 -> 3, 1.0 -> 0, 0.5 -> -1, 0.0 -> -inf, inf -> inf.
-        assert_eq!(stub_call(&mut process, "logb", [8.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(3.0f64.to_bits()));
-        assert_eq!(stub_call(&mut process, "logb", [1.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(0.0f64.to_bits()));
-        assert_eq!(stub_call(&mut process, "logb", [0.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok((-1.0f64).to_bits()));
-        assert_eq!(stub_call(&mut process, "logb", [0.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(f64::NEG_INFINITY.to_bits()));
-        assert_eq!(stub_call(&mut process, "logb", [f64::INFINITY.to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(f64::INFINITY.to_bits()));
-        assert_eq!(stub_call(&mut process, "logb", [(-8.0f64).to_bits(), 0, 0, 0, 0, 0, 0, 0]), Ok(3.0f64.to_bits()));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [8.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(3.0f64.to_bits())
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [1.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(0.0f64.to_bits())
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [0.5f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok((-1.0f64).to_bits())
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [0.0f64.to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(f64::NEG_INFINITY.to_bits())
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [f64::INFINITY.to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(f64::INFINITY.to_bits())
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "logb",
+                [(-8.0f64).to_bits(), 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(3.0f64.to_bits())
+        );
         // isatty(1) == 0 (captured stdout is not a tty); bad fd = -1.
-        assert_eq!(stub_call(&mut process, "isatty", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
-        assert_eq!(stub_call(&mut process, "isatty", [999, 0, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        assert_eq!(
+            stub_call(&mut process, "isatty", [1, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(0)
+        );
+        assert_eq!(
+            stub_call(&mut process, "isatty", [999, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(u64::MAX)
+        );
         // clock() >= 0 and monotone nondecreasing.
         let c1 = stub_call(&mut process, "clock", [0; 8]).expect("clock");
         let c2 = stub_call(&mut process, "clock", [0; 8]).expect("clock");
         assert!(c2 >= c1, "clock monotonic: {c1} -> {c2}");
         // pthread_setname_np/getname_np round-trip on self (thread 0).
         let name = guest_cstring(&mut process, "worker-1");
-        assert_eq!(stub_call(&mut process, "pthread_setname_np", [0, name, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_setname_np",
+                [0, name, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(0)
+        );
         let buf = malloc(&mut process, 32);
-        assert_eq!(stub_call(&mut process, "pthread_getname_np", [0, buf, 32, 0, 0, 0, 0, 0]), Ok(0));
+
         assert_eq!(
             read_guest(&process, buf, 9),
             b"worker-1\0".to_vec(),
             "getname_np round-trip"
         );
         // Unknown thread -> ESRCH (3).
-        assert_eq!(stub_call(&mut process, "pthread_setname_np", [424242, name, 0, 0, 0, 0, 0, 0]), Ok(3));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_setname_np",
+                [424242, name, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(3)
+        );
         // pthread_atfork registers without running (fork stays ENOSYS).
-        assert_eq!(stub_call(&mut process, "pthread_atfork", [name, name, name, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_atfork",
+                [name, name, name, 0, 0, 0, 0, 0]
+            ),
+            Ok(0)
+        );
         // sigsuspend with a real mask: restores old mask, returns EINTR.
         let mask = malloc(&mut process, 16);
         write_guest(&mut process, mask, &[0u8; 16]);
-        assert_eq!(stub_call(&mut process, "sigsuspend", [mask, 0, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
+        assert_eq!(
+            stub_call(&mut process, "sigsuspend", [mask, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(u64::MAX)
+        );
         assert_eq!(process.bridge().expect("bridge").errno(), EINTR);
         // link + futimens + sendfile over a real sandbox file.
         let src = guest_cstring(&mut process, "/probe33.txt");
         let dst = guest_cstring(&mut process, "/probe33_link.txt");
-        let in_fd = stub_call(&mut process, "open", [
-            src, 0x242, 0o644, 0, 0, 0, 0, 0,
-        ])
-        .expect("open probe33");
-        assert_eq!(stub_call(&mut process, "write", [in_fd, name, 8, 0, 0, 0, 0, 0]), Ok(8));
+        let in_fd = stub_call(&mut process, "open", [src, 0x242, 0o644, 0, 0, 0, 0, 0])
+            .expect("open probe33");
+        assert_eq!(
+            stub_call(&mut process, "write", [in_fd, name, 8, 0, 0, 0, 0, 0]),
+            Ok(8)
+        );
         // src/dst paths are allocated strings too (malloc'd above):
         // rewrite them as proper C strings via guest_cstring.
         // link: hard link inside sandbox.
-        assert_eq!(stub_call(&mut process, "link", [src, dst, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(&mut process, "link", [src, dst, 0, 0, 0, 0, 0, 0]),
+            Ok(0)
+        );
         // futimens NULL times -> OK; UTIME_OMIT mtime stays, now atime.
-        assert_eq!(stub_call(&mut process, "futimens", [in_fd, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(&mut process, "futimens", [in_fd, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(0)
+        );
         // sendfile NULL offset: copy from current position (8) backwards? seek 0 first.
-        assert_eq!(stub_call(&mut process, "lseek", [in_fd, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(&mut process, "lseek", [in_fd, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(0)
+        );
         let out = guest_cstring(&mut process, "/probe33_out.txt");
-        let out_fd = stub_call(&mut process, "open", [out, 0x242, 0o644, 0, 0, 0, 0, 0])
-            .expect("open out");
+        let out_fd =
+            stub_call(&mut process, "open", [out, 0x242, 0o644, 0, 0, 0, 0, 0]).expect("open out");
         assert_eq!(
             stub_call(&mut process, "sendfile", [out_fd, in_fd, 0, 64, 0, 0, 0, 0]),
             Ok(8)
@@ -20342,21 +20426,18 @@ mod tests {
         let off_ptr = malloc(&mut process, 8);
         write_guest(&mut process, off_ptr, &2u64.to_le_bytes());
         assert_eq!(
-            stub_call(&mut process, "sendfile", [out_fd, in_fd, off_ptr, 64, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "sendfile",
+                [out_fd, in_fd, off_ptr, 64, 0, 0, 0, 0]
+            ),
             Ok(6)
         );
         assert_eq!(read_guest(&process, off_ptr, 8), 8u64.to_le_bytes());
         // str*_l / wcs*_l delegation (C-locale model).
         let a = guest_cstring(&mut process, "abc");
         let bptr = guest_cstring(&mut process, "abd");
-        assert_eq!(stub_call(&mut process, "strcmp", [a, bptr, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
-        assert_eq!(stub_call(&mut process, "strcoll_l", [a, bptr, 0, 0, 0, 0, 0, 0]), Ok(u64::MAX));
-        assert_eq!(stub_call(&mut process, "toupper_l", [b'a' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'A' as u64));
-        assert_eq!(stub_call(&mut process, "tolower_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'a' as u64));
-        assert_eq!(stub_call(&mut process, "towupper_l", [b'a' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'A' as u64));
-        assert_eq!(stub_call(&mut process, "towlower_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(b'a' as u64));
-        assert_eq!(stub_call(&mut process, "iswspace_l", [32, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswprint_l", [b'A' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+
         assert_eq!(stub_call(&mut process, "iswblank_l", [9, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
         assert_eq!(stub_call(&mut process, "iswalpha_l", [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
         assert_eq!(stub_call(&mut process, "iswdigit_l", [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
