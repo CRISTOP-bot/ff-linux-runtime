@@ -759,9 +759,20 @@ pub fn bench_cpu_jit(target_instructions: u64) -> BenchReport {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Fully synthetic split set used by the `run-apk-synthetic` CI
+/// self-test: a hand-built binary manifest (base + arm64 split) and
+/// a hand-built arm64 `libtest.so` whose `JNI_OnLoad` performs the
+/// GetEnv/FindClass/RegisterNatives handshake against the bridges.
+/// No real APK, library or asset is involved; this proves the
+/// loader/bridge/JNI plumbing end to end and nothing about any
+/// actual game.
+#[must_use]
+pub fn synthetic_split_set() -> Vec<Vec<u8>> {
+    builder::split_set(false)
+}
+
+mod builder {
+    use super::stored_zip;
 
     fn put_u16(buf: &mut [u8], at: usize, value: u16) {
         buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -1125,3 +1136,255 @@ mod tests {
         assert!(!is_valid_jni_version(0x0001_0009));
     }
 }
+/// Minimal binary AndroidManifest.xml (UTF-8 string pool, one
+/// `<manifest>` element with string attributes), same pattern as
+/// the apk-parser tests.
+fn binary_manifest(attrs: &[(&str, &str)]) -> Vec<u8> {
+    let mut strings: Vec<String> = vec!["manifest".to_owned()];
+    let index_of = |value: &str, strings: &mut Vec<String>| -> u32 {
+        if let Some(pos) = strings.iter().position(|s| s == value) {
+            pos as u32
+        } else {
+            strings.push(value.to_owned());
+            (strings.len() - 1) as u32
+        }
+    };
+    let mut attr_indices = Vec::new();
+    for (name, value) in attrs {
+        let name_idx = index_of(name, &mut strings);
+        let value_idx = index_of(value, &mut strings);
+        attr_indices.push((name_idx, value_idx));
+    }
+    let mut pool_data = Vec::new();
+    let mut offsets = Vec::new();
+    for string in &strings {
+        offsets.push(pool_data.len() as u32);
+        pool_data.push(string.len() as u8);
+        pool_data.push(string.len() as u8);
+        pool_data.extend_from_slice(string.as_bytes());
+        pool_data.push(0);
+    }
+    while pool_data.len() % 4 != 0 {
+        pool_data.push(0);
+    }
+    let pool_header = 28usize;
+    let pool_size = pool_header + offsets.len() * 4 + pool_data.len();
+    let mut pool = Vec::new();
+    pool.extend_from_slice(&0x0001u16.to_le_bytes());
+    pool.extend_from_slice(&(pool_header as u16).to_le_bytes());
+    pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+    pool.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes());
+    pool.extend_from_slice(&0x100u32.to_le_bytes());
+    pool.extend_from_slice(&((pool_header + offsets.len() * 4) as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes());
+    for offset in &offsets {
+        pool.extend_from_slice(&offset.to_le_bytes());
+    }
+    pool.extend_from_slice(&pool_data);
+
+    let element_size = 36 + attr_indices.len() * 20;
+    let mut element = Vec::new();
+    element.extend_from_slice(&0x0102u16.to_le_bytes());
+    element.extend_from_slice(&16u16.to_le_bytes());
+    element.extend_from_slice(&(element_size as u32).to_le_bytes());
+    element.extend_from_slice(&1u32.to_le_bytes());
+    element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    element.extend_from_slice(&0u32.to_le_bytes());
+    element.extend_from_slice(&20u16.to_le_bytes());
+    element.extend_from_slice(&20u16.to_le_bytes());
+    element.extend_from_slice(&(attr_indices.len() as u16).to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    element.extend_from_slice(&0u16.to_le_bytes());
+    for (name_idx, value_idx) in attr_indices {
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        element.extend_from_slice(&name_idx.to_le_bytes());
+        element.extend_from_slice(&value_idx.to_le_bytes());
+        element.extend_from_slice(&8u16.to_le_bytes());
+        element.push(0);
+        element.push(0x03);
+        element.extend_from_slice(&value_idx.to_le_bytes());
+    }
+    let total = 8 + pool.len() + element.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0003u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&pool);
+    out.extend_from_slice(&element);
+    out
+}
+
+fn apk(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    stored_zip(
+        &entries
+            .iter()
+            .map(|(name, data)| ((*name).to_owned(), *data))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Synthetic AArch64 ET_DYN whose `JNI_OnLoad` does GetEnv,
+/// FindClass("com/example/Foo"), RegisterNatives(1 method) and
+/// returns GetVersion. Same encodings as the jni_bridge tests.
+/// With `unresolved`, it also imports a symbol nobody provides.
+fn build_test_elf(unresolved: bool) -> Vec<u8> {
+    const JNI_ON_LOAD: u64 = 0x100;
+    const NATIVE_LEN: u64 = 0x180;
+    let mut buf = vec![0u8; 0x2000];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    put_u16(&mut buf, 16, 3); // ET_DYN
+    put_u16(&mut buf, 18, 183); // AArch64
+    put_u32(&mut buf, 20, 1);
+    put_u64(&mut buf, 24, JNI_ON_LOAD);
+    put_u64(&mut buf, 32, 64);
+    put_u16(&mut buf, 52, 64);
+    put_u16(&mut buf, 54, 56);
+    put_u16(&mut buf, 56, 3);
+    let phdr = |buf: &mut [u8], index: usize, kind: u32, flags: u32, off: u64, size: u64| {
+        let at = 64 + index * 56;
+        put_u32(buf, at, kind);
+        put_u32(buf, at + 4, flags);
+        put_u64(buf, at + 8, off);
+        put_u64(buf, at + 16, off);
+        put_u64(buf, at + 24, off);
+        put_u64(buf, at + 32, size);
+        put_u64(buf, at + 40, size);
+        put_u64(buf, at + 48, 0x1000);
+    };
+    phdr(&mut buf, 0, 1, 5, 0, 0x1000);
+    phdr(&mut buf, 1, 1, 6, 0x1000, 0x1000);
+    phdr(&mut buf, 2, 2, 6, 0x1c00, 12 * 16);
+
+    let code = |buf: &mut [u8], at: u64, insns: &[u32]| {
+        for (i, insn) in insns.iter().enumerate() {
+            put_u32(buf, at as usize + i * 4, *insn);
+        }
+    };
+    // JNI_OnLoad registering one native (count 1 in x3).
+    code(
+        &mut buf,
+        JNI_ON_LOAD,
+        &[
+            0xa9bd7bf3, 0xa90157f4, 0xaa0003f3, 0xf9400010, 0xf9401a10, 0x910083e1, 0xd28000c2,
+            0xf2a00022, 0xd63f0200, 0xf94013f4, 0xaa1403e0, 0xb0000001, 0x91040021, 0xf9400290,
+            0xf9401a10, 0xd63f0200, 0xaa0003f5, 0xaa1403e0, 0xaa1503e1, 0xb0000002, 0xd2800023,
+            0xf9400290, 0xf9435e10, 0xd63f0200, 0xaa1403e0, 0xf9400290, 0xf9401210, 0xd63f0200,
+            0xa94157f4, 0xa8c37bf3, 0xd65f03c0,
+        ],
+    );
+    // native_len: returns 9.
+    code(&mut buf, NATIVE_LEN, &[0xd2800120, 0xd65f03c0]);
+
+    buf[0x1100..0x1110].copy_from_slice(b"com/example/Foo\0");
+    buf[0x1120..0x1124].copy_from_slice(b"len\0");
+    buf[0x1130..0x1134].copy_from_slice(b"()I\0");
+
+    // dynstr: defined symbols, optional undefined import, libc.so.
+    let mut dynstr = vec![0u8];
+    let name_offset = |dynstr: &mut Vec<u8>, name: &str| {
+        let offset = dynstr.len() as u32;
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+        offset
+    };
+    let onload_off = name_offset(&mut dynstr, "JNI_OnLoad");
+    let native_off = name_offset(&mut dynstr, "native_len");
+    let missing_off = name_offset(&mut dynstr, "definitely_missing_symbol_xyz");
+    let libc_off = name_offset(&mut dynstr, "libc.so");
+    let strtab = 0x1400usize;
+    buf[strtab..strtab + dynstr.len()].copy_from_slice(&dynstr);
+
+    let symtab = 0x1500usize;
+    let symbol_count = if unresolved { 4 } else { 3 };
+    let defined = [(onload_off, JNI_ON_LOAD), (native_off, NATIVE_LEN)];
+    for (i, (name_off, value)) in defined.iter().enumerate() {
+        let at = symtab + (i + 1) * 24;
+        put_u32(&mut buf, at, *name_off);
+        buf[at + 4] = 0x12; // GLOBAL FUNC
+        put_u16(&mut buf, at + 6, 1);
+        put_u64(&mut buf, at + 8, *value);
+    }
+    if unresolved {
+        let at = symtab + 3 * 24;
+        put_u32(&mut buf, at, missing_off);
+        buf[at + 4] = 0x12;
+        // shndx 0 = undefined import.
+    }
+    let hash = 0x1700usize;
+    put_u32(&mut buf, hash, 1);
+    put_u32(&mut buf, hash + 4, symbol_count);
+
+    // JNINativeMethod[1] at 0x1000 fixed by RELATIVE relocs; the
+    // optional JUMP_SLOT for the missing import sits at 0x1030.
+    let rela = 0x1800usize;
+    let mut fixups: Vec<(u64, u64, i64)> = vec![
+        (0x1000, 0x403, 0x1120),
+        (0x1008, 0x403, 0x1130),
+        (0x1010, 0x403, NATIVE_LEN as i64),
+    ];
+    if unresolved {
+        // R_AARCH64_JUMP_SLOT (1026) against symbol index 3.
+        fixups.push((0x1030, (3u64 << 32) | 0x402, 0));
+    }
+    for (i, (offset, info, addend)) in fixups.iter().enumerate() {
+        let at = rela + i * 24;
+        put_u64(&mut buf, at, *offset);
+        put_u64(&mut buf, at + 8, *info);
+        put_i64(&mut buf, at + 16, *addend);
+    }
+    let dynamic: [(i64, u64); 12] = [
+        (1, u64::from(libc_off)), // DT_NEEDED libc.so
+        (4, hash as u64),
+        (5, strtab as u64),
+        (6, symtab as u64),
+        (10, dynstr.len() as u64),
+        (11, 24),
+        (7, rela as u64),
+        (8, (fixups.len() * 24) as u64),
+        (9, 24),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+    ];
+    for (i, (tag, value)) in dynamic.iter().enumerate() {
+        put_i64(&mut buf, 0x1c00 + i * 16, *tag);
+        put_u64(&mut buf, 0x1c00 + i * 16 + 8, *value);
+    }
+    buf
+}
+
+fn split_set(unresolved: bool) -> Vec<Vec<u8>> {
+    let base_manifest = binary_manifest(&[
+        ("package", "com.example.game"),
+        ("versionCode", "42"),
+        ("versionName", "1.2.3"),
+    ]);
+    let split_manifest = binary_manifest(&[
+        ("package", "com.example.game"),
+        ("versionCode", "42"),
+        ("versionName", "1.2.3"),
+        ("split", "config.arm64_v8a"),
+    ]);
+    let elf = build_test_elf(unresolved);
+    vec![
+        apk(&[
+            ("AndroidManifest.xml", &base_manifest),
+            ("assets/data.txt", b"hello assets"),
+        ]),
+        apk(&[
+            ("AndroidManifest.xml", &split_manifest),
+            ("lib/arm64-v8a/libtest.so", &elf),
+        ]),
+    ]
+}
+
+
+}
+
+
