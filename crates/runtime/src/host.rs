@@ -1203,6 +1203,7 @@ struct ExtractorState {
 #[derive(Debug, Clone)]
 struct CodecState {
     /// MIME the decoder was created for ("" when unknown).
+    #[expect(dead_code, reason = "recorded for diagnostics; not yet read back")]
     mime: String,
     configured: bool,
     format: Option<MediaFormatState>,
@@ -5852,6 +5853,7 @@ fn builtin_fscanf(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// the writable fd is returned. The suffix comes from the bridge
 /// PRNG stream (POSIX guarantees uniqueness, not secrecy).
 fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let template_ptr = context.arg(0);
     if template_ptr == 0 {
         return context.fail(EINVAL);
@@ -5869,7 +5871,6 @@ fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         .map_or_else(|| PathBuf::from("/"), std::path::Path::to_path_buf);
     let prefix = template.rsplit('/').next().unwrap_or(&template);
     let stem = &prefix[..prefix.len().saturating_sub(6)];
-    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     for _attempt in 0..64 {
         let mut suffix = String::with_capacity(6);
         for _ in 0..6 {
@@ -5902,7 +5903,7 @@ fn builtin_mkstemp(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
                 });
                 return Ok(fd.into());
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
             Err(error) => return context.fail_io(&error),
         }
     }
@@ -5986,7 +5987,7 @@ fn builtin_arc4random_buf(context: &mut HostContext<'_>) -> HostResult<HostRetur
         return context.fail(EFAULT);
     }
     let mut bytes = vec![0u8; count.min(65_536)];
-    for byte in bytes.iter_mut() {
+    for byte in &mut bytes {
         context.state.rand_state = context
             .state
             .rand_state
@@ -5999,7 +6000,7 @@ fn builtin_arc4random_buf(context: &mut HostContext<'_>) -> HostResult<HostRetur
     while written < count {
         let step = (count - written).min(bytes.len());
         if written > 0 {
-            for byte in bytes[..step].iter_mut() {
+            for byte in &mut bytes[..step] {
                 context.state.rand_state = context
                     .state
                     .rand_state
