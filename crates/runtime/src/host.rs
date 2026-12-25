@@ -20463,19 +20463,35 @@ mod tests {
             u64::MAX
         );
         assert_eq!(
-            stub_call(&mut process, "toupper_l", [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "toupper_l",
+                [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'A')
         );
         assert_eq!(
-            stub_call(&mut process, "tolower_l", [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "tolower_l",
+                [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'a')
         );
         assert_eq!(
-            stub_call(&mut process, "towupper_l", [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "towupper_l",
+                [u64::from(b'a'), 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'A')
         );
         assert_eq!(
-            stub_call(&mut process, "towlower_l", [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]),
+            stub_call(
+                &mut process,
+                "towlower_l",
+                [u64::from(b'A'), 0, 0, 0, 0, 0, 0, 0]
+            ),
             u64::from(b'a')
         );
         assert_eq!(
