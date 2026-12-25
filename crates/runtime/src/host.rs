@@ -20293,10 +20293,7 @@ mod tests {
         );
         // difftime(100, 40) == 60.0 exactly (args in x0/x1, result in v0).
         stub_call(&mut process, "difftime", [100, 40, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(
-            f64::from_bits(process.interpreter().cpu.v[0] as u64),
-            60.0
-        );
+        assert_eq!(f64::from_bits(process.interpreter().cpu.v[0] as u64), 60.0);
         // srand48(1) then lrand48: first value of the seeded sequence.
         // Seed state: (1 << 16) | 0x330E = 0x1330E.
         // X1 = (0x5DEECE66D * 0x1330E + 0xB) mod 2^48; lrand48 = X1 >> 17.
