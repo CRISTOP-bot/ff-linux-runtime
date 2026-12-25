@@ -32,6 +32,7 @@ fn usage() -> &'static str {
      \x20 ff-runtime profile-check <profile.toml>\n\
      \x20 ff-runtime telemetry <frame-times-ms.txt>\n\
      \x20 ff-runtime run-apk <base.apk> [split.apk ...] [--data-dir <dir>]\n\
+     \x20 ff-runtime run-apk-synthetic [--jit]  (CI self-test, synthetic APK)\n\
      \x20     [--max-instructions N] [--jit]\n\
      \x20 ff-runtime bench-cpu [instructions] [--jit]\n\
      \n\
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         "profile-check" => cmd_profile_check(args.get(1)).map(|()| ExitCode::SUCCESS),
         "telemetry" => cmd_telemetry(args.get(1)).map(|()| ExitCode::SUCCESS),
         "run-apk" => cmd_run_apk(&args[1..]),
+        "run-apk-synthetic" => cmd_run_apk_synthetic(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "run" => Err(
             "there is no `run` command: use `ff-runtime run-apk <base.apk> [split.apk ...]` \
@@ -319,4 +321,27 @@ fn cmd_bench_cpu(args: &[String]) -> Result<ExitCode, String> {
     }
     let _ = print_stdout(&out);
     Ok(ExitCode::SUCCESS)
+}
+
+
+/// `run-apk-synthetic`: end-to-end self-test exercised in CI with a
+/// fully synthetic split set (no real APK involved): a binary
+/// manifest + one arm64 `libtest.so` whose `JNI_OnLoad` runs the JNI
+/// handshake and RegisterNatives. Exits 0 only when the pipeline
+/// reaches a valid JNI_OnLoad — this proves the loader/bridge/JNI
+/// plumbing, never that any real game runs.
+fn cmd_run_apk_synthetic(args: &[String]) -> Result<ExitCode, String> {
+    let mut options = RunOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "--jit" => options.use_jit = true,
+            other => return Err(format!("unknown run-apk-synthetic option: {other}")),
+        }
+    }
+    let report = run_apk(ff_runtime_core::synthetic_split_set(), &options);
+    let written = print_stdout(&report.render());
+    if written != ExitCode::SUCCESS {
+        return Ok(written);
+    }
+    Ok(ExitCode::from(report.exit_code()))
 }
