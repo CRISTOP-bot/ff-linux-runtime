@@ -1130,7 +1130,7 @@ struct DirState {
 }
 
 /// One live `mmap` region backed by a guest-heap allocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct MappingState {
     alloc: u64,
     len: usize,
@@ -4507,24 +4507,32 @@ fn fd_write(
         }
         Some(_) => {}
     }
-    if let Some(GuestFd::Pipe {
-        buffer: queue_rc,
-        readers,
-        write_end,
-        nonblock,
-        ..
-    }) = context.files.get_fd_mut(fd)
-    {
-        if !*write_end {
-            return Ok(Err(EBADF));
-        }
-        if *readers.borrow() == 0 {
-            // No readers: SIGPIPE semantics (raised synchronously,
-            // like `raise`) + EPIPE, per POSIX.
+    let is_pipe_write = matches!(
+        context.files.get_fd(fd),
+        Some(GuestFd::Pipe { write_end: true, .. })
+    );
+    if is_pipe_write {
+        // No readers: SIGPIPE (raised synchronously) + EPIPE, POSIX.
+        // Checked with an immutable borrow BEFORE any mutable borrow,
+        // because raising needs `&mut context`.
+        let no_readers = matches!(
+            context.files.get_fd(fd),
+            Some(GuestFd::Pipe { readers, .. }) if *readers.borrow() == 0
+        );
+        if no_readers {
             let _ = raise_signal_guest(context, 13);
             return Ok(Err(EPIPE));
         }
+        // Read guest bytes BEFORE borrowing the fd mutably.
         let bytes = context.read_bytes(buffer, count)?;
+        let Some(GuestFd::Pipe {
+            buffer: queue_rc,
+            nonblock,
+            ..
+        }) = context.files.get_fd_mut(fd)
+        else {
+            return Ok(Err(EBADF));
+        };
         let mut queue = queue_rc.borrow_mut();
         let space = 65_536usize.saturating_sub(queue.len());
         let take = bytes.len().min(space);
@@ -10226,8 +10234,6 @@ fn builtin_utimes(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// alarm (0 if none). Delivery happens when a later `poll`/`epoll_wait`
 /// wait observes the deadline (cooperative model: no host signal
 /// thread), synchronously raising SIGALRM then. `alarm(0)` disarms.
-#[allow(clippy::unnecessary_wraps)]
-
 /// If an `alarm` deadline passed, disarm and raise SIGALRM (14).
 fn deliver_due_alarm(context: &mut HostContext<'_>) {
     let now = context.monotonic_start.elapsed();
