@@ -18918,7 +18918,7 @@ mod tests {
             0
         );
         let prev = stub_call(&mut process, "alarm", [0, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(prev >= 3599 && prev <= 3600, "prev={prev}");
+        assert!((3599..=3600).contains(&prev), "prev={prev}");
         let uid = stub_call(&mut process, "getuid", [0; 8]);
         assert_ne!(
             stub_call(&mut process, "getpwuid", [uid, 0, 0, 0, 0, 0, 0, 0]),
