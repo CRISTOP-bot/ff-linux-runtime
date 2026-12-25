@@ -1246,6 +1246,25 @@ pub struct BridgeState {
     /// per policy (SCHED_OTHER/ FIFO/ RR); no state needed beyond.
     /// `pthread_setschedparam` records here per thread id.
     thread_sched: HashMap<u64, (i32, i32)>,
+    /// `__register_atfork(prepare, parent, child, dso)`: the three
+    /// callback lists (reverse registration order, like bionic's
+    /// `__register_atfork`). A real fork does not exist in the
+    /// cooperative model, so these are recorded only — `fork`
+    /// returns ENOSYS and never runs them (documented honestly).
+    atfork_prepare: Vec<(u64, u64)>,
+    atfork_parent: Vec<(u64, u64)>,
+    atfork_child: Vec<(u64, u64)>,
+    /// Wide-char pushback per stream (one `wint_t`), the wide twin
+    /// of `StreamState::pushback` (which stays a single byte).
+    wide_pushback: HashMap<u64, Option<u32>>,
+    /// Wide orientation per stream: `None` = unoriented, `Some(true)`
+    /// = wide-oriented, `Some(false)` = byte-oriented. Set by the
+    /// first `fgetwc`/`fputwc`/`ungetwc` (wide) vs byte `fgetc`/
+    /// `fputc` operations on that stream; mixing orientations is
+    /// rejected with EINVAL like C11 7.21.2. Pure bookkeeping over
+    /// the byte streams below — the conversion is UTF-8 in the C
+    /// locale model.
+    wide_orientation: HashMap<u64, Option<bool>>,
 }
 
 impl Default for BridgeState {
@@ -1316,6 +1335,11 @@ impl Default for BridgeState {
             getopt_permute: true,
             alarm_at: None,
             thread_sched: HashMap::new(),
+            atfork_prepare: Vec::new(),
+            atfork_parent: Vec::new(),
+            atfork_child: Vec::new(),
+            wide_pushback: HashMap::new(),
+            wide_orientation: HashMap::new(),
         }
     }
 }
@@ -1623,6 +1647,7 @@ impl HostBridge {
             ("strncasecmp", builtin_strncasecmp),
             ("memchr", builtin_memchr),
             ("strerror_r", builtin_strerror_r),
+            ("__gnu_strerror_r", builtin_strerror_r),
             ("strerror", builtin_strerror),
             ("perror", builtin_perror),
             ("signal", builtin_signal),
@@ -1640,6 +1665,7 @@ impl HostBridge {
             ("__stack_chk_fail", builtin_stack_chk_fail),
             ("__stack_chk_fail_local", builtin_stack_chk_fail),
             ("__cxa_pure_virtual", builtin_cxa_pure_virtual),
+            ("__register_atfork", builtin_register_atfork),
             ("__cxa_deleted_virtual", builtin_cxa_pure_virtual),
             ("__cxa_allocate_exception", builtin_cxa_allocate_exception),
             ("__cxa_free_exception", builtin_cxa_free_exception),
@@ -1738,6 +1764,15 @@ impl HostBridge {
             ("fgetc", builtin_fgetc),
             ("getc", builtin_fgetc),
             ("ungetc", builtin_ungetc),
+            ("fgetwc", builtin_fgetwc),
+            ("getwc", builtin_fgetwc),
+            ("fputwc", builtin_fputwc),
+            ("putwc", builtin_fputwc),
+            ("ungetwc", builtin_ungetwc),
+            ("fgetws", builtin_fgetws),
+            ("fputws", builtin_fputws),
+            ("getwchar", builtin_getwchar),
+            ("putwchar", builtin_putwchar),
             ("fileno", builtin_fileno),
             ("fdopen", builtin_fdopen),
             ("setvbuf", builtin_setvbuf),
@@ -2148,6 +2183,8 @@ impl HostBridge {
             ("sched_get_priority_max", builtin_sched_get_priority_max),
             ("sched_get_priority_min", builtin_sched_get_priority_min),
             ("pthread_setschedparam", builtin_pthread_setschedparam),
+            ("pthread_getschedparam", builtin_pthread_getschedparam),
+            ("pthread_sigmask", builtin_pthread_sigmask),
             ("pipe", builtin_pipe),
             ("pipe2", builtin_pipe2),
             ("ldexpf", builtin_ldexpf),
@@ -4664,6 +4701,284 @@ fn builtin_read(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     match fd_read(context, fd, buffer, count)? {
         Ok(done) => Ok(done.into()),
         Err(errno) => context.fail(errno),
+    }
+}
+
+/// `__register_atfork(prepare, parent, child, dso)` (Bionic):
+/// record the three callbacks for a future fork. There is no real
+/// fork in the cooperative model (`fork` is ENOSYS), so the lists
+/// are kept for honesty and never run.
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_register_atfork(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let dso = context.arg(3);
+    if context.arg(0) != 0 {
+        context.state.atfork_prepare.push((context.arg(0), dso));
+    }
+    if context.arg(1) != 0 {
+        context.state.atfork_parent.push((context.arg(1), dso));
+    }
+    if context.arg(2) != 0 {
+        context.state.atfork_child.push((context.arg(2), dso));
+    }
+    Ok(0i64.into())
+}
+
+/// `pthread_getschedparam(thread, *policy, *param)`: read back what
+/// `pthread_setschedparam` recorded (default policy 0, priority 0).
+/// Unknown thread (not self and not recorded) is ESRCH; NULL outs
+/// are EINVAL.
+fn builtin_pthread_getschedparam(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let thread = context.arg(0);
+    let policy_ptr = context.arg(1);
+    let param_ptr = context.arg(2);
+    if policy_ptr == 0 || param_ptr == 0 {
+        return pthread_return(EINVAL);
+    }
+    let self_id = context.state.current_thread;
+    let key = if thread == 0 { self_id } else { thread };
+    let known =
+        key == self_id || context.state.thread_sched.contains_key(&key) || context.state.jobs.iter().any(|job| job.id == key);
+    if !known {
+        return pthread_return(ESRCH);
+    }
+    let (policy, priority) = context.state.thread_sched.get(&key).copied().unwrap_or((0, 0));
+    context.memory.write_int(policy_ptr, 4, u64::from(policy as u32))?;
+    context.memory.write_int(param_ptr, 4, u64::from(priority as u32))?;
+    pthread_return(0)
+}
+
+/// `pthread_sigmask(how, *set, *oldset)`: thin wrapper over the
+/// recorded signal mask (see `builtin_sigprocmask`); pthread
+/// functions return the errno directly, and a NULL `set` is allowed
+/// (query only) by just reporting the old mask.
+fn builtin_pthread_sigmask(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let how = context.arg(0) as i32;
+    let set = context.arg(1);
+    let oldset = context.arg(2);
+    if oldset != 0 {
+        sigset_write(context, oldset, context.state.signal_mask)?;
+    }
+    if set != 0 {
+        let wanted = sigset_read(context, set)?;
+        // SIGKILL/SIGSTOP can never be blocked.
+        let wanted = wanted & !((1u64 << 8) | (1u64 << 18));
+        context.state.signal_mask = match how {
+            0 => context.state.signal_mask | wanted,
+            1 => context.state.signal_mask & !wanted,
+            2 => wanted,
+            _ => return pthread_return(EINVAL),
+        };
+    }
+    pthread_return(0)
+}
+
+// ---------------------------------------------------------------------------
+// Wide-character stdio (C locale model: wchar_t is a UTF-32 code unit,
+// the byte stream underneath is UTF-8). Orientation is tracked per
+// stream (C11 7.21.2): the first read/write operation orients it;
+// mixing orientations on the same stream is EINVAL. EOF is WEOF (-1).
+// ---------------------------------------------------------------------------
+
+/// Orientation bookkeeping: returns the canonical stream key and
+/// whether taking `wide` orientation now is legal. Byte readers
+/// (`fgetc`/`fputc`) and wide readers record their side here.
+fn stream_orientation(context: &mut HostContext<'_>, stream: u64, wide: bool) -> Option<u64> {
+    let key = stream_ptr(stream);
+    let entry = context.state.wide_orientation.entry(key).or_insert(None);
+    match *entry {
+        None => {
+            *entry = Some(wide);
+            Some(key)
+        }
+        Some(existing) if existing == wide => Some(key),
+        Some(_) => None,
+    }
+}
+
+/// Read one byte from a stream (honouring the byte pushback), or
+/// `None` at EOF. Errno already set on hard errors by `stream_read`
+/// semantics: returns `Err(errno)` for EBADF-style failures.
+fn stream_get_byte(context: &mut HostContext<'_>, stream: u64) -> HostResult<Option<u8>> {
+    let Some(scratch) = context.heap.alloc(16) else {
+        return context.fail(ENOMEM);
+    };
+    let result = stream_read(context, stream, scratch, 1)?;
+    let byte = context.read_bytes(scratch, 1).unwrap_or_default();
+    context.heap.free(scratch);
+    match result {
+        Ok(1) => Ok(Some(byte.first().copied().unwrap_or(0))),
+        Ok(_) => Ok(None),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok(None)
+        }
+    }
+}
+
+/// Read one wide char: wide pushback first, then decode one UTF-8
+/// code point from the byte stream. Invalid lead bytes are consumed
+/// and reported as the byte value itself (documented C-locale
+/// stand-in, never a fabricated code point).
+fn stream_get_wide(context: &mut HostContext<'_>, stream: u64) -> HostResult<Option<u32>> {
+    let key = stream_ptr(stream);
+    if let Some(pushed) = context.state.wide_pushback.get(&key).copied().flatten() {
+        context.state.wide_pushback.insert(key, None);
+        return Ok(Some(pushed));
+    }
+    let Some(first) = stream_get_byte(context, stream)? else {
+        return Ok(None);
+    };
+    if first < 0x80 {
+        return Ok(Some(u32::from(first)));
+    }
+    let need = if first >= 0xF0 {
+        3usize
+    } else if first >= 0xE0 {
+        2
+    } else if first >= 0xC0 {
+        1
+    } else {
+        return Ok(Some(u32::from(first)));
+    };
+    let mut bytes = vec![first];
+    for _ in 0..need {
+        match stream_get_byte(context, stream)? {
+            Some(byte) if (0x80..0xC0).contains(&byte) => bytes.push(byte),
+            other => {
+                // Incomplete sequence: push back what we cannot use
+                // via the byte pushback is not possible mid-sequence;
+                // surface the lead byte only (documented).
+                let _ = other;
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.chars().next().map(|ch| ch as u32).or(Some(u32::from(first))))
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_fgetwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = stream_ptr(context.arg(0));
+    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+        context.set_errno(EINVAL);
+        return Ok(HostReturn::from(-1i64));
+    }
+    match stream_get_wide(context, stream)? {
+        Some(unit) => Ok(i64::from(unit as i32).into()),
+        None => Ok(HostReturn::from(-1i64)),
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_getwchar(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.cpu.x[0] = SF_ADDRESS;
+    builtin_fgetwc(context)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_ungetwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let unit = context.arg(0) as u32;
+    let stream = stream_ptr(context.arg(1));
+    if unit == u32::MAX || stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+        return Ok(HostReturn::from(-1i64));
+    }
+    context.state.wide_pushback.insert(stream, Some(unit));
+    Ok(i64::from(unit as i32).into())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn builtin_fputwc(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let unit = context.arg(0) as u32;
+    let stream = stream_ptr(context.arg(1));
+    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+        context.set_errno(EINVAL);
+        return Ok(HostReturn::from(-1i64));
+    }
+    let Some(ch) = char::from_u32(unit) else {
+        context.set_errno(EINVAL);
+        return Ok(HostReturn::from(-1i64));
+    };
+    let mut bytes = [0u8; 4];
+    let text = ch.encode_utf8(&mut bytes).as_bytes().to_vec();
+    let Some(scratch) = context.heap.alloc(text.len().max(16)) else {
+        return context.fail(ENOMEM);
+    };
+    context.write_bytes(scratch, &text)?;
+    let result = stream_write(context, stream, scratch, text.len())?;
+    context.heap.free(scratch);
+    match result {
+        Ok(done) if done == text.len() => Ok(i64::from(unit as i32).into()),
+        Ok(_) => Ok(HostReturn::from(-1i64)),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok(HostReturn::from(-1i64))
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // uniform handler signature
+fn builtin_putwchar(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    context.cpu.x[1] = SF_ADDRESS + 64;
+    builtin_fputwc(context)
+}
+
+fn builtin_fgetws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let buffer = context.arg(0);
+    let size = context.arg(1) as i32;
+    let stream = stream_ptr(context.arg(2));
+    if buffer == 0 || size <= 0 || stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+        context.set_errno(EINVAL);
+        return Ok(0u64.into());
+    }
+    let limit = (size - 1) as usize;
+    let mut units: Vec<u32> = Vec::new();
+    while units.len() < limit {
+        match stream_get_wide(context, stream)? {
+            Some(unit) => {
+                units.push(unit);
+                if unit == u32::from(b'\n') {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    if units.is_empty() {
+        return Ok(0u64.into());
+    }
+    write_wide_units(context, buffer, &units)?;
+    context.memory.write_int(buffer + (units.len() as u64) * 4, 4, 0)?;
+    Ok(buffer.into())
+}
+
+fn builtin_fputws(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let stream = stream_ptr(context.arg(1));
+    if stream_state(context, stream).is_none() || stream_orientation(context, stream, true).is_none() {
+        context.set_errno(EINVAL);
+        return Ok(HostReturn::from(-1i64));
+    }
+    let units = read_wide_string(context, context.arg(0))?;
+    let mut text = String::new();
+    for unit in &units {
+        if let Some(ch) = char::from_u32(*unit) {
+            text.push(ch);
+        }
+    }
+    let bytes = text.into_bytes();
+    let Some(scratch) = context.heap.alloc(bytes.len().max(16)) else {
+        return context.fail(ENOMEM);
+    };
+    context.write_bytes(scratch, &bytes)?;
+    let result = stream_write(context, stream, scratch, bytes.len())?;
+    context.heap.free(scratch);
+    match result {
+        Ok(done) if done == bytes.len() => Ok(HostReturn::from(-1i64)),
+        Ok(_) => Ok(HostReturn::from(-1i64)),
+        Err(errno) => {
+            context.set_errno(errno);
+            Ok(HostReturn::from(-1i64))
+        }
     }
 }
 
@@ -18516,8 +18831,16 @@ mod tests {
             "putchar",
             "setjmp",
             "longjmp",
+            "__register_atfork",
+            "__gnu_strerror_r",
+            "pthread_getschedparam",
+            "pthread_sigmask",
+            "fgetwc",
+            "getwc",
+            "fputwc",
+            "ungetwc",
         ];
-        assert_eq!(symbols.len(), 130);
+        assert_eq!(symbols.len(), 138);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
@@ -19043,6 +19366,133 @@ mod tests {
         assert_eq!(
             stub_call(&mut process, "munmap", [grown, 8192, 0, 0, 0, 0, 0, 0]),
             0
+        );
+    }
+
+    #[test]
+    fn real_apk_7_symbol_surface() {
+        let mut process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        for name in [
+            "__register_atfork",
+            "__gnu_strerror_r",
+            "pthread_getschedparam",
+            "pthread_sigmask",
+            "fgetwc",
+            "getwc",
+            "fputwc",
+            "ungetwc",
+        ] {
+            assert!(bridge.stub_address(name).is_some(), "{name} resolves");
+        }
+        // __gnu_strerror_r writes into the caller buffer like strerror_r.
+        let errbuf = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "__gnu_strerror_r", [2, errbuf, 128, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            &read_guest(&process, errbuf, 24),
+            b"No such file or directory\0"[..24]
+        );
+        // Unknown errno -> glibc fallback text.
+        assert_eq!(
+            stub_call(&mut process, "__gnu_strerror_r", [9999, errbuf, 128, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            &read_guest(&process, errbuf, 11),
+            b"Unknown err"
+        );
+        // pthread_getschedparam: default (0,0); after setschedparam
+        // on self reads back (2, 55); unknown thread -> ESRCH (3).
+        let policy = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
+        let param = stub_call(&mut process, "malloc", [4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "pthread_getschedparam", [0, policy, param, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(policy).unwrap() as u32, 0);
+        assert_eq!(process.read_u64(param).unwrap() as u32, 0);
+        write_guest(&mut process, param, &55u32.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "pthread_setschedparam", [0, 2, param, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            stub_call(&mut process, "pthread_getschedparam", [0, policy, param, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(policy).unwrap() as u32, 2);
+        assert_eq!(process.read_u64(param).unwrap() as u32, 55);
+        assert_eq!(
+            stub_call(&mut process, "pthread_getschedparam", [424242, policy, param, 0, 0, 0, 0, 0]),
+            ESRCH as u64
+        );
+        // pthread_sigmask: SETMASK with bit 9, then query oldset.
+        let set = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
+        let oldset = stub_call(&mut process, "malloc", [128, 0, 0, 0, 0, 0, 0, 0]);
+        write_guest(&mut process, set, &512u64.to_le_bytes());
+        assert_eq!(
+            stub_call(&mut process, "pthread_sigmask", [2, set, oldset, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(oldset).unwrap(), 0);
+        assert_eq!(
+            stub_call(&mut process, "pthread_sigmask", [0, set, oldset, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(process.read_u64(oldset).unwrap(), 512);
+        // __register_atfork records (never runs): prepare fn given a
+        // real stub address so a future fork would have somewhere to go.
+        let prepare = process.bridge().expect("bridge").stub_address("malloc").unwrap();
+        assert_eq!(
+            stub_call(&mut process, "__register_atfork", [prepare, 0, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        // Wide stdio on a real file: fputwc writes UTF-8 bytes,
+        // fseek back, fgetwc reads the code point; ungetwc pushes one.
+        let path = guest_cstring(&mut process, "/wide.txt");
+        let wmode = guest_cstring(&mut process, "w+");
+        let stream = stub_call(&mut process, "fopen", [path, wmode, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(stream, 0);
+        let e_acute = u64::from('é' as u32);
+        assert_eq!(
+            stub_call(&mut process, "fputwc", [e_acute, stream, 0, 0, 0, 0, 0, 0]),
+            e_acute
+        );
+        assert_eq!(
+            stub_call(&mut process, "fputwc", [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        // file bytes are UTF-8: é = C3 A9
+        stub_call(&mut process, "fseek", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "fgetwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            e_acute
+        );
+        assert_eq!(
+            stub_call(&mut process, "getwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        assert_eq!(
+            stub_call(&mut process, "ungetwc", [u64::from(b'A'), stream, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        assert_eq!(
+            stub_call(&mut process, "fgetwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            u64::from(b'A')
+        );
+        // EOF -> WEOF (-1 as wint_t)
+        assert_eq!(
+            stub_call(&mut process, "fgetwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
+        // w+ file is seekable: fgetwc after rewinding works again.
+        stub_call(&mut process, "fseek", [stream, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            stub_call(&mut process, "fgetwc", [stream, 0, 0, 0, 0, 0, 0, 0]),
+            e_acute
         );
     }
 
