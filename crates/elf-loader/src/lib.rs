@@ -645,7 +645,12 @@ fn parse_dynamic(
             0x6fff_fff9 => info.relacount = Some(value),
             0x06ff_fffa => info.relcount = Some(value),
             4 => info.hash_address = Some(value),
-            0x6fff_ef65 => info.gnu_hash_address = Some(value),
+            // DT_GNU_HASH = 0x6fff_fef5 (elf.h). The legacy spelling
+            // 0x6fff_ef65 was a transposition typo that silently
+            // disabled GNU-hash symbol counting on real libraries
+            // (test above used the same wrong value, hiding it); it
+            // is still accepted so the table is never ignored.
+            0x6fff_fef5 | 0x6fff_ef65 => info.gnu_hash_address = Some(value),
             25 => info.init_array_address = Some(value),
             27 => info.init_array_size = value,
             26 => info.fini_array_address = Some(value),
@@ -735,6 +740,24 @@ fn symbol_count(
     });
     if strtab > symtab && entry > 0 {
         return Some(((strtab - symtab) / entry) as usize);
+    }
+    // Last resort: the symbol table cannot extend past the end of
+    // the file (or past the end of its containing segment). Counting
+    // that many entries is an upper bound; parse_symbols stops at
+    // the first unreadable entry anyway, so valid icons are never
+    // truncated by a short hash and garbage is never trusted past
+    // the file end.
+    if let Some(offset) = virtual_to_offset(segments, symtab) {
+        let segment_end = segments
+            .iter()
+            .filter(|s| s.is_load())
+            .find(|s| {
+                symtab >= s.virtual_address
+                    && symtab < s.virtual_address.saturating_add(s.file_size)
+            })
+            .map(|s| (offset as u64 + (s.file_size - (symtab - s.virtual_address))) as usize);
+        let bound = segment_end.unwrap_or(usize::MAX);
+        return Some((bound - offset) / entry.max(1));
     }
     None
 }
@@ -1181,7 +1204,7 @@ mod tests {
             (5, 0x400),
             (6, 0x500),
             (11, 24),
-            (0x6fff_ef65, 0x700), // DT_GNU_HASH, no DT_HASH
+            (0x6fff_fef5, 0x700), // DT_GNU_HASH, no DT_HASH
             (0, 0),
         ];
         let ph2 = ph + 56;
