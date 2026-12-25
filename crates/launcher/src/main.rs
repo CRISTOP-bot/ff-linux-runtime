@@ -99,17 +99,11 @@ fn main() -> ExitCode {
 
 fn cmd_diagnose() -> String {
     let snapshot = process_snapshot();
-    format!(
-        "{}{}\n",
-        host_report().render(),
-        format!(
-            "Launcher RSS: {}",
-            snapshot.resident_kib.map_or_else(
-                || "not detected".into(),
-                |kib| format!("{} MiB", kib / 1024)
-            )
-        )
-    )
+    let rss = snapshot.resident_kib.map_or_else(
+        || "not detected".to_string(),
+        |kib| format!("{} MiB", kib / 1024),
+    );
+    format!("{}Launcher RSS: {rss}\n", host_report().render())
 }
 
 fn cmd_inspect(path: Option<&String>) -> Result<(), String> {
@@ -185,15 +179,12 @@ fn cmd_elf(path: Option<&String>) -> Result<(), String> {
 
 fn cmd_profile_default(output: Option<&String>) -> Result<(), String> {
     let profile = InputProfile::default_profile();
-    match output {
-        Some(path) => {
-            save_profile(&profile, Path::new(path)).map_err(|e| e.to_string())?;
-            let _ = print_stdout(&format!("wrote default profile to {path}\n"));
-        }
-        None => {
-            let text = profile_to_toml(&profile).map_err(|e| e.to_string())?;
-            let _ = print_stdout(&text);
-        }
+    if let Some(path) = output {
+        save_profile(&profile, Path::new(path)).map_err(|e| e.to_string())?;
+        let _ = print_stdout(&format!("wrote default profile to {path}\n"));
+    } else {
+        let text = profile_to_toml(&profile).map_err(|e| e.to_string())?;
+        let _ = print_stdout(&text);
     }
     Ok(())
 }
