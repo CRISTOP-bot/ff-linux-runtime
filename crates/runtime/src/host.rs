@@ -17816,10 +17816,10 @@ mod tests {
             0
         );
         assert_eq!(process.read_u64(param).unwrap() as u32, 0);
+        assert_eq!(
             stub_call(&mut process, "getpriority", [0, 0, 0, 0, 0, 0, 0, 0]),
             19
         );
-        assert_eq!(
         assert_eq!(
             stub_call(&mut process, "getpriority", [9, 0, 0, 0, 0, 0, 0, 0]),
             u64::MAX
