@@ -6063,7 +6063,7 @@ fn builtin_sched_getaffinity(context: &mut HostContext<'_>) -> HostResult<HostRe
     }
     let mask = context.state.affinity_mask;
     let write = size.min(8);
-    context.memory.write_int(mask_ptr, write, mask)?;
+    context.memory.write_int(mask_ptr, write as u32, mask)?;
     Ok((write as u64).into())
 }
 
