@@ -669,9 +669,8 @@ fn parse_dynamic(
         .iter()
         .map(|r| r.symbol_index)
         .max()
-        .map(|m| m + 1)
-        .unwrap_or(0);
-    let mut symbols = parse_symbols(
+        .map_or(0, |m| m + 1);
+    let symbols = parse_symbols(
         bytes,
         reader,
         class,
