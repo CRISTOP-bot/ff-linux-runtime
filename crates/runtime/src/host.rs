@@ -10267,14 +10267,14 @@ fn builtin_alarm(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
 /// `"Www Mmm dd hh:mm:ss yyyy\n"` (24 chars + newline + NUL) in the
 /// UTC model (same as gmtime/localtime). NULL timep -> NULL.
 fn builtin_ctime(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
-    if context.arg(0) == 0 {
-        return Ok(0u64.into());
-    }
-    let seconds = context.memory.read_int(context.arg(0), 8)? as i64;
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    if context.arg(0) == 0 {
+        return Ok(0u64.into());
+    }
+    let seconds = context.memory.read_int(context.arg(0), 8)? as i64;
     let days = seconds.div_euclid(86_400);
     let day_seconds = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -18966,7 +18966,7 @@ mod tests {
             stub_call(
                 &mut process,
                 "close",
-                [u64::from(wfd as u32), 0, 0, 0, 0, 0, 0]
+                [u64::from(wfd as u32), 0, 0, 0, 0, 0, 0, 0]
             ),
             0
         );
