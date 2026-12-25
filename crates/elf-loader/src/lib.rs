@@ -711,8 +711,7 @@ fn symbol_count(
                         if index > symoffset + 4_000_000 {
                             return None;
                         }
-                        let hash =
-                            reader.u32(chain_at + (index - symoffset) * 4).ok()?;
+                        let hash = reader.u32(chain_at + (index - symoffset) * 4).ok()?;
                         index += 1;
                         if hash & 1 != 0 {
                             break;
@@ -1191,10 +1190,8 @@ mod tests {
         b[ph2 + 4..ph2 + 8].copy_from_slice(&6u32.to_le_bytes());
         b[ph2 + 8..ph2 + 16].copy_from_slice(&0x200u64.to_le_bytes());
         b[ph2 + 16..ph2 + 24].copy_from_slice(&0x200u64.to_le_bytes());
-        b[ph2 + 32..ph2 + 40]
-            .copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
-        b[ph2 + 40..ph2 + 48]
-            .copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        b[ph2 + 32..ph2 + 40].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
+        b[ph2 + 40..ph2 + 48].copy_from_slice(&((dyn_entries.len() * 16) as u64).to_le_bytes());
         for (i, (tag, value)) in dyn_entries.iter().enumerate() {
             let at = 0x200 + i * 16;
             b[at..at + 8].copy_from_slice(&tag.to_le_bytes());
