@@ -6183,15 +6183,21 @@ macro_rules! media_format_getter {
             // check (NDK: getInt32 on a string entry fails): the
             // wrong-typed entry returns false without writing.
             match media_format_get(&context.state, format, &key) {
-                Some(MediaValue::Float(f)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<f32>() => {
+                Some(MediaValue::Float(f))
+                    if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<f32>() =>
+                {
                     context.write_bytes(out, &f.to_bits().to_le_bytes())?;
                     Ok(1u64.into())
                 }
-                Some(MediaValue::Int32(n)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i32>() => {
+                Some(MediaValue::Int32(n))
+                    if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i32>() =>
+                {
                     context.memory.write_int(out, 4, u64::from(*n as u32))?;
                     Ok(1u64.into())
                 }
-                Some(MediaValue::Int64(n)) if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i64>() => {
+                Some(MediaValue::Int64(n))
+                    if std::any::TypeId::of::<$wide>() == std::any::TypeId::of::<i64>() =>
+                {
                     context.memory.write_int(out, 8, *n as u64)?;
                     Ok(1u64.into())
                 }
