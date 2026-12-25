@@ -199,8 +199,8 @@ pub const OPTIND_ADDRESS: u64 = SF_ADDRESS + 0xe8;
 pub const TZNAME_ADDRESS: u64 = SF_ADDRESS + 0xf0;
 pub const DAYLIGHT_ADDRESS: u64 = SF_ADDRESS + 0x100;
 pub const TIMEZONE_ADDRESS: u64 = SF_ADDRESS + 0x104;
-/// C-locale ctype table cell: `_ctype_` points at 384 bytes where
-/// byte `c+1` (for c in -1..256) holds the class bits for `c`, in
+/// C-locale ctype table cell: `_ctype_` points at 513 entries where
+/// entry `c+1` (for c in -1..=255) holds the class bits for `c`, in
 /// Bionic/glibc `_ISbit` order (upper=1, lower=2, alpha=4, digit=8,
 /// xdigit=16, space=32, print=64, graph=128, blank=256, cntrl=512,
 /// punct=1024). The table is read-only guest data in the errno page.
@@ -2628,8 +2628,8 @@ impl HostBridge {
         memory
             .write_int(TIMEZONE_ADDRESS, 8, 0)
             .map_err(GuestError::Memory)?;
-        // _ctype_ table: 384 bytes, index = c + 1 for c in -1..=255.
-        let mut table = [0u8; 384];
+        // _ctype_ table: 513 u16 entries, index = c + 1 for c in -1..=255.
+        let mut table = [0u8; 1026];
         for value in 0u16..=255 {
             let byte = value as u8;
             let mut bits: u16 = 0;
