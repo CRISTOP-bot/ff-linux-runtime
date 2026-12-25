@@ -1495,6 +1495,7 @@ impl HostBridge {
             ("pthread_setspecific", builtin_pthread_setspecific),
             ("pthread_getspecific", builtin_pthread_getspecific),
             ("pthread_once", builtin_pthread_once),
+            ("__libc_init", builtin_libc_init),
             ("pthread_attr_init", builtin_pthread_attr_init),
             ("pthread_attr_destroy", builtin_pthread_attr_destroy),
             ("pthread_attr_setdetachstate", builtin_pthread_attr_set0),
@@ -5547,6 +5548,32 @@ fn builtin_pthread_getspecific(context: &mut HostContext<'_>) -> HostResult<Host
 
 /// `pthread_once`: guest word 0 = not run, 1 = done, 2 = running
 /// (re-entry returns EDEADLK instead of deadlocking cooperatively).
+
+/// `__libc_init(main, argc, argv, envp, ...)` (Bionic entry): the
+/// caller is the guest `main` wrapper (e.g. libmain's `_start` shim
+/// pattern) asking the C library to run `main(argc, argv, envp)` and
+/// exit with its return value. We honour it for real: call the guest
+/// `main` synchronously (nested interpreter via `call_guest`, exactly
+/// like `pthread_once` routines and `qsort` comparators), then record
+/// process exit with the returned code — mirroring `_exit(code)` at
+/// process teardown instead of returning into a caller that expects
+/// the library not to return. Variadic trailing args are ignored
+/// (Bionic's auxv/env already live in bridge state from `load`).
+fn builtin_libc_init(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
+    let main_fn = context.arg(0);
+    if main_fn == 0 {
+        return context.fail(EINVAL);
+    }
+    let argc = context.arg(1);
+    let argv = context.arg(2);
+    let envp = context.arg(3);
+    let result = context.call_guest(main_fn, [argc, argv, envp, 0, 0, 0, 0, 0])?;
+    let code = result as i32;
+    context.state.process_exit = Some(code);
+    context.exit(code);
+    Ok(result.into())
+}
+
 fn builtin_pthread_once(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
     let once_ptr = context.arg(0);
     let routine = context.arg(1);
@@ -17724,8 +17751,9 @@ mod tests {
             "pthread_rwlock_wrlock",
             "geteuid",
             "closedir",
+            "__libc_init",
         ];
-        assert_eq!(symbols.len(), 110);
+        assert_eq!(symbols.len(), 111);
         for name in symbols {
             assert!(bridge.stub_address(name).is_some(), "{name} resolves");
         }
@@ -18023,6 +18051,38 @@ mod tests {
         );
         assert_eq!(last, u64::MAX);
         assert_eq!(process.read_u64(OPTIND_ADDRESS).unwrap() as u32, 5);
+    }
+
+
+    #[test]
+    fn libc_init_calls_guest_main_and_records_exit() {
+        let mut process = load_minimal();
+        let bridge = process.bridge().expect("bridge");
+        assert!(bridge.stub_address("__libc_init").is_some());
+        // Synthetic guest main: return (argc + first argv byte).
+        // main(argc=2, argv) -> return 42 const via helper below; a
+        // real guest-code main is built in the library tests, here we
+        // verify the handler plumbing with a tiny hand-assembled main:
+        //   mov x0, #7 ; ret
+        let main_addr = 0x5000u64;
+        let code: &[u8] = &[
+            0xa7, 0x00, 0x80, 0xd2, // mov x0, #7  (d28000a7 le)
+            0xc0, 0x03, 0x5f, 0xd6, // ret         (d65f03c0 le)
+        ];
+        write_guest(&mut process, main_addr, code);
+        let argc_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
+        let _ = argc_cell;
+        let result = stub_call(
+            &mut process,
+            "__libc_init",
+            [main_addr, 1, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(result, 7);
+        // NULL main is EINVAL (-1), never a crash.
+        assert_eq!(
+            stub_call(&mut process, "__libc_init", [0, 0, 0, 0, 0, 0, 0, 0]),
+            u64::MAX
+        );
     }
 
     fn read_guest_u64(process: &GuestProcess, address: u64) -> u64 {
