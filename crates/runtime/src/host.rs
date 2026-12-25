@@ -18062,14 +18062,13 @@ mod tests {
         // real guest-code main is built in the library tests, here we
         // verify the handler plumbing with a tiny hand-assembled main:
         //   mov x0, #7 ; ret
-        let main_addr = 0x5000u64;
+        // Code lives in guest heap memory (mapped), not raw 0x5000.
+        let main_addr = stub_call(&mut process, "malloc", [16, 0, 0, 0, 0, 0, 0, 0]);
         let code: &[u8] = &[
             0xa7, 0x00, 0x80, 0xd2, // mov x0, #7  (d28000a7 le)
             0xc0, 0x03, 0x5f, 0xd6, // ret         (d65f03c0 le)
         ];
         write_guest(&mut process, main_addr, code);
-        let argc_cell = stub_call(&mut process, "malloc", [8, 0, 0, 0, 0, 0, 0, 0]);
-        let _ = argc_cell;
         let result = stub_call(
             &mut process,
             "__libc_init",
