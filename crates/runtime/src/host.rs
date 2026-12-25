@@ -20438,19 +20438,74 @@ mod tests {
         let a = guest_cstring(&mut process, "abc");
         let bptr = guest_cstring(&mut process, "abd");
 
-        assert_eq!(stub_call(&mut process, "iswblank_l", [9, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswalpha_l", [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswdigit_l", [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswpunct_l", [b'!' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswxdigit_l", [b'f' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswupper_l", [b'Z' as u64, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
-        assert_eq!(stub_call(&mut process, "iswcntrl_l", [1, 0, 0, 0, 0, 0, 0, 0]), Ok(1));
+        assert_eq!(
+            stub_call(&mut process, "iswblank_l", [9, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "iswalpha_l",
+                [b'x' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "iswdigit_l",
+                [b'7' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "iswpunct_l",
+                [b'!' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "iswxdigit_l",
+                [b'f' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "iswupper_l",
+                [b'Z' as u64, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            stub_call(&mut process, "iswcntrl_l", [1, 0, 0, 0, 0, 0, 0, 0]),
+            Ok(1)
+        );
         // pthread_getattr_np + pthread_attr_getstack round-trip.
         let attr = malloc(&mut process, 64);
-        assert_eq!(stub_call(&mut process, "pthread_getattr_np", [0, attr, 0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_getattr_np",
+                [0, attr, 0, 0, 0, 0, 0, 0]
+            ),
+            Ok(0)
+        );
         let saddr = malloc(&mut process, 8);
         let ssize = malloc(&mut process, 8);
-        assert_eq!(stub_call(&mut process, "pthread_attr_getstack", [attr, saddr, ssize, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            stub_call(
+                &mut process,
+                "pthread_attr_getstack",
+                [attr, saddr, ssize, 0, 0, 0, 0]
+            ),
+            Ok(0)
+        );
         let size_v = u64::from_le_bytes(read_guest(&process, ssize, 8).try_into().unwrap());
         assert_eq!(size_v, 8 * 1024 * 1024, "attr default stack size");
     }
