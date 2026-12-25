@@ -757,7 +757,7 @@ fn symbol_count(
             })
             .map(|s| (offset as u64 + (s.file_size - (symtab - s.virtual_address))) as usize);
         let bound = segment_end.unwrap_or(usize::MAX);
-        return Some((bound - offset) / entry.max(1));
+        return Some((bound - offset) / usize::try_from(entry.max(1)).unwrap_or(usize::MAX));
     }
     None
 }
