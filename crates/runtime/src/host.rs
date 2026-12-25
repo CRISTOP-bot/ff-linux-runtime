@@ -9465,7 +9465,7 @@ fn builtin_readv(context: &mut HostContext<'_>) -> HostResult<HostReturn> {
         let at = iov + (index as u64) * 16;
         let base = context.memory.read_int(at, 8)?;
         let len = usize::try_from(context.memory.read_int(at + 8, 8)?).unwrap_or(0);
-        match fd_read(context, fd, base + total as u64, len)? {
+        match fd_read(context, fd, base, len)? {
             Ok(read) => {
                 total += read;
                 if read < len {
